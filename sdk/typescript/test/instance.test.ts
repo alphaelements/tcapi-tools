@@ -23,12 +23,15 @@ import {
   fnCapsLimitNumber,
   fnIdList,
   fnKindIsKnown,
+  fnInstancePin,
   fnKindName,
   hexWord,
   mapStageLines,
   parseClkSet,
   parseFnCapsPage,
   parseFnCapsRow,
+  parseFnInstancePage,
+  parseFnInstanceRow,
   parseHexWord,
   parseMapCommit,
   parseMapUsage,
@@ -161,6 +164,68 @@ describe("caps fn", () => {
     expect(parseFnCapsPage("count=0", []).next).toBeNull();
     parseError(() => parseFnCapsPage("count=2", [SPI]));
     parseError(() => parseFnCapsPage("count=1 next=x", [SPI]));
+  });
+});
+
+describe("map fn", () => {
+  it("a row gives id, kind, signal pins in map order and running", () => {
+    const row = parseFnInstanceRow("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0");
+    expect(row).toEqual({
+      id: "u0",
+      kind: "uart",
+      signals: [
+        { signal: "tx", pin: 9 },
+        { signal: "rx", pin: 10 },
+      ],
+      running: false,
+    });
+    const servo = parseFnInstanceRow("  fn=servo0 kind=servo out=GP8 running=1");
+    expect(servo.running).toBe(true);
+    expect(fnInstancePin(servo, "out")).toBe(8);
+    expect(fnInstancePin(servo, "tx")).toBeUndefined();
+  });
+
+  it("a kind this SDK does not know is kept", () => {
+    const row = parseFnInstanceRow("fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0");
+    expect(row.kind).toEqual({ unknown: "x_unknown" });
+    expect(row.signals).toHaveLength(2);
+  });
+
+  it("a malformed row is refused", () => {
+    for (const bad of [
+      "",
+      "fn=u0 kind=uart tx=GP9",
+      "fn=u0 kind=uart tx=GP9 running=2",
+      "fn=u0 kind=uart tx=GP9 running=",
+      "fn=u0 kind=uart tx=9 running=0",
+      "fn=u0 kind=uart tx=GP09 running=0",
+      "fn=u0 kind=uart tx=GP32 running=0",
+      "fn=u0 kind=uart tx=GP9 tx=GP10 running=0",
+      "fn=u0 kind=uart tx=GP9 running=0 running=1",
+      "kind=uart fn=u0 tx=GP9 running=0",
+      "fn=u0 tx=GP9 running=0",
+      "fn=u0 kind=uart tx=GP9 bare running=0",
+      "fn=u0 kind=uart tx=GP9 running=0 extra=GP1",
+      "fn= kind=uart tx=GP9 running=0",
+    ]) {
+      parseError(() => parseFnInstanceRow(bad));
+    }
+  });
+
+  it("a page announces its rows and the next index", () => {
+    const row = "  fn=servo0 kind=servo out=GP8 running=1";
+    const page = parseFnInstancePage("count=1 next=3", [row]);
+    expect([page.rows.length, page.next]).toEqual([1, 3]);
+    expect(parseFnInstancePage("count=1", [row]).next).toBeNull();
+    expect(parseFnInstancePage("count=0", []).rows).toEqual([]);
+    for (const [header, lines] of [
+      ["count=2", [row]],
+      ["count=0", [row]],
+      ["count=1 next=x", [row]],
+      ["next=3", [row]],
+    ] as const) {
+      parseError(() => parseFnInstancePage(header, lines));
+    }
   });
 });
 
@@ -354,6 +419,46 @@ describe("Connection: caps fn paging and the map draft sequence", () => {
     const { conn } = await rig(() => ["OK count=1 next=" + ++from, row("spi")]);
     await expect(conn.capsFn()).rejects.toMatchObject({ code: ErrorCode.Parse });
     await conn.close();
+  });
+
+  it("mapFn follows next= and types every row", async () => {
+    const fnRow = (id: string): string => `  fn=${id} kind=pwm out=GP7 running=0`;
+    const { conn, port } = await rig((cmd) => {
+      if (cmd === "map fn") return ["OK count=1 next=1", fnRow("a")];
+      if (cmd === "map fn 1") return ["OK count=1 next=2", fnRow("b")];
+      if (cmd === "map fn 2") return ["OK count=1", fnRow("c")];
+      return ["ERR UNKNOWN_CMD"];
+    });
+    const rows = await conn.mapFn();
+    expect(rows.map((r) => r.id)).toEqual(["a", "b", "c"]);
+    expect(rows[0].signals).toEqual([{ signal: "out", pin: 7 }]);
+    expect(port.written.slice(1)).toEqual(["map fn", "map fn 1", "map fn 2"]);
+    await conn.close();
+  });
+
+  it("mapFn of a map without instances is an empty list", async () => {
+    const { conn } = await rig(() => ["OK count=0"]);
+    expect(await conn.mapFn()).toEqual([]);
+    await conn.close();
+  });
+
+  it("mapFnPage past the last instance is a bad param", async () => {
+    const { conn } = await rig(() => ["ERR BAD_PARAM"]);
+    await expect(conn.mapFnPage(3)).rejects.toBeInstanceOf(BadParamError);
+    await expect(conn.mapFnPage(-1)).rejects.toMatchObject({ code: ErrorCode.InvalidArgument });
+    await conn.close();
+  });
+
+  it("map fn pages that do not move forward are a parse error, not a loop", async () => {
+    const fnRow = "  fn=a kind=pwm out=GP7 running=0";
+    const first = await rig(() => ["OK count=1 next=0", fnRow]);
+    await expect(first.conn.mapFnPage()).rejects.toMatchObject({ code: ErrorCode.Parse });
+    const second = await rig(() => ["OK count=1 next=3", fnRow]);
+    await expect(second.conn.mapFnPage(3)).rejects.toMatchObject({ code: ErrorCode.Parse });
+    let from = 0;
+    const endless = await rig(() => ["OK count=1 next=" + ++from, fnRow]);
+    await expect(endless.conn.mapFn()).rejects.toMatchObject({ code: ErrorCode.Parse });
+    for (const r of [first, second, endless]) await r.conn.close();
   });
 
   it("mapStage sends the count line and the rows, mapCheck and mapCommit read their answers", async () => {

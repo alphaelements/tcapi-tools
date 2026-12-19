@@ -14,7 +14,7 @@
 
 import { SdkError } from "./errors.js";
 import { Fields, U16_MAX, U32_MAX, decimalText, requireCount } from "./fields.js";
-import { STAGE_ROW_DATA_BYTES, stageLines, type TimeKind } from "./types.js";
+import { STAGE_ROW_DATA_BYTES, VALID_DIO_MASK, stageLines, type TimeKind } from "./types.js";
 
 /** Most bytes of one draft item (`map stage` splits drafts at items). */
 const STAGE_ITEM_MAX_BYTES = STAGE_ROW_DATA_BYTES;
@@ -273,6 +273,95 @@ export function parseFnCapsPage(header: string, lines: readonly string[]): FnCap
     );
   }
   return { rows: lines.map(parseFnCapsRow), next };
+}
+
+// ----------------------------------------------------------------- map fn
+
+/** One signal of a function instance and the pin it is wired to (`tx=GP9` in a `map fn` row). */
+export interface FnSignalPin {
+  /** The signal name of the kind (`tx`, `rx`, `out`, ...). */
+  signal: string;
+  /** The GP number of the pin. */
+  pin: number;
+}
+
+/** One row of `map fn`: one function instance of the map the device runs. */
+export interface FnInstance {
+  /** The instance id (`fn=`), the name the map gave it. */
+  id: string;
+  kind: FnKind;
+  /** The signals with their pins, in the order of the map. */
+  signals: FnSignalPin[];
+  /** Whether the instance is running (`running=1`). */
+  running: boolean;
+}
+
+/** The pin of the signal `signal` of `instance`, if it has the signal. */
+export function fnInstancePin(instance: FnInstance, signal: string): number | undefined {
+  return instance.signals.find((s) => s.signal === signal)?.pin;
+}
+
+/** One page of `map fn`. */
+export interface FnInstancePage {
+  rows: FnInstance[];
+  /** The index to give `map fn <from>` for the next page; `null` on the last page. */
+  next: number | null;
+}
+
+const GP_PIN = /^GP(0|[1-9][0-9]*)$/;
+
+/**
+ * Parse one `map fn` row: `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`.
+ * The row has this shape or it is a protocol violation: `fn=` and `kind=`
+ * first, `running=` last, and a pin for every signal in between.
+ */
+export function parseFnInstanceRow(line: string): FnInstance {
+  const text = line.trim();
+  const err = (msg: string): SdkError => SdkError.parse(`${msg} in map fn row: ${text}`);
+  const pairs = text
+    .split(/\s+/)
+    .filter((t) => t.length > 0)
+    .map((token): [string, string] => {
+      const idx = token.indexOf("=");
+      if (idx < 0) throw err("token without '='");
+      return [token.slice(0, idx), token.slice(idx + 1)];
+    });
+  const [first, second, ...rest] = pairs;
+  if (first === undefined || first[0] !== "fn" || first[1] === "") throw err("missing fn= first");
+  if (second === undefined || second[0] !== "kind" || second[1] === "") {
+    throw err("missing kind= second");
+  }
+  const signals: FnSignalPin[] = [];
+  let running: boolean | undefined;
+  for (const [key, value] of rest) {
+    if (running !== undefined) throw err("token after running=");
+    if (key === "running") {
+      if (value !== "0" && value !== "1") throw err("running= is not 0 or 1");
+      running = value === "1";
+      continue;
+    }
+    if (signals.some((s) => s.signal === key)) throw err("duplicate signal");
+    const match = GP_PIN.exec(value);
+    const pin = match === null ? Number.NaN : Number(match[1]);
+    if (!(pin < 32) || (VALID_DIO_MASK & (1 << pin)) === 0) {
+      throw err("signal value is not a pin GP<n>");
+    }
+    signals.push({ signal: key, pin });
+  }
+  if (running === undefined) throw err("missing running=");
+  return { id: first[1], kind: fnKindFromName(second[1]), signals, running };
+}
+
+/** Parse a whole `map fn` page: the header data (`count=<n> [next=<index>]`) and its continuation lines. */
+export function parseFnInstancePage(header: string, lines: readonly string[]): FnInstancePage {
+  const f = new Fields("map fn", header, ["count"], ["next"]);
+  const count = f.dec("count");
+  const nextText = f.opt("next");
+  const next = nextText === undefined ? null : f.decOf("next", nextText, U32_MAX);
+  if (count !== lines.length) {
+    throw SdkError.parse(`map fn header announced ${count} rows but ${lines.length} lines were read`);
+  }
+  return { rows: lines.map(parseFnInstanceRow), next };
 }
 
 // -------------------------------------------------------------- map usage

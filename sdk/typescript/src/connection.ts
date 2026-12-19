@@ -29,6 +29,7 @@ import {
   parseClkSet,
   parseFnCapsPage,
   parseMapCommit,
+  parseFnInstancePage,
   parseMapUsage,
   parsePwmSet,
   parseRunState,
@@ -47,6 +48,8 @@ import {
   type ClkStart,
   type FnCaps,
   type FnCapsPage,
+  type FnInstance,
+  type FnInstancePage,
   type KindUsage,
   type MapChange,
   type PwmSet,
@@ -808,6 +811,43 @@ export class Connection {
       from = answer.next;
     }
     throw SdkError.parse(`caps fn did not end after ${MAX_PAGES} pages`);
+  }
+
+  /**
+   * `map fn [<from>]` — one page of the function instances of the map the
+   * device runs. `from` is the `next` of the page before; omitted it asks for
+   * the first page, which is an empty list for a map without instances. A
+   * start at or past the last instance is `ERR BAD_PARAM`.
+   */
+  async mapFnPage(from?: number): Promise<FnInstancePage> {
+    const cmd = from === undefined ? "map fn" : `map fn ${checkU32("from", from)}`;
+    const [header, lines] = await this.transport.commandCounted(cmd);
+    const page = parseFnInstancePage(header, lines);
+    // A page that does not move forward would loop a caller forever.
+    if (page.next !== null && page.next <= (from ?? 0)) {
+      throw SdkError.parse(`map fn page asked for next=${page.next} from ${from ?? 0}: ${header}`);
+    }
+    return page;
+  }
+
+  /**
+   * `map fn` — every function instance of the map the device runs, in the
+   * order of the map, following the `next=` of each page until a page has
+   * none. The rows add up to the `fn_count` of `mapGet`.
+   */
+  async mapFn(): Promise<FnInstance[]> {
+    // The device holds far fewer instances than this many pages; the bound
+    // keeps a device that never stops paging from holding the caller.
+    const MAX_PAGES = 64;
+    const rows: FnInstance[] = [];
+    let from: number | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const answer = await this.mapFnPage(from);
+      rows.push(...answer.rows);
+      if (answer.next === null) return rows;
+      from = answer.next;
+    }
+    throw SdkError.parse(`map fn did not end after ${MAX_PAGES} pages`);
   }
 
   /** `map usage` — what is left of each kind next to the current map. */

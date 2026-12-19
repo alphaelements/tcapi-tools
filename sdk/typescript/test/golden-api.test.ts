@@ -826,6 +826,11 @@ function dispatch(conn: Connection, request: string): Call {
   if (a === "map" && b === "save" && rest === 2) return ["mapSave", () => conn.mapSave()];
   if (a === "map" && b === "default" && rest === 2) return ["mapDefault", () => conn.mapDefault()];
   if (a === "map" && b === "usage" && rest === 2) return ["mapUsage", () => conn.mapUsage()];
+  if (a === "map" && b === "fn" && rest === 2) return ["mapFnPage", () => conn.mapFnPage()];
+  if (a === "map" && b === "fn" && rest === 3) {
+    const from = u32(c);
+    return ["mapFnPage", () => conn.mapFnPage(from)];
+  }
   if (a === "map" && b === "check" && rest === 2) return ["mapCheck", () => conn.mapCheck()];
   if (a === "map" && b === "commit" && rest === 2) return ["mapCommit", () => conn.mapCommit(false)];
   if (a === "map" && b === "commit" && c === "force" && rest === 3) {
@@ -924,7 +929,7 @@ function dispatch(conn: Connection, request: string): Call {
 /** Every typed command method the golden transcripts must exercise. */
 const COMMAND_METHODS = [
   "version", "caps", "capsFnPage", "info", "ping", "setDeviceNumber", "read", "write", "state",
-  "mapGet", "mapSave", "mapDefault", "mapUsage", "mapStageBegin", "mapStageRow", "mapCheck",
+  "mapGet", "mapSave", "mapDefault", "mapUsage", "mapFnPage", "mapStageBegin", "mapStageRow", "mapCheck",
   "mapCommit", "patternAdd", "patternRunOnce", "patternRunLoop", "patternStop", "patternReset",
   "patternStatus", "tsArm", "tsGet", "tsStatus", "tsDisarm", "xferDiag", "syncArm", "syncMaster",
   "syncStart", "syncStop", "syncDisarm", "syncStatus", "syncPeriod", "syncSetPeriod", "syncStartAt",
