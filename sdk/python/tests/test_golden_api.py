@@ -907,10 +907,15 @@ def dispatch(conn: Connection, request: str) -> Call:
             return "map_default", conn.map_default
         if b == "usage":
             return "map_usage", conn.map_usage
+        if b == "fn":
+            return "map_fn_page", conn.map_fn_page
         if b == "check":
             return "map_check", conn.map_check
         if b == "commit":
             return "map_commit", lambda: conn.map_commit(False)
+    if a == "map" and b == "fn" and n == 3:
+        from_index = u32(c)
+        return "map_fn_page", lambda: conn.map_fn_page(from_index)
     if a == "map" and b == "commit" and c == "force" and n == 3:
         return "map_commit", lambda: conn.map_commit(True)
     if (
@@ -1053,6 +1058,7 @@ COMMAND_METHODS = [
     "map_save",
     "map_default",
     "map_usage",
+    "map_fn_page",
     "map_stage_begin",
     "map_stage_row",
     "map_check",

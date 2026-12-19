@@ -694,6 +694,37 @@ class Connection:
             start = page.next
         raise ParseError(f"caps fn did not end after {_CAPS_FN_MAX_PAGES} pages")
 
+    def map_fn_page(self, start: int | None = None) -> instance.FnInstancePage:
+        """``map fn [<from>]`` — one page of the function instances of the
+        map the device runs. ``start`` is the ``next`` of the page before;
+        omitted it asks for the first page, which is an empty list for a map
+        without instances. A start at or past the last instance is ``ERR
+        BAD_PARAM``."""
+        command = "map fn" if start is None else f"map fn {_u32('from', start)}"
+        header, lines = self._transport.command_counted(command)
+        page = instance.parse_fn_instance_page(header, lines)
+        # A page that does not move forward would loop a caller forever.
+        if page.next is not None and page.next <= (start or 0):
+            raise ParseError(
+                f"map fn page asked for next={page.next} from {start or 0}: {header}"
+            )
+        return page
+
+    def map_fn(self) -> list[instance.FnInstance]:
+        """``map fn`` — every function instance of the map the device runs,
+        in the order of the map, following the ``next=`` of each page until a
+        page has none. The rows add up to the ``fn_count`` of
+        :meth:`map_get`."""
+        rows: list[instance.FnInstance] = []
+        start: int | None = None
+        for _ in range(_CAPS_FN_MAX_PAGES):
+            page = self.map_fn_page(start)
+            rows.extend(page.rows)
+            if page.next is None:
+                return rows
+            start = page.next
+        raise ParseError(f"map fn did not end after {_CAPS_FN_MAX_PAGES} pages")
+
     def map_usage(self) -> list[instance.KindUsage]:
         """``map usage`` — what is left of each kind next to the current
         map."""

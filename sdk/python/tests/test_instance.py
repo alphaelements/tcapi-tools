@@ -25,8 +25,10 @@ from tcapi.instance import (
     ClkSet,
     ClkStart,
     FnChange,
+    FnInstance,
     FnKind,
     FnSafety,
+    FnSignalPin,
     FnTime,
     LatchMode,
     PwmSet,
@@ -44,6 +46,8 @@ from tcapi.instance import (
     parse_clk_set,
     parse_fn_caps_page,
     parse_fn_caps_row,
+    parse_fn_instance_page,
+    parse_fn_instance_row,
     parse_hex_word,
     parse_map_commit,
     parse_map_usage,
@@ -169,6 +173,65 @@ class TestCapsFn:
             parse_fn_caps_page("count=2", [SPI])
         with pytest.raises(ParseError):
             parse_fn_caps_page("count=1 next=x", [SPI])
+
+
+class TestMapFn:
+    def test_a_row_gives_id_kind_signal_pins_in_map_order_and_running(self):
+        row = parse_fn_instance_row("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0")
+        assert row == FnInstance(
+            id="u0",
+            kind=FnKind("uart"),
+            signals=(FnSignalPin("tx", 9), FnSignalPin("rx", 10)),
+            running=False,
+        )
+        servo = parse_fn_instance_row("  fn=servo0 kind=servo out=GP8 running=1")
+        assert servo.running is True
+        assert servo.pin_of("out") == 8
+        assert servo.pin_of("tx") is None
+
+    def test_a_kind_this_sdk_does_not_know_is_kept(self):
+        row = parse_fn_instance_row("fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0")
+        assert row.kind == FnKind("x_unknown")
+        assert not row.kind.known
+        assert len(row.signals) == 2
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "",
+            "fn=u0 kind=uart tx=GP9",
+            "fn=u0 kind=uart tx=GP9 running=2",
+            "fn=u0 kind=uart tx=GP9 running=",
+            "fn=u0 kind=uart tx=9 running=0",
+            "fn=u0 kind=uart tx=GP09 running=0",
+            "fn=u0 kind=uart tx=GP32 running=0",
+            "fn=u0 kind=uart tx=GP9 tx=GP10 running=0",
+            "fn=u0 kind=uart tx=GP9 running=0 running=1",
+            "kind=uart fn=u0 tx=GP9 running=0",
+            "fn=u0 tx=GP9 running=0",
+            "fn=u0 kind=uart tx=GP9 bare running=0",
+            "fn=u0 kind=uart tx=GP9 running=0 extra=GP1",
+            "fn= kind=uart tx=GP9 running=0",
+        ],
+    )
+    def test_a_malformed_row_is_refused(self, bad):
+        with pytest.raises(ParseError):
+            parse_fn_instance_row(bad)
+
+    def test_a_page_announces_its_rows_and_the_next_index(self):
+        row = "  fn=servo0 kind=servo out=GP8 running=1"
+        page = parse_fn_instance_page("count=1 next=3", [row])
+        assert (len(page.rows), page.next) == (1, 3)
+        assert parse_fn_instance_page("count=1", [row]).next is None
+        assert parse_fn_instance_page("count=0", []).rows == []
+        for header, lines in [
+            ("count=2", [row]),
+            ("count=0", [row]),
+            ("count=1 next=x", [row]),
+            ("next=3", [row]),
+        ]:
+            with pytest.raises(ParseError):
+                parse_fn_instance_page(header, lines)
 
 
 class TestMapUsageAndCommit:
@@ -459,6 +522,49 @@ class TestConnectionCapsFnAndMapDrafts:
         conn, _ = _rig(lambda cmd: [f"OK count=1 next={next(pages)}", _row("spi")])
         with conn, pytest.raises(ParseError):
             conn.caps_fn()
+
+    def test_map_fn_follows_next_and_types_every_row(self):
+        def row(name):
+            return f"  fn={name} kind=pwm out=GP7 running=0"
+
+        def answer(cmd):
+            if cmd == "map fn":
+                return ["OK count=1 next=1", row("a")]
+            if cmd == "map fn 1":
+                return ["OK count=1 next=2", row("b")]
+            if cmd == "map fn 2":
+                return ["OK count=1", row("c")]
+            return ["ERR UNKNOWN_CMD"]
+
+        conn, port = _rig(answer)
+        with conn:
+            rows = conn.map_fn()
+        assert [r.id for r in rows] == ["a", "b", "c"]
+        assert rows[0].pin_of("out") == 7
+        assert port.written[1:] == ["map fn", "map fn 1", "map fn 2"]
+
+    def test_map_fn_of_a_map_without_instances_is_an_empty_list(self):
+        conn, _ = _rig(lambda cmd: ["OK count=0"])
+        with conn:
+            assert conn.map_fn() == []
+
+    def test_map_fn_page_from_past_the_last_instance_is_a_bad_param(self):
+        conn, _ = _rig(lambda cmd: ["ERR BAD_PARAM"])
+        with conn, pytest.raises(BadParamError):
+            conn.map_fn_page(3)
+
+    def test_map_fn_pages_that_do_not_move_forward_are_a_parse_error(self):
+        row = "  fn=a kind=pwm out=GP7 running=0"
+        conn, _ = _rig(lambda cmd: ["OK count=1 next=0", row])
+        with conn, pytest.raises(ParseError):
+            conn.map_fn_page()
+        conn, _ = _rig(lambda cmd: ["OK count=1 next=3", row])
+        with conn, pytest.raises(ParseError):
+            conn.map_fn_page(3)
+        pages = iter(range(1, 1000))
+        conn, _ = _rig(lambda cmd: [f"OK count=1 next={next(pages)}", row])
+        with conn, pytest.raises(ParseError):
+            conn.map_fn()
 
     def test_map_stage_sends_the_count_line_and_the_rows(self):
         def answer(cmd):

@@ -22,11 +22,13 @@ from .errors import InvalidArgumentError, ParseError
 from .fields import U16, U32, U64, Fields, check_uint, decimal_text, require_count
 from .types import (
     STAGE_ITEM_MAX_BYTES,
+    VALID_DIO_MASK,
     ShiftChange,
     stage_lines,
 )
 
 _ID_CHARS = re.compile(r"[A-Za-z0-9_]+")
+_GP_PIN = re.compile(r"GP(0|[1-9][0-9]*)")
 _HEX_WORD = re.compile(r"0[xX]([0-9a-fA-F]+)")
 _DEC_NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 _HEX_OR_DEC = re.compile(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)")
@@ -313,6 +315,114 @@ def parse_fn_caps_page(header: str, lines: list[str]) -> FnCapsPage:
             f"caps fn header announced {count} rows but {len(lines)} lines were read"
         )
     return FnCapsPage(rows=[parse_fn_caps_row(line) for line in lines], next=next_index)
+
+
+# ----------------------------------------------------------------- map fn
+
+
+@dataclass(frozen=True)
+class FnSignalPin:
+    """One signal of a function instance and the pin it is wired to
+    (``tx=GP9`` in a ``map fn`` row)."""
+
+    #: The signal name of the kind (``tx``, ``rx``, ``out``, ...).
+    signal: str
+    #: The GP number of the pin.
+    pin: int
+
+
+@dataclass(frozen=True)
+class FnInstance:
+    """One row of ``map fn``: one function instance of the map the device
+    runs."""
+
+    #: The instance id (``fn=``), the name the map gave it.
+    id: str
+    kind: FnKind
+    #: The signals with their pins, in the order of the map.
+    signals: tuple[FnSignalPin, ...]
+    #: Whether the instance is running (``running=1``).
+    running: bool
+
+    def pin_of(self, signal: str) -> int | None:
+        """The pin of the signal ``signal``, if the instance has it."""
+        for s in self.signals:
+            if s.signal == signal:
+                return s.pin
+        return None
+
+
+@dataclass(frozen=True)
+class FnInstancePage:
+    """One page of ``map fn``."""
+
+    rows: list[FnInstance]
+    #: The index to give ``map fn <from>`` for the next page; ``None`` on the
+    #: last page.
+    next: int | None
+
+
+def parse_fn_instance_row(line: str) -> FnInstance:
+    """Parse one ``map fn`` row: ``fn=<id> kind=<kind> <signal>=GP<n>...
+    running=<0|1>``. The row has this shape or it is a protocol violation:
+    ``fn=`` and ``kind=`` first, ``running=`` last, and a pin for every signal
+    in between."""
+    text = line.strip()
+
+    def err(msg: str) -> ParseError:
+        return ParseError(f"{msg} in map fn row: {text}")
+
+    pairs: list[tuple[str, str]] = []
+    for token in text.split():
+        key, sep, value = token.partition("=")
+        if not sep:
+            raise err("token without '='")
+        pairs.append((key, value))
+    if not pairs or pairs[0][0] != "fn" or not pairs[0][1]:
+        raise err("missing fn= first")
+    if len(pairs) < 2 or pairs[1][0] != "kind" or not pairs[1][1]:
+        raise err("missing kind= second")
+    signals: list[FnSignalPin] = []
+    running: bool | None = None
+    for key, value in pairs[2:]:
+        if running is not None:
+            raise err("token after running=")
+        if key == "running":
+            if value not in ("0", "1"):
+                raise err("running= is not 0 or 1")
+            running = value == "1"
+            continue
+        if any(s.signal == key for s in signals):
+            raise err("duplicate signal")
+        match = _GP_PIN.fullmatch(value)
+        pin = int(match.group(1)) if match else 32
+        if pin >= 32 or not VALID_DIO_MASK & (1 << pin):
+            raise err("signal value is not a pin GP<n>")
+        signals.append(FnSignalPin(signal=key, pin=pin))
+    if running is None:
+        raise err("missing running=")
+    return FnInstance(
+        id=pairs[0][1],
+        kind=fn_kind_from_name(pairs[1][1]),
+        signals=tuple(signals),
+        running=running,
+    )
+
+
+def parse_fn_instance_page(header: str, lines: list[str]) -> FnInstancePage:
+    """Parse a whole ``map fn`` page: the header data (``count=<n>
+    [next=<index>]``) and its continuation lines."""
+    f = Fields("map fn", header, ("count",), ("next",))
+    count = f.dec("count", U32)
+    raw_next = f.opt("next")
+    next_index = None if raw_next is None else f.dec_of("next", raw_next, U32)
+    if count != len(lines):
+        raise ParseError(
+            f"map fn header announced {count} rows but {len(lines)} lines were read"
+        )
+    return FnInstancePage(
+        rows=[parse_fn_instance_row(line) for line in lines], next=next_index
+    )
 
 
 # -------------------------------------------------------------- map usage
@@ -983,8 +1093,11 @@ __all__ = [
     "FnCaps",
     "FnCapsPage",
     "FnChange",
+    "FnInstance",
+    "FnInstancePage",
     "FnKind",
     "FnSafety",
+    "FnSignalPin",
     "FnTime",
     "KindUsage",
     "LatchMode",
@@ -1016,6 +1129,8 @@ __all__ = [
     "parse_clk_set",
     "parse_fn_caps_page",
     "parse_fn_caps_row",
+    "parse_fn_instance_page",
+    "parse_fn_instance_row",
     "parse_fn_only_event",
     "parse_hex_word",
     "parse_map_commit",
