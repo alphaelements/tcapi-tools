@@ -840,8 +840,9 @@ class TestPushEvents:
             protocol.parse_push_event("INPUT in=0x00000001 t=5")
 
     def test_a_ts_block_of_another_version_is_not_delivered(self):
-        # Version 2 samples belong to the instance API (the next task).
-        text = base64.b64encode(bytes([0x20, 0, 0, 0, 0, 0, 0, 0, 0])).decode()
+        # Versions 1 (input events) and 2 (shift samples) are read; any other
+        # version is valid traffic of a newer device this SDK does not know.
+        text = base64.b64encode(bytes([0x30, 0, 0, 0, 0, 0, 0, 0, 0])).decode()
         with pytest.raises(protocol.UnknownEventError):
             protocol.parse_push_event(f"TS {text}")
 

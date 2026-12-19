@@ -20,11 +20,14 @@ Contract (docs/sdk-api-design.md "Transport Contract"):
 - **DTR** is asserted when the port is opened; the device sends no events
   without it.
 - **Events.** An unknown or malformed event line is logged as an error and
-  discarded; it is never delivered and never queued as a response. The one
-  exception is a ``! TS`` line that does not decode: it is a loss and is
-  delivered as one (:class:`~tcapi.types.CorruptLoss`). A gap in the block
-  numbers of ``! TS`` lines is delivered as a
-  :class:`~tcapi.types.SeqGapLoss`, ahead of the block that revealed it.
+  discarded; it is never delivered and never queued as a response. The
+  exceptions are the events whose loss must not pass unseen (a ``! TS`` line
+  that does not decode, a malformed ``! FAILSAFE``, ``! BD``,
+  ``! BURST_DONE``, ``! SEQ_DONE``, ``! SHIFT_CHANGE`` or ``! UART_RX``): each
+  is a loss and is delivered as one (:class:`~tcapi.types.CorruptLoss`). A gap
+  in the block numbers of ``! TS`` lines (the input event blocks and the shift
+  blocks count apart) is delivered as a :class:`~tcapi.types.SeqGapLoss`,
+  ahead of the block that revealed it.
 """
 
 from __future__ import annotations
@@ -61,7 +64,7 @@ from .protocol import (
     parse_response,
 )
 from .stream import StreamMonitor
-from .types import EventBlock, PushEvent
+from .types import CorruptLoss, EventBlock, PushEvent, ShiftBlock
 
 logger = logging.getLogger("tcapi")
 
@@ -83,6 +86,21 @@ MAX_DEVICE_LINE_BYTES = 4096
 _CONTINUATION_PREFIX = "  "
 
 EventCallback = Callable[[PushEvent], None]
+
+#: Push events whose loss must not pass unseen: a malformed one is delivered as
+#: a :class:`~tcapi.types.CorruptLoss` and not just logged (a failsafe trip,
+#: the data of a burst, the end of a sequence or burst, received bytes).
+_NEVER_SILENT_EVENTS = frozenset(
+    {"FAILSAFE", "BD", "BURST_DONE", "SEQ_DONE", "SHIFT_CHANGE", "UART_RX"}
+)
+
+
+def _count_is_not_lines(cmd: str) -> bool:
+    """``True`` for the command whose ``count=`` is not the number of
+    continuation lines: ``i2c scan`` answers ``OK count=<n> addrs=<hex>,...``
+    in one line, ``n`` being the number of addresses that acknowledged."""
+    words = cmd.lower().split()
+    return words[:2] == ["i2c", "scan"]
 
 
 def _reject_line_breaks(cmd: str) -> None:
@@ -213,7 +231,7 @@ class Transport:
             self._write_line(cmd)
             header = self._read_line()
             response = self._classify(header)
-            lines = self._read_continuation(response.data)
+            lines = self._read_continuation(response.data, cmd)
             return [header, *(lines or [])]
 
     def close(self) -> None:
@@ -242,7 +260,7 @@ class Transport:
             self._write_line(cmd)
             header = self._read_line()
             response = self._classify(header)
-            lines = self._read_continuation(response.data)
+            lines = self._read_continuation(response.data, cmd)
             if response.kind == "err":
                 # `ERR NAME count=N` is followed by N continuation lines too.
                 raise from_error_lines(response.data, lines or [])
@@ -256,9 +274,13 @@ class Transport:
             self._desynced = True
             raise
 
-    def _read_continuation(self, data: str) -> list[str] | None:
+    def _read_continuation(self, data: str, cmd: str = "") -> list[str] | None:
         """The continuation lines announced by the ``count=`` of a header's
-        data (``OK`` or ``ERR``); ``None`` when it has none."""
+        data (``OK`` or ``ERR``); ``None`` when it has none. ``cmd`` is the
+        command the header answers: ``i2c scan`` is the one whose ``count=`` is
+        not a line count."""
+        if _count_is_not_lines(cmd):
+            return None
         if not any(part.startswith("count=") for part in data.split()):
             return None
         try:
@@ -414,22 +436,36 @@ class Transport:
             return
         except ParseError as exc:
             trimmed = payload.strip()
-            if trimmed != "TS" and not trimmed.startswith("TS "):
+            name = trimmed.split(" ", 1)[0]
+            if name in _NEVER_SILENT_EVENTS:
+                # The loss of a failsafe trip, burst data, the end of a
+                # sequence or burst, or received bytes must not pass unseen.
+                events.append(
+                    CorruptLoss(
+                        reason=f"malformed {name} event ({exc.message}): ! {payload}"
+                    )
+                )
+            elif name == "TS":
+                # A `! TS` line that does not decode is a loss, not noise.
+                with self._monitor_lock:
+                    events.append(
+                        self._monitor.observe_corrupt(trimmed[2:].strip(), exc.message)
+                    )
+            else:
                 logger.error(
                     "discarding malformed event line: ! %s (%s)", payload, exc.message
                 )
                 return
-            # A `! TS` line that does not decode is a loss, not noise.
-            with self._monitor_lock:
-                events.append(
-                    self._monitor.observe_corrupt(trimmed[2:].strip(), exc.message)
-                )
         else:
+            loss = None
             if isinstance(event, EventBlock):
                 with self._monitor_lock:
                     loss = self._monitor.observe(event)
-                if loss is not None:
-                    events.append(loss)
+            elif isinstance(event, ShiftBlock):
+                with self._monitor_lock:
+                    loss = self._monitor.observe_shift(event)
+            if loss is not None:
+                events.append(loss)
             events.append(event)
         if callback is None:
             return

@@ -31,6 +31,22 @@ Check(block is { Seq: 1, Kind: TimeKind.Local } && block.Events.Count == 1
 Check(WireJson.Serialize(block!) == "{\"seq\":1,\"stall\":false,\"end\":false,\"lost\":0,"
     + "\"kind\":\"local\",\"events\":[{\"ticks\":1500,\"inputs\":1}]}", "event block wire JSON");
 
+// 1c. The shift block of the event stream (`! TS` version 2), the parsers of the
+// function instances and the buses, and the burst receiver: no reflection anywhere.
+var shift = StreamCodec.DecodeTsLine("IAAABGtleXAQAAQAAPCTCQCrzQHwkwmrzQHwkwmrzQHwkwmrzQ==");
+Check(shift is ShiftBlock { Function: "keyp", Bits: 16 } shifted && shifted.Samples.Count == 4,
+    "! TS shift block decode");
+Check(InstanceProtocol.ParseClkSet(
+    "requested=32768 actual=32765.4 error_ppm=-79.1 jitter_cycles=0").Actual == 32765.4,
+    "clk set answer keeps its decimals");
+var unknownKind = InstanceProtocol.ParseFnCapsRow(
+    "kind=x_unknown ver=1 signals=out pins=0x1 range_max=9 safety=n/a time=none");
+Check(!unknownKind.Kind.IsKnown && unknownKind.Limit("range_max") == "9", "an unknown kind is kept");
+Check(BusProtocol.ParseSeqStatus("state=building ops=2") is SeqStatus.Building { Ops: 2 }, "bus seq result");
+var receiver = new BurstReceiver();
+Check(!receiver.TryAccept(new BurstBlock(3, 0, false, false, [1]), out _, out var burstLoss)
+    && burstLoss is BurstLoss.SeqGap { Expected: 0, Got: 3 }, "burst receiver finds a gap");
+
 // 2. TOML configuration (hand-written parser).
 var safety = Config.ParseSafety(
     "version = 2\n[watchdog]\ntimeout_ms = 500\n[usb]\nsafe = true\n", "safety.toml");

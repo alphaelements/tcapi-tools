@@ -11,6 +11,19 @@ public static class StreamCodec
     /// of the first byte).</summary>
     public const int BlockVersion = 1;
 
+    /// <summary>Version of the shift block (periodic samples of a shift register
+    /// instance, docs/30-usb-protocol.md section 14.12).</summary>
+    public const int ShiftBlockVersion = 2;
+
+    /// <summary>Longest instance id of a shift block.</summary>
+    private const int ShiftIdMax = 12;
+
+    /// <summary>Widest sample of a shift block, in bits.</summary>
+    private const int ShiftBitsMax = 512;
+
+    /// <summary>Most samples one shift block carries.</summary>
+    private const int ShiftSamplesMax = 32;
+
     /// <summary><c>flags</c> bit 0: a PIO FIFO stall lost an unknown number of events.</summary>
     public const byte FlagStall = 0x01;
 
@@ -117,6 +130,18 @@ public static class StreamCodec
             }
 
             return _data[Pos++];
+        }
+
+        public ReadOnlySpan<byte> Take(int n, string what)
+        {
+            if (n > _data.Length - Pos)
+            {
+                throw Corrupt($"block ends inside {what}");
+            }
+
+            var slice = _data.Slice(Pos, n);
+            Pos += n;
+            return slice;
         }
 
         public ushort U16(string what)
@@ -242,9 +267,107 @@ public static class StreamCodec
     /// base64). See <see cref="DecodeBlock"/> for null.</summary>
     public static EventBlock? DecodeTsPayload(string text) => DecodeBlock(Base64Decode(text.Trim()));
 
-    /// <summary>The block number and the END flag of a block whose base64 text
-    /// decodes far enough to read them, even when the rest of the block is damaged.</summary>
-    internal static (ushort Seq, bool End)? PeekHead(string text)
+    /// <summary>Decode the bytes of one shift block (section 14.12). Strict:
+    /// reserved flags, ranges and the exact length are checked.</summary>
+    public static ShiftBlock DecodeShiftBlock(ReadOnlySpan<byte> data)
+    {
+        if (data.Length > MaxBlockBytes)
+        {
+            throw Corrupt($"{data.Length} bytes exceed the {MaxBlockBytes} byte limit");
+        }
+
+        var r = new Reader(data);
+        var head = r.U8("head");
+        if (head >> 4 != ShiftBlockVersion)
+        {
+            throw Corrupt($"shift block version {head >> 4}");
+        }
+
+        if ((head & 0x0F) != 0)
+        {
+            throw Corrupt($"reserved flag bits 0x{head & 0x0F:x}");
+        }
+
+        var seq = r.U16("seq");
+        var idLength = r.U8("id_len");
+        if (idLength is < 1 or > ShiftIdMax)
+        {
+            throw Corrupt($"id length {idLength} is not 1-{ShiftIdMax}");
+        }
+
+        var idBytes = r.Take(idLength, "id");
+        foreach (var b in idBytes)
+        {
+            if (b is <= 0x20 or >= 0x7F)
+            {
+                throw Corrupt("id is not ASCII text");
+            }
+        }
+
+        var function = System.Text.Encoding.ASCII.GetString(idBytes);
+        var bits = r.U16("bits");
+        if (bits is < 1 or > ShiftBitsMax)
+        {
+            throw Corrupt($"{bits} bits is not 1-{ShiftBitsMax}");
+        }
+
+        var count = r.U8("count");
+        if (count > ShiftSamplesMax)
+        {
+            throw Corrupt($"{count} samples exceed the {ShiftSamplesMax} a block carries");
+        }
+
+        var lost = r.Leb("lost");
+        var width = (bits + 7) / 8;
+        var samples = new List<ShiftBlockSample>(count);
+        TimeKind? kind = null;
+        if (count > 0)
+        {
+            var code = r.U8("time_kind");
+            kind = code <= (byte)TimeKind.Holdover
+                ? (TimeKind)code
+                : throw Corrupt($"time_kind {code} is not 0-2");
+            var ticks = r.Leb("time0");
+            var period = r.Leb("k0");
+            samples.Add(new ShiftBlockSample(period, ticks, r.Take(width, "value").ToArray()));
+            for (var i = 1; i < count; i++)
+            {
+                var dk = r.Leb("dk");
+                var dt = r.Leb("dt");
+                period = ulong.MaxValue - period < dk
+                    ? throw Corrupt($"period of sample {i} overflows 64 bits")
+                    : period + dk;
+                ticks = ulong.MaxValue - ticks < dt
+                    ? throw Corrupt($"time of sample {i} overflows 64 bits")
+                    : ticks + dt;
+                samples.Add(new ShiftBlockSample(period, ticks, r.Take(width, "value").ToArray()));
+            }
+        }
+
+        if (r.Pos != data.Length)
+        {
+            throw Corrupt($"{data.Length - r.Pos} bytes follow the {count} samples");
+        }
+
+        return new ShiftBlock(seq, function, bits, lost, kind, samples);
+    }
+
+    /// <summary>Decode the bytes of one <c>! TS</c> block of either version: an
+    /// <see cref="EventBlock"/> (version 1), a <see cref="ShiftBlock"/> (version
+    /// 2), or null for a block version this decoder does not know.</summary>
+    public static PushEvent? DecodeTsBlock(ReadOnlySpan<byte> data) =>
+        data.Length > 0 && data[0] >> 4 == ShiftBlockVersion
+            ? DecodeShiftBlock(data)
+            : DecodeBlock(data);
+
+    /// <summary>Decode the text after <c>TS </c> of a <c>! TS</c> push line (the
+    /// base64). See <see cref="DecodeTsBlock"/> for null.</summary>
+    public static PushEvent? DecodeTsLine(string text) => DecodeTsBlock(Base64Decode(text.Trim()));
+
+    /// <summary>The block version, block number and END flag of a block whose
+    /// base64 text decodes far enough to read them, even when the rest of the
+    /// block is damaged.</summary>
+    internal static (int Version, ushort Seq, bool End)? PeekHead(string text)
     {
         byte[] data;
         try
@@ -256,15 +379,16 @@ public static class StreamCodec
             return null;
         }
 
-        return data.Length >= 3 && data[0] >> 4 == BlockVersion
-            ? ((ushort)(data[1] | (data[2] << 8)), (data[0] & FlagEnd) != 0)
+        return data.Length >= 3
+            ? (data[0] >> 4, (ushort)(data[1] | (data[2] << 8)), (data[0] & FlagEnd) != 0)
             : null;
     }
 }
 
 /// <summary>Follows the block numbers of one subscription and reports what the
-/// host finds missing (SPEC-XFER-LOSS-003: <c>seq</c> continuity only, no CRC).
-/// Not thread safe: the transport calls it under its own lock.</summary>
+/// host finds missing (SPEC-XFER-LOSS-003: <c>seq</c> continuity only, no CRC). The
+/// input event blocks (version 1) and the shift blocks (version 2) have a
+/// numbering each. Not thread safe: the transport calls it under its own lock.</summary>
 public sealed class StreamMonitor
 {
     private const int SeqMod = 0x10000;
@@ -273,18 +397,53 @@ public sealed class StreamMonitor
     /// an older block; further back it is read as ahead across the wrap (a gap).</summary>
     private const int MaxDuplicateDistance = (SeqMod / 2) - 1;
 
-    /// <summary>The <c>seq</c> the next block must carry; null until the first
-    /// block after a (re)sync has been seen. A new monitor expects a new
+    /// <summary>The <c>seq</c> the next input event block must carry; null until the
+    /// first block after a (re)sync has been seen. A new monitor expects a new
     /// subscription (<c>seq</c> 0 first).</summary>
     public int? Expected { get; set; } = 0;
 
+    /// <summary>The same for the shift blocks.</summary>
+    public int? ShiftExpected { get; set; } = 0;
+
     /// <summary>The device state is unknown (a <c>subscribe on</c> / <c>off</c>
     /// went unconfirmed): accept the next block whatever its number.</summary>
-    public void Resync() => Expected = null;
+    public void Resync()
+    {
+        Expected = null;
+        ShiftExpected = null;
+    }
 
     /// <summary>The device starts a new subscription (<c>subscribe on</c> sent, or
     /// the <c>END</c> block seen): the next block is number 0.</summary>
-    public void Restart() => Expected = 0;
+    public void Restart()
+    {
+        Expected = 0;
+        ShiftExpected = 0;
+    }
+
+    /// <summary>What the <c>seq</c> of a block does to the count of one numbering:
+    /// a repeat or an older block (<paramref name="duplicate"/>: no loss, the count
+    /// does not move), or the next one with the loss, if blocks are missing before it.</summary>
+    private static SeqGapLoss? Follow(
+        BlockStream stream, int? expected, ushort seq, out bool duplicate)
+    {
+        duplicate = false;
+        if (expected is not { } exp)
+        {
+            return null;
+        }
+
+        var behind = (exp - seq + SeqMod) % SeqMod;
+        if (behind is >= 1 and <= MaxDuplicateDistance)
+        {
+            duplicate = true;
+            return null;
+        }
+
+        return exp != seq
+            ? new SeqGapLoss((ushort)exp, seq, (ushort)((seq - exp + SeqMod) % SeqMod), stream)
+            : null;
+    }
 
     /// <summary>Account for one decoded block; a gap in <c>seq</c> is a loss. A
     /// <c>seq</c> that is not ahead of the expected one (a repeat or an older
@@ -292,39 +451,72 @@ public sealed class StreamMonitor
     /// duplicate: no loss, and the count does not move.</summary>
     public SeqGapLoss? Observe(EventBlock block)
     {
-        SeqGapLoss? loss = null;
-        if (Expected is { } expected)
+        var loss = Follow(BlockStream.Inputs, Expected, block.Seq, out var duplicate);
+        if (duplicate)
         {
-            var behind = (expected - block.Seq + SeqMod) % SeqMod;
-            if (behind is >= 1 and <= MaxDuplicateDistance)
-            {
-                return null;
-            }
-
-            if (expected != block.Seq)
-            {
-                loss = new SeqGapLoss(
-                    (ushort)expected, block.Seq, (ushort)((block.Seq - expected + SeqMod) % SeqMod));
-            }
+            return null;
         }
 
-        // The END block closes the subscription; the next one starts at 0.
-        Expected = block.End ? 0 : (block.Seq + 1) % SeqMod;
+        // The END block closes the subscription; the next one starts at 0, for
+        // the shift blocks too.
+        if (block.End)
+        {
+            Restart();
+        }
+        else
+        {
+            Expected = (block.Seq + 1) % SeqMod;
+        }
+
         return loss;
     }
 
-    /// <summary>Account for a <c>! TS</c> line (the text after <c>! TS </c>) that
-    /// did not decode: always a loss. When its <c>seq</c> can still be read the
-    /// count stays in step, so the next good block does not report the same hole
-    /// again; a damaged END block leaves the next block expected at 0.</summary>
+    /// <summary>Account for one decoded shift block, like <see cref="Observe"/> for
+    /// the input event blocks.</summary>
+    public SeqGapLoss? ObserveShift(ShiftBlock block)
+    {
+        var loss = Follow(BlockStream.Shift, ShiftExpected, block.Seq, out var duplicate);
+        if (duplicate)
+        {
+            return null;
+        }
+
+        ShiftExpected = (block.Seq + 1) % SeqMod;
+        return loss;
+    }
+
+    /// <summary>Account for a <c>! TS</c> line (the text after <c>! TS </c>) that did
+    /// not decode: always a loss. When its <c>seq</c> can still be read the count stays
+    /// in step, so the next good block does not report the same hole again; a damaged
+    /// END block leaves the next block expected at 0. A damaged shift block moves only
+    /// the shift numbering; when the head cannot be read, which numbering broke is
+    /// unknown and both accept the next block whatever its number.</summary>
     public CorruptLoss ObserveCorrupt(string text, string reason)
     {
-        Expected = StreamCodec.PeekHead(text) switch
+        BlockStream? stream = null;
+        switch (StreamCodec.PeekHead(text))
         {
-            null => null,
-            { End: true } => 0,
-            { Seq: var seq } => (seq + 1) % SeqMod,
-        };
-        return new CorruptLoss(reason);
+            case { Version: StreamCodec.ShiftBlockVersion, Seq: var seq }:
+                ShiftExpected = (seq + 1) % SeqMod;
+                stream = BlockStream.Shift;
+                break;
+            case { Version: StreamCodec.BlockVersion } head:
+                if (head.End)
+                {
+                    Restart();
+                }
+                else
+                {
+                    Expected = (head.Seq + 1) % SeqMod;
+                }
+
+                stream = BlockStream.Inputs;
+                break;
+            default:
+                Resync();
+                break;
+        }
+
+        return new CorruptLoss(reason, stream);
     }
 }

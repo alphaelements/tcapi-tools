@@ -879,7 +879,7 @@ describe("R-H4: subscription ownership", () => {
     await conn.subscribeEvents((e) => seen.push(e));
     port.feed(BLOCK_LINE(), emptyTsLine(3));
     expect(seen.map((e) => e.type)).toEqual(["events", "loss", "events"]);
-    expect(seen[1]).toEqual({ type: "loss", kind: "seq_gap", expected: 1, got: 3, missing: 2 });
+    expect(seen[1]).toEqual({ type: "loss", kind: "seq_gap", stream: "inputs", expected: 1, got: 3, missing: 2 });
     expect(seen[2]).toMatchObject({ seq: 3 });
   });
 
@@ -1056,7 +1056,7 @@ describe("R-H4: subscription ownership", () => {
     conn.logError = (m) => logged.push(m);
     const seen: PushEvent[] = [];
     await conn.subscribeEvents((e) => seen.push(e));
-    port.feed("! TS IAAAAAA=", BLOCK_LINE());
+    port.feed("! TS MAAAAAA=", BLOCK_LINE());
     expect(seen).toEqual([BLOCK]);
     expect(logged).toEqual([]);
   });

@@ -33,6 +33,63 @@ def empty_ts_line(seq: int) -> str:
     return "! TS " + base64.b64encode(block).decode("ascii")
 
 
+def all_golden_files() -> list[str]:
+    """Every transcript in the golden directory, by name (without ``.txt``):
+    the files the replay of the digital I/O commands reads (:data:`GOLDEN_FILES`)
+    and the ones of the instance and bus commands, which the typed-method replay
+    (``test_golden_api.py``) reads as well."""
+    return sorted(path.stem for path in GOLDEN_DIR.glob("*.txt"))
+
+
+#: The names of the harness directives (``~ <name> ...``) of the golden files:
+#: instructions to the simulator or the test bench (advance the clock, drive an
+#: input, arm a fault, expect a pin). A text replay against a fake port has no
+#: device behind it, so it skips them; a name not in this set is a directive
+#: this harness has never seen, and the replay of that case fails with a reason
+#: instead of passing for a transcript it did not play.
+KNOWN_DIRECTIVES = frozenset(
+    {
+        "advance",
+        "burst_drop",
+        "build",
+        "dtr",
+        "expect_burst",
+        "expect_clk",
+        "expect_clk_aligned",
+        "expect_i2c",
+        "expect_pins",
+        "expect_pwm",
+        "expect_pwm_aligned",
+        "expect_shift",
+        "expect_spi",
+        "expect_uart",
+        "fault",
+        "host_read",
+        "i2c_fault",
+        "i2c_target",
+        "reboot",
+        "send_hex",
+        "shift_part",
+        "spi_target",
+        "stream_loss",
+        "sync_edge",
+        "sync_pulse",
+        "sync_train",
+        "uart_peer",
+        "uart_rx",
+        "usb",
+    }
+)
+
+
+def is_known_directive(name: str) -> bool:
+    """Whether the harness knows the directive ``name`` (the first word after
+    ``~``). ``~ in=0x00000001`` (set the inputs) and ``~ clock_ppm=100``
+    (offset the clock) are written without a space, so their first word is the
+    whole ``key=value``."""
+    return name in KNOWN_DIRECTIVES or name.startswith(("in=", "clock_ppm="))
+
+
 GOLDEN_FILES = (
     "version-info",
     "map",
@@ -78,7 +135,17 @@ class Event:
     line_no: int = 0
 
 
-Step = Request | Directive | Event
+@dataclass
+class Vector:
+    """A codec vector of ``xfer-events.txt`` (not a replay transcript): the
+    block bytes in hex and the ``! TS`` line the device would send for them."""
+
+    bytes_hex: str
+    wire: str
+    line_no: int = 0
+
+
+Step = Request | Directive | Event | Vector
 
 
 @dataclass
@@ -137,16 +204,24 @@ def _read_response(lines: list[str], i: int, req: Request) -> int:
 
 def parse_file(name: str) -> list[Case]:
     path = GOLDEN_DIR / f"{name}.txt"
-    lines = path.read_text().split("\n")
+    return parse_text(name, path.read_text())
+
+
+def parse_text(name: str, text: str) -> list[Case]:
+    """The cases of one transcript given as text (``name`` only labels
+    errors)."""
+    lines = text.split("\n")
     cases: list[Case] = []
     title = ""
     case: Case | None = None
+    vector_bytes: str | None = None
     i = 0
     while i < len(lines):
         line = lines[i]
         i += 1
         if line == "":
             case = None
+            vector_bytes = None
             continue
         if line.startswith("# --- ") and line.endswith(" ---"):
             title = line[6:-4]
@@ -156,7 +231,16 @@ def parse_file(name: str) -> list[Case]:
         if case is None:
             case = Case(file=name, title=title)
             cases.append(case)
-        if line.startswith("> "):
+        if line.startswith("bytes: "):
+            vector_bytes = line[len("bytes: ") :].strip()
+        elif line.startswith("line: "):
+            if vector_bytes is None:
+                raise AssertionError(f"{name}.txt:{i}: vector line without bytes")
+            case.steps.append(
+                Vector(vector_bytes, line[len("line: ") :].strip(), line_no=i)
+            )
+            vector_bytes = None
+        elif line.startswith("> "):
             req = Request(text=line[2:], line_no=i)
             case.steps.append(req)
             i = _read_response(lines, i, req)
@@ -265,6 +349,13 @@ class ReplayPort(FakePort):
             step = self._steps.pop(0)
             if isinstance(step, Event):
                 self.feed(step.wire)
+            elif isinstance(step, Directive):
+                name = step.text.split(maxsplit=1)[0] if step.text.split() else ""
+                if not is_known_directive(name):
+                    self.mismatches.append(
+                        f"golden line {step.line_no}: directive `~ {name}` is not "
+                        "known to this harness; the case cannot be replayed"
+                    )
 
     def _respond(self, line: str) -> None:
         if self._handshake_pending and line.strip().lower() == "version":

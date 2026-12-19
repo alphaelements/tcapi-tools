@@ -93,7 +93,16 @@ class BadCommandError(SdkError):
 
 
 class BadParamError(SdkError):
+    """``ERR BAD_PARAM [fn=<id>]``: a parameter is invalid. ``function`` is
+    the instance named by the ``fn=`` datum, which the device adds when the
+    target is not (or not the right kind of) function instance."""
+
     code = "BAD_PARAM"
+
+    def __init__(self, message: str, function: str | None = None) -> None:
+        super().__init__(message)
+        #: The ``fn=<id>`` datum; ``None`` for a plain ``ERR BAD_PARAM``.
+        self.function = function
 
 
 class BadMapError(SdkError):
@@ -119,7 +128,25 @@ class BadMapError(SdkError):
 
 
 class BusyError(SdkError):
+    """``ERR BUSY [fn=<id>] [free=<n>]``: the device (or the instance
+    ``function``) is busy. ``free`` is the room the on-board burst buffer has
+    left for ``bus burst data``: nothing was taken, send the same bytes again
+    later."""
+
     code = "BUSY"
+
+    def __init__(
+        self,
+        message: str,
+        function: str | None = None,
+        free: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        #: The ``fn=<id>`` datum (a running function instance); ``None`` for
+        #: a plain ``ERR BUSY``.
+        self.function = function
+        #: The ``free=<n>`` datum of a refused ``bus burst data``.
+        self.free = free
 
 
 class FlashError(SdkError):
@@ -342,8 +369,6 @@ class UnsupportedFirmwareError(SdkError):
 
 _DEVICE_ERRORS: dict[str, tuple[type[SdkError], str]] = {
     "BAD_CMD": (BadCommandError, "unknown command"),
-    "BAD_PARAM": (BadParamError, "invalid parameter"),
-    "BUSY": (BusyError, "device is busy"),
     "FLASH": (FlashError, "flash write/read failed"),
     "TOO_LONG": (TooLongError, "payload too long"),
     "NOT_ARMED": (NotArmedError, "timestamp not armed"),
@@ -417,6 +442,24 @@ def _malformed(code: str, key: str) -> ParseError:
     return ParseError(f"malformed ERR (expected {key}=<value>): ERR {code}")
 
 
+def _busy(code: str, data: list[str]) -> SdkError:
+    """``ERR BUSY`` with its optional ``fn=`` and ``free=`` data. A ``free=``
+    that is not a number is a protocol violation, not a default."""
+    function = _keyed(code, data, "fn")
+    raw_free = _keyed(code, data, "free")
+    free: int | None = None
+    if raw_free is not None:
+        if not _DEC.fullmatch(raw_free):
+            return ParseError(f"malformed ERR BUSY (free= is not a number): ERR {code}")
+        free = int(raw_free)
+    suffix = (f" fn={function}" if function is not None else "") + (
+        f" free={free}" if free is not None else ""
+    )
+    return BusyError(
+        f"device error: BUSY (device is busy){suffix}", function=function, free=free
+    )
+
+
 def from_error_code(code: str) -> SdkError:
     """Map the text after ``ERR `` to a typed error.
 
@@ -441,6 +484,14 @@ def from_error_code(code: str) -> SdkError:
         return BadMapError(
             f"device error: BAD_MAP (map validation failed){suffix}", word=word
         )
+    if name == "BAD_PARAM":
+        function = _keyed(code, data, "fn")
+        suffix = f" fn={function}" if function is not None else ""
+        return BadParamError(
+            f"device error: BAD_PARAM (invalid parameter){suffix}", function=function
+        )
+    if name == "BUSY":
+        return _busy(code, data)
     if name == "OWNED_BY_FN":
         owner = _keyed(code, data, "owner")
         return OwnedByFnError(owner) if owner else _malformed(code, "owner")

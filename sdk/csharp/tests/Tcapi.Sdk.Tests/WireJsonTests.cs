@@ -50,9 +50,13 @@ public class WireJsonTests
             json);
         Assert.Equal(block, WireJson.Deserialize<EventBlock>(json));
         Assert.Equal(
-            "{\"expected\":5,\"got\":9,\"missing\":4}",
+            "{\"expected\":5,\"got\":9,\"missing\":4,\"stream\":\"inputs\"}",
             WireJson.Serialize(new SeqGapLoss(5, 9, 4)));
-        Assert.Equal("{\"reason\":\"x\"}", WireJson.Serialize(new CorruptLoss("x")));
+        Assert.Equal(
+            "{\"reason\":\"x\",\"stream\":null}", WireJson.Serialize(new CorruptLoss("x")));
+        Assert.Equal(
+            "{\"reason\":\"x\",\"stream\":\"shift\"}",
+            WireJson.Serialize(new CorruptLoss("x", BlockStream.Shift)));
         Assert.Equal(
             "{\"pushes\":2,\"events\":7}", WireJson.Serialize(new OverflowLoss(2, 7)));
     }

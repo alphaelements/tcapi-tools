@@ -17,7 +17,7 @@ import queue
 import threading
 from typing import TYPE_CHECKING
 
-from . import protocol
+from . import bus, instance, protocol
 from .discovery import discover, find_by_device_number, find_by_uid, select_sole_device
 from .errors import (
     InvalidArgumentError,
@@ -26,8 +26,10 @@ from .errors import (
     SdkError,
     UnsupportedFirmwareError,
 )
+from .fields import U32, Fields, require_count
 from .heartbeat import FailureCallback, Heartbeat, heartbeat_period
 from .safety import SafetyConfig
+from .stream import XferDiag, parse_xfer_diag
 from .transport import PortLike, Transport
 from .types import (
     PROTO_VERSION,
@@ -56,6 +58,19 @@ if TYPE_CHECKING:
     # Annotation-only (annotations are not evaluated at runtime here), so
     # this adds no runtime dependency; `typing.Self` needs Python 3.11.
     from typing_extensions import Self
+
+
+#: Most pages ``caps fn`` may take. The device has far fewer kinds than this
+#: would hold; the bound keeps a device that never stops paging from holding
+#: the caller.
+_CAPS_FN_MAX_PAGES = 64
+
+
+def _u32(what: str, value: int) -> int:
+    """A u32 argument of a command line."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= U32:
+        raise InvalidArgumentError(f"{what} {value} is not an unsigned 32-bit integer")
+    return value
 
 
 #: Pushes a subscriber may leave unread before the SDK starts dropping for
@@ -644,6 +659,477 @@ class Connection:
         with self._heartbeat_lock:
             if heartbeat in self._heartbeats:
                 self._heartbeats.remove(heartbeat)
+
+    # --- help and diagnostics ---
+
+    def help(self) -> list[str]:
+        """``help`` — the device's command list, one entry per line (counted
+        response); the two-space indent of the wire form is removed."""
+        data, lines = self._transport.command_counted("help")
+        count = require_count(data)
+        if count != len(lines):
+            raise ParseError(
+                f"help header announced {count} lines but {len(lines)} were read"
+            )
+        return [text.removeprefix("  ") for text in (line.rstrip() for line in lines)]
+
+    def xfer_diag(self) -> XferDiag:
+        """``xfer diag`` — the counters of the event stream: the longest
+        superloop pass, the fullest the event buffer got, the events lost, the
+        stalls and the blocks sent."""
+        return parse_xfer_diag(self._transport.command("xfer diag"))
+
+    # --- capabilities and map (function instances) ---
+
+    def caps_fn_page(self, start: int | None = None) -> instance.FnCapsPage:
+        """``caps fn [<from>]`` — one page of the per-kind capabilities.
+        ``start`` is the ``next`` of the page before; omitted it asks for the
+        first page. A page past the last kind is ``ERR BAD_PARAM``."""
+        command = "caps fn" if start is None else f"caps fn {_u32('from', start)}"
+        header, lines = self._transport.command_counted(command)
+        page = instance.parse_fn_caps_page(header, lines)
+        # A page that does not move forward would loop a caller forever.
+        if page.next is not None and page.next <= (start or 0):
+            raise ParseError(
+                f"caps fn page asked for next={page.next} from {start or 0}: {header}"
+            )
+        return page
+
+    def caps_fn(self) -> list[instance.FnCaps]:
+        """``caps fn`` — the capabilities of every kind the device announces,
+        following the ``next=`` of each page until a page has none. A kind
+        this SDK does not know is returned with ``kind.known`` false."""
+        rows: list[instance.FnCaps] = []
+        start: int | None = None
+        for _ in range(_CAPS_FN_MAX_PAGES):
+            page = self.caps_fn_page(start)
+            rows.extend(page.rows)
+            if page.next is None:
+                return rows
+            start = page.next
+        raise ParseError(f"caps fn did not end after {_CAPS_FN_MAX_PAGES} pages")
+
+    def map_usage(self) -> list[instance.KindUsage]:
+        """``map usage`` — what is left of each kind next to the current
+        map."""
+        header, lines = self._transport.command_counted("map usage")
+        return instance.parse_map_usage(header, lines)
+
+    def map_stage_begin(self, count: int) -> None:
+        """``map stage count=<n>`` — announce a draft of ``count`` rows.
+        Staging changes nothing on the device until :meth:`map_commit`."""
+        self._transport.command(f"map stage count={_u32('count', count)}")
+
+    def map_stage_row(self, index: int, count: int, data: str) -> None:
+        """``map stage row=<index> of=<count> data=<data>`` — one row of the
+        draft (at most 256 bytes with the prefix)."""
+        self._transport.command(
+            f"map stage row={_u32('row', index)} of={_u32('count', count)} data={data}"
+        )
+
+    def map_stage(self, draft: str) -> None:
+        """Stage a whole draft: ``map stage count=<n>``, then the rows
+        (:func:`~tcapi.instance.map_stage_lines`). The draft is the text of a
+        v3 map file (``version=3;[pins];...;[fn.<id>];kind=...``). It replaces
+        the draft the device holds; nothing is applied until
+        :meth:`map_commit`. Not atomic on the wire: when a row is refused the
+        error is raised at once and the rows already sent stay staged."""
+        for line in instance.map_stage_lines(draft):
+            self._transport.command(line)
+
+    def map_check(self) -> None:
+        """``map check`` — check the staged draft without applying it. Returns
+        when the draft is acceptable; a refusal is a
+        :class:`~tcapi.errors.BadMapError` or
+        :class:`~tcapi.errors.NoResourceError` with the continuation lines, and
+        a :class:`~tcapi.errors.BadParamError` when the rows are missing."""
+        header, _ = self._transport.command_counted("map check")
+        issues = require_count(header)
+        if issues != 0:
+            raise ParseError(f"map check answered OK with {issues} issues: {header}")
+
+    def map_commit(self, force: bool = False) -> list[instance.MapChange]:
+        """``map commit [force]`` — apply the staged draft and report what
+        happened to each function instance. Without ``force`` a running
+        instance that the draft changes is refused (``ERR BUSY fn=<id>``). A
+        successful commit also resets the pattern engine and disarms the
+        timestamp engine."""
+        header, lines = self._transport.command_counted(
+            "map commit force" if force else "map commit"
+        )
+        return instance.parse_map_commit(header, lines)
+
+    # --- pwm ---
+
+    def pwm_set(self, fn_id: str, spec: instance.PwmSet) -> instance.PwmSetResult:
+        """``pwm set <id> ...`` — set frequency and duty (or pulse width) of a
+        PWM instance; takes effect at the next period boundary while it
+        runs."""
+        return instance.parse_pwm_set(
+            self._transport.command(instance.pwm_set_command(fn_id, spec))
+        )
+
+    def pwm_start(self, ids: list[str]) -> None:
+        """``pwm start <id>[,<id>...]`` — start the counters together."""
+        self._transport.command(f"pwm start {instance.fn_id_list(ids)}")
+
+    def pwm_stop(self, ids: list[str]) -> None:
+        """``pwm stop <id>[,<id>...]`` — stop at once; the pads fall Low."""
+        self._transport.command(f"pwm stop {instance.fn_id_list(ids)}")
+
+    def pwm_state(self, fn_id: str) -> instance.RunState:
+        """``pwm state <id>`` — running or not, and the duty in percent."""
+        data = self._transport.command(f"pwm state {instance.check_fn_id(fn_id)}")
+        return instance.parse_run_state("pwm state", data)
+
+    # --- servo ---
+
+    def servo_set(
+        self, fn_id: str, target: instance.ServoTarget
+    ) -> instance.ServoSetResult:
+        """``servo set <id> pulse_us=<d>|angle_deg=<d>`` — set the position
+        and start the servo."""
+        return instance.parse_servo_set(
+            self._transport.command(instance.servo_set_command(fn_id, target))
+        )
+
+    def servo_move(
+        self,
+        fn_id: str,
+        target: instance.ServoTarget,
+        speed: instance.ServoSpeed,
+    ) -> None:
+        """``servo move <id> <target> <speed>`` — move at a limited speed; the
+        end is ``! SERVO_DONE``."""
+        self._transport.command(instance.servo_move_command(fn_id, target, speed))
+
+    def servo_release(self, fn_id: str) -> None:
+        """``servo release <id>`` — stop the pulses and leave the servo
+        free."""
+        self._transport.command(f"servo release {instance.check_fn_id(fn_id)}")
+
+    def servo_start(self, ids: list[str]) -> None:
+        """``servo start <id>[,<id>...]`` — start the pulses together."""
+        self._transport.command(f"servo start {instance.fn_id_list(ids)}")
+
+    def servo_stop(self, ids: list[str]) -> None:
+        """``servo stop <id>[,<id>...]`` — stop the pulses."""
+        self._transport.command(f"servo stop {instance.fn_id_list(ids)}")
+
+    def servo_state(self, fn_id: str) -> instance.RunState:
+        """``servo state <id>`` — running or not, and the pulse width in
+        microseconds."""
+        data = self._transport.command(f"servo state {instance.check_fn_id(fn_id)}")
+        return instance.parse_run_state("servo state", data)
+
+    # --- clock output ---
+
+    def clk_set(self, fn_id: str, spec: instance.ClkSet) -> instance.ClkSetResult:
+        """``clk set <id> ...`` — set the frequency and duty of a clock
+        output."""
+        return instance.parse_clk_set(
+            self._transport.command(instance.clk_set_command(fn_id, spec))
+        )
+
+    def clk_start(self, ids: list[str], start: instance.ClkStart | None = None) -> None:
+        """``clk start <id>[,<id>...] [pulses=<n>] [phase_deg=...]`` — start
+        the outputs together; a counted run ends with ``! CLK_DONE``."""
+        self._transport.command(
+            instance.clk_start_command(ids, start or instance.ClkStart())
+        )
+
+    def clk_stop(self, ids: list[str]) -> None:
+        """``clk stop <id>[,<id>...]`` — stop; the pulse in progress
+        finishes."""
+        self._transport.command(f"clk stop {instance.fn_id_list(ids)}")
+
+    def clk_state(self, fn_id: str) -> instance.RunState:
+        """``clk state <id>`` — running or not, and the frequency in Hz."""
+        data = self._transport.command(f"clk state {instance.check_fn_id(fn_id)}")
+        return instance.parse_run_state("clk state", data)
+
+    # --- shift registers ---
+
+    def shift_cfg(
+        self, fn_id: str, cfg: instance.ShiftCfg | None = None
+    ) -> instance.ShiftConfig:
+        """``shift cfg <id> [key=value...]`` — configure a shift register
+        instance and answer the values in effect. With no key set it only
+        asks."""
+        command = instance.shift_cfg_command(fn_id, cfg or instance.ShiftCfg())
+        return instance.parse_shift_config(self._transport.command(command))
+
+    def shift_get(self, fn_id: str) -> instance.ShiftValue:
+        """``shift get <id>`` — read an input register once, or the shadow of
+        an output register."""
+        data = self._transport.command(f"shift get {instance.check_fn_id(fn_id)}")
+        return instance.parse_shift_value(data)
+
+    def shift_set(self, fn_id: str, bits: int | None, value: bytes) -> None:
+        """``shift set <id> [bits=<n>] value=0x<hex>`` — shift a value out of
+        an output register and latch it. ``value`` is big endian."""
+        self._transport.command(instance.shift_set_command(fn_id, bits, value))
+
+    def shift_update(self, fn_id: str, bit: int, level: bool) -> None:
+        """``shift update <id> bit=<n> value=<0|1>`` — change one bit of an
+        output register and shift the whole value out again."""
+        self._transport.command(
+            f"shift update {instance.check_fn_id(fn_id)} "
+            f"bit={_u32('bit', bit)} value={1 if level else 0}"
+        )
+
+    def shift_start(self, fn_id: str, start: instance.ShiftStart | None = None) -> None:
+        """``shift start <id> [...]`` — start a periodic capture, or enable
+        the outputs of an output register."""
+        self._transport.command(
+            instance.shift_start_command(fn_id, start or instance.ShiftStart())
+        )
+
+    def shift_stop(self, fn_id: str) -> None:
+        """``shift stop <id>`` — stop a periodic capture or disable the
+        outputs."""
+        self._transport.command(f"shift stop {instance.check_fn_id(fn_id)}")
+
+    def shift_read(self, fn_id: str, maximum: int | None = None) -> instance.ShiftRead:
+        """``shift read <id> [max=<n>]`` — take the samples of a periodic
+        capture (``ERR BUSY`` while ``subscribe on`` delivers them)."""
+        command = f"shift read {instance.check_fn_id(fn_id)}"
+        if maximum is not None:
+            command += f" max={_u32('max', maximum)}"
+        header, lines = self._transport.command_counted(command)
+        return instance.parse_shift_read(header, lines)
+
+    # --- one-shot bus transaction ---
+
+    def bus_xfer(
+        self,
+        fn_id: str,
+        target: bus.BusTarget = bus.NO_TARGET,
+        tx: bytes | None = None,
+        rx: int | None = None,
+        unstick: bool = False,
+    ) -> bus.XferResult:
+        """``bus xfer <id> [addr=<a>|cs=<n>] [tx=<hex>] [rx=<n>]
+        [unstick=1]`` — one transfer on an SPI or I2C instance, whichever kind
+        the id names. The answer has the form of the kind (``wrote`` is set for
+        I2C only)."""
+        return bus.parse_xfer_result(
+            self._transport.command(
+                bus.bus_xfer_command(fn_id, target, tx, rx, unstick)
+            )
+        )
+
+    # --- spi ---
+
+    def spi_caps(self) -> bus.SpiCaps:
+        """``spi caps`` — the limits of the SPI controller."""
+        return bus.parse_spi_caps(self._transport.command("spi caps"))
+
+    def spi_cfg(self, fn_id: str, cfg: bus.SpiCfg | None = None) -> bus.SpiConfig:
+        """``spi cfg <id> ...`` — replace the configuration of an SPI instance
+        and start it; answers the values the controller keeps."""
+        command = bus.spi_cfg_command(fn_id, cfg or bus.SpiCfg())
+        return bus.parse_spi_config(self._transport.command(command))
+
+    def spi_xfer(
+        self,
+        fn_id: str,
+        cs: int | None = None,
+        tx: bytes | None = None,
+        rx: int | None = None,
+    ) -> bus.XferResult:
+        """``spi xfer <id> [cs=<n>] [tx=<hex>] [rx=<n>]`` — one CS frame of
+        ``max(tx, rx)`` words. A word of n bits is ``ceil(n / 8)`` bytes, big
+        endian."""
+        return bus.parse_xfer_result(
+            self._transport.command(bus.spi_xfer_command(fn_id, cs, tx, rx))
+        )
+
+    # --- i2c ---
+
+    def i2c_caps(self) -> bus.I2cCaps:
+        """``i2c caps`` — the limits of the I2C controller."""
+        return bus.parse_i2c_caps(self._transport.command("i2c caps"))
+
+    def i2c_cfg(self, fn_id: str, cfg: bus.I2cCfg | None = None) -> bus.I2cConfig:
+        """``i2c cfg <id> ...`` — replace the configuration of an I2C instance
+        and start it; answers the values the controller keeps."""
+        command = bus.i2c_cfg_command(fn_id, cfg or bus.I2cCfg())
+        return bus.parse_i2c_config(self._transport.command(command))
+
+    def i2c_read(
+        self, fn_id: str, addr: int, rx: int, unstick: bool = False
+    ) -> bus.XferResult:
+        """``i2c read <id> addr=<a> rx=<n> [unstick=1]`` — read ``rx``
+        bytes."""
+        command = bus.i2c_command("read", fn_id, addr, None, rx, unstick)
+        return bus.parse_xfer_result(self._transport.command(command))
+
+    def i2c_write(
+        self, fn_id: str, addr: int, tx: bytes, unstick: bool = False
+    ) -> bus.XferResult:
+        """``i2c write <id> addr=<a> tx=<hex> [unstick=1]`` — write ``tx``."""
+        command = bus.i2c_command("write", fn_id, addr, tx, None, unstick)
+        return bus.parse_xfer_result(self._transport.command(command))
+
+    def i2c_write_read(
+        self, fn_id: str, addr: int, tx: bytes, rx: int, unstick: bool = False
+    ) -> bus.XferResult:
+        """``i2c write_read <id> addr=<a> tx=<hex> rx=<n> [unstick=1]`` —
+        write, then read after a repeated START, in one transaction."""
+        command = bus.i2c_command("write_read", fn_id, addr, tx, rx, unstick)
+        return bus.parse_xfer_result(self._transport.command(command))
+
+    def i2c_scan(self, fn_id: str, unstick: bool = False) -> bus.I2cScan:
+        """``i2c scan <id> [unstick=1]`` — ask 0x08 to 0x77 with an
+        address-only write and list the ones that acknowledged."""
+        command = f"i2c scan {instance.check_fn_id(fn_id)}"
+        if unstick:
+            command += " unstick=1"
+        return bus.parse_i2c_scan(self._transport.command(command))
+
+    # --- uart ---
+
+    def uart_caps(self) -> bus.UartCaps:
+        """``uart caps`` — the limits of the UART controller."""
+        return bus.parse_uart_caps(self._transport.command("uart caps"))
+
+    def uart_cfg(self, fn_id: str, cfg: bus.UartCfg | None = None) -> bus.UartConfig:
+        """``uart cfg <id> ...`` — replace the configuration of a UART
+        instance and start it; answers the baud rate the divider really
+        gives."""
+        command = bus.uart_cfg_command(fn_id, cfg or bus.UartCfg())
+        return bus.parse_uart_config(self._transport.command(command))
+
+    def uart_send(self, fn_id: str, tx: bytes) -> int:
+        """``uart send <id> tx=<hex>`` — queue bytes for sending; returns the
+        number queued. The end of the frame is ``! UART_TX_DONE``."""
+        return bus.parse_uart_queued(
+            self._transport.command(bus.uart_send_command(fn_id, tx))
+        )
+
+    def uart_rx(self, fn_id: str, on: bool) -> None:
+        """``uart rx <id> on|off`` — start or stop the receive push
+        (``! UART_RX``)."""
+        word = "on" if on else "off"
+        data = self._transport.command(f"uart rx {instance.check_fn_id(fn_id)} {word}")
+        f = Fields("uart rx", data, ("rx",))
+        if f.raw("rx") != word:
+            raise f.invalid("rx")
+
+    # --- sequences ---
+
+    def bus_seq_caps(self) -> bus.SeqCaps:
+        """``bus seq caps`` — the limits of the on-board sequence."""
+        return bus.parse_seq_caps(self._transport.command("bus seq caps"))
+
+    def bus_seq_begin(self, fn_id: str) -> None:
+        """``bus seq begin <id>`` — start collecting a sequence that does not
+        fit one line."""
+        self._transport.command(f"bus seq begin {instance.check_fn_id(fn_id)}")
+
+    def bus_seq_add(self, fn_id: str, ops: list[bus.SeqOp]) -> None:
+        """``bus seq add <id> <ops...>`` — add operations to the collected
+        sequence (at most 256 operations and 4096 bytes in all; the count so
+        far is in the ``SeqBuilding`` answer of :meth:`bus_seq_result`)."""
+        self._transport.command(bus.seq_command("add", fn_id, ops))
+
+    def bus_seq_run(self, fn_id: str, ops: list[bus.SeqOp]) -> bus.SeqStarted:
+        """``bus seq run <id> <ops...>`` — check the operations and start them
+        as a new sequence. At least one operation is required; to run the ones
+        collected with :meth:`bus_seq_begin` and :meth:`bus_seq_add`, use
+        :meth:`bus_seq_run_staged`. The end is ``! SEQ_DONE``."""
+        if not ops:
+            raise InvalidArgumentError(
+                "bus_seq_run needs at least one operation "
+                "(bus_seq_run_staged runs the collected ones)"
+            )
+        return bus.parse_seq_started(
+            self._transport.command(bus.seq_command("run", fn_id, ops))
+        )
+
+    def bus_seq_run_staged(self, fn_id: str) -> bus.SeqStarted:
+        """``bus seq run <id>`` — check and start the operations collected
+        with :meth:`bus_seq_begin` and :meth:`bus_seq_add` (SPEC-P4-INST-004).
+        The end is ``! SEQ_DONE``."""
+        return bus.parse_seq_started(
+            self._transport.command(bus.seq_command("run", fn_id, []))
+        )
+
+    def bus_seq_abort(self, fn_id: str) -> int:
+        """``bus seq abort <id>`` — stop the running sequence; returns the
+        step it was at."""
+        return bus.parse_seq_aborted(
+            self._transport.command(f"bus seq abort {instance.check_fn_id(fn_id)}")
+        )
+
+    def bus_seq_result(
+        self, fn_id: str, offset: int | None = None, length: int | None = None
+    ) -> bus.SeqStatus:
+        """``bus seq result <id> [offset=<n>] [len=<n>]`` — state, position,
+        error, times and the bytes read (at most ``result_chunk`` a call);
+        while a sequence is being collected, the operations collected so far."""
+        command = f"bus seq result {instance.check_fn_id(fn_id)}"
+        if offset is not None:
+            command += f" offset={_u32('offset', offset)}"
+        if length is not None:
+            command += f" len={_u32('len', length)}"
+        return bus.parse_seq_status(self._transport.command(command))
+
+    # --- bursts ---
+
+    def bus_burst_caps(self) -> bus.BurstCaps:
+        """``bus burst caps`` — the limits of bulk transfers."""
+        return bus.parse_burst_caps(self._transport.command("bus burst caps"))
+
+    def bus_burst_rx(
+        self,
+        fn_id: str,
+        target: bus.BusTarget,
+        length: int,
+        tx: bytes | None = None,
+        unstick: bool = False,
+    ) -> bus.BurstRxStarted:
+        """``bus burst rx <id> ... len=<n> [tx=<hex>] [unstick=1]`` — open a
+        receive burst. The data arrives as ``! BD`` blocks and the end as
+        ``! BURST_DONE``."""
+        command = bus.burst_command("rx", fn_id, target, length, tx, unstick)
+        return bus.parse_burst_rx_started(self._transport.command(command))
+
+    def bus_burst_tx(
+        self,
+        fn_id: str,
+        target: bus.BusTarget,
+        length: int,
+        unstick: bool = False,
+    ) -> bus.BurstTxStarted:
+        """``bus burst tx <id> ... len=<n> [unstick=1]`` — open a transmit
+        burst; give the data with :meth:`bus_burst_data`."""
+        command = bus.burst_command("tx", fn_id, target, length, None, unstick)
+        return bus.parse_burst_tx_started(self._transport.command(command))
+
+    def bus_burst_data(self, fn_id: str, data: bytes) -> int:
+        """``bus burst data <id> <hex>`` — hand bytes to the transmit burst;
+        returns the free room of the buffer. A refusal because the data does
+        not fit is a :class:`~tcapi.errors.BusyError` with ``free`` set:
+        nothing was taken, send the same bytes again later."""
+        if not data:
+            raise InvalidArgumentError("burst data needs at least one byte")
+        command = f"bus burst data {instance.check_fn_id(fn_id)} {data.hex()}"
+        return bus.parse_burst_free(self._transport.command(command))
+
+    def bus_burst_abort(self, fn_id: str) -> int:
+        """``bus burst abort <id>`` — stop the burst and close the frame;
+        returns the bytes moved on the bus."""
+        return bus.parse_burst_bytes(
+            self._transport.command(f"bus burst abort {instance.check_fn_id(fn_id)}")
+        )
+
+    def bus_burst_stat(self, fn_id: str) -> bus.BurstStat:
+        """``bus burst stat <id>`` — where the burst stands."""
+        return bus.parse_burst_stat(
+            self._transport.command(f"bus burst stat {instance.check_fn_id(fn_id)}")
+        )
 
     # --- escape hatch ---
 

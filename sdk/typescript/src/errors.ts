@@ -59,8 +59,6 @@ export enum ErrorCode {
 
 /** Device `ERR <NAME>` -> (code, description). Anything else is UnknownDevice. */
 const DEVICE_ERRORS: ReadonlyMap<string, readonly [ErrorCode, string]> = new Map([
-  ["BAD_PARAM", [ErrorCode.BadParam, "invalid parameter"]],
-  ["BUSY", [ErrorCode.Busy, "device is busy"]],
   ["FLASH", [ErrorCode.Flash, "flash write/read failed"]],
   ["TOO_LONG", [ErrorCode.TooLong, "payload too long"]],
   ["NOT_ARMED", [ErrorCode.NotArmed, "timestamp not armed"]],
@@ -124,7 +122,7 @@ export function nakAtToString(at: NakAt): string {
   return at.kind === "data" ? `data${at.index}` : at.kind;
 }
 
-function parseNakAt(text: string): NakAt | undefined {
+export function parseNakAt(text: string): NakAt | undefined {
   if (text === "addr" || text === "addr_r") return { kind: text };
   const digits = /^data(\d+)$/.exec(text)?.[1];
   if (digits === undefined) return undefined;
@@ -136,6 +134,11 @@ function parseNakAt(text: string): NakAt | undefined {
 export type StuckLines = "sda" | "scl" | "sda_scl";
 
 const STUCK_LINES: readonly StuckLines[] = ["sda", "scl", "sda_scl"];
+
+/** The lines of a wire word (`sda`, `scl`, `sda_scl`), or `undefined`. */
+export function parseStuckLines(text: string | undefined): StuckLines | undefined {
+  return STUCK_LINES.find((l) => l === text);
+}
 
 export class SdkError extends Error {
   readonly code: ErrorCode;
@@ -197,6 +200,10 @@ export class SdkError extends Error {
         const word = data.find((t) => !t.includes("="));
         return new BadMapError(word);
       }
+      case "BAD_PARAM":
+        return new BadParamError(keyed(data, "fn"));
+      case "BUSY":
+        return SdkError.busy(text, data);
       case "NO_RESOURCE":
         return new NoResourceError();
       case "OWNED_BY_FN": {
@@ -238,6 +245,17 @@ export class SdkError extends Error {
     return err;
   }
 
+  /** `ERR BUSY` with its optional `fn=` and `free=` data; a `free=` that is not a number is a protocol violation. */
+  private static busy(text: string, data: readonly string[]): SdkError {
+    const free = keyed(data, "free");
+    if (free === undefined) return new BusyError(keyed(data, "fn"));
+    const n = /^\d+$/.test(free) ? Number(free) : Number.NaN;
+    if (!Number.isSafeInteger(n) || n > U32_MAX) {
+      return SdkError.parse(`malformed ERR BUSY (free= is not a number): ERR ${text}`);
+    }
+    return new BusyError(keyed(data, "fn"), n);
+  }
+
   private static exclusive(text: string, tokens: readonly string[]): SdkError {
     let group: number | undefined;
     let mask: number | undefined;
@@ -272,6 +290,47 @@ function keyed(tokens: readonly string[], key: string): string | undefined {
 
 function malformed(text: string, key: string): SdkError {
   return SdkError.parse(`malformed ERR (expected ${key}=<value>): ERR ${text}`);
+}
+
+/**
+ * `ERR BAD_PARAM [fn=<id>]`: a parameter is invalid. `function` is the
+ * instance named by the `fn=` datum, which the device adds when the target is
+ * not (or not the right kind of) function instance.
+ */
+export class BadParamError extends SdkError {
+  /** The `fn=<id>` datum; `undefined` for a plain `ERR BAD_PARAM`. */
+  readonly function: string | undefined;
+
+  constructor(fn?: string) {
+    super(
+      ErrorCode.BadParam,
+      `device error: BAD_PARAM (invalid parameter)${fn === undefined ? "" : ` fn=${fn}`}`,
+    );
+    this.name = "BadParamError";
+    this.function = fn;
+  }
+}
+
+/**
+ * `ERR BUSY [fn=<id>] [free=<n>]`: the device (or the instance `function`) is
+ * busy. `free` is the room the on-board burst buffer has left for
+ * `busBurstData`.
+ */
+export class BusyError extends SdkError {
+  /** The `fn=<id>` datum (a running function instance); `undefined` for a plain `ERR BUSY`. */
+  readonly function: string | undefined;
+  /** The `free=<n>` datum of a refused `busBurstData`. */
+  readonly free: number | undefined;
+
+  constructor(fn?: string, free?: number) {
+    super(
+      ErrorCode.Busy,
+      `device error: BUSY (device is busy)${fn === undefined ? "" : ` fn=${fn}`}${free === undefined ? "" : ` free=${free}`}`,
+    );
+    this.name = "BusyError";
+    this.function = fn;
+    this.free = free;
+  }
 }
 
 /**

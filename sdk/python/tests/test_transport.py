@@ -661,10 +661,10 @@ class TestStreamLoss:
         assert isinstance(events[2], EventBlock) and events[2].seq == 3
 
     def test_a_version_2_block_is_dropped_without_a_loss_or_a_gap(self, setup):
-        # A shift-sample block (version 2, head 0x20) is valid traffic this
-        # decoder does not read: it neither fails nor moves the numbering.
+        # A block of version 3 (head 0x30) is valid traffic of a newer device
+        # this decoder does not read: it neither fails nor moves the numbering.
         events = self.feed_and_collect(
-            setup, "! TS IAAAAAA=", INPUT_EVENT, empty_ts_line(1), expect=2
+            setup, "! TS MAAAAAA=", INPUT_EVENT, empty_ts_line(1), expect=2
         )
         assert events[0] == INPUT_BLOCK
         assert isinstance(events[1], EventBlock) and events[1].seq == 1

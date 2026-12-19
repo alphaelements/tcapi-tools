@@ -15,7 +15,7 @@ namespace Tcapi.Sdk;
 /// transport reader thread and must not call back into the connection.
 /// The connection is <see cref="IDisposable"/> and closes the port on
 /// dispose.</summary>
-public sealed class Connection : IDisposable
+public sealed partial class Connection : IDisposable
 {
     private readonly Transport _transport;
     private readonly string _portPath;

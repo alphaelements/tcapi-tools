@@ -67,6 +67,7 @@ internal sealed class WireEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
         typeof(WireEnumConverter<PatternState>),
         typeof(WireEnumConverter<EdgeMode>),
         typeof(WireEnumConverter<TimeKind>),
+        typeof(WireEnumConverter<BlockStream>),
         typeof(WireEnumConverter<SyncServo>),
         typeof(WireEnumConverter<SyncStartState>),
         typeof(WireEnumConverter<StartDropReason>),
@@ -102,6 +103,7 @@ internal sealed class WireEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
 [JsonSerializable(typeof(PatternState))]
 [JsonSerializable(typeof(EdgeMode))]
 [JsonSerializable(typeof(TimeKind))]
+[JsonSerializable(typeof(BlockStream))]
 [JsonSerializable(typeof(SyncServo))]
 [JsonSerializable(typeof(SyncStartState))]
 [JsonSerializable(typeof(StartDropReason))]

@@ -18,8 +18,109 @@ import {
   selectSoleDevice,
 } from "./discovery.js";
 import { ErrorCode, SdkError } from "./errors.js";
+import { Fields, requireCount, U32_MAX as FIELD_U32_MAX } from "./fields.js";
+import {
+  bytesToHex,
+  checkFnId,
+  clkSetCommand,
+  clkStartCommand,
+  fnIdList,
+  mapStageLines,
+  parseClkSet,
+  parseFnCapsPage,
+  parseMapCommit,
+  parseMapUsage,
+  parsePwmSet,
+  parseRunState,
+  parseServoSet,
+  parseShiftConfig,
+  parseShiftRead,
+  parseShiftValue,
+  pwmSetCommand,
+  servoMoveCommand,
+  servoSetCommand,
+  shiftCfgCommand,
+  shiftSetCommand,
+  shiftStartCommand,
+  type ClkSet,
+  type ClkSetResult,
+  type ClkStart,
+  type FnCaps,
+  type FnCapsPage,
+  type KindUsage,
+  type MapChange,
+  type PwmSet,
+  type PwmSetResult,
+  type RunState,
+  type ServoSetResult,
+  type ServoSpeed,
+  type ServoTarget,
+  type ShiftCfg,
+  type ShiftChange,
+  type ShiftConfig,
+  type ShiftRead,
+  type ShiftStart,
+  type ShiftValue,
+  type ShiftBlock,
+} from "./instance.js";
+import {
+  burstCommand,
+  busXferCommand,
+  i2cCfgCommand,
+  i2cCommand,
+  parseBurstBytes,
+  parseBurstCaps,
+  parseBurstFree,
+  parseBurstRxStarted,
+  parseBurstStat,
+  parseBurstTxStarted,
+  parseI2cCaps,
+  parseI2cConfig,
+  parseI2cScan,
+  parseSeqAborted,
+  parseSeqCaps,
+  parseSeqStarted,
+  parseSeqStatus,
+  parseSpiCaps,
+  parseSpiConfig,
+  parseUartCaps,
+  parseUartConfig,
+  parseUartQueued,
+  parseXferResult,
+  seqCommand,
+  spiCfgCommand,
+  spiXferCommand,
+  uartCfgCommand,
+  uartSendCommand,
+  type BurstBlock,
+  type BurstCaps,
+  type BurstDone,
+  type BurstRxStarted,
+  type BurstStat,
+  type BurstTxStarted,
+  type BusTarget,
+  type I2cCaps,
+  type I2cCfg,
+  type I2cConfig,
+  type I2cScan,
+  type SeqCaps,
+  type SeqDone,
+  type SeqOp,
+  type SeqStarted,
+  type SeqStatus,
+  type SpiCaps,
+  type SpiCfg,
+  type SpiConfig,
+  type UartCaps,
+  type UartCfg,
+  type UartConfig,
+  type UartRx,
+  type XferResult,
+} from "./bus.js";
+
 import { Heartbeat } from "./heartbeat.js";
 import * as protocol from "./protocol.js";
+import { parseXferDiag, type XferDiag } from "./stream.js";
 import { Transport, type PortLike } from "./transport.js";
 import {
   type Capabilities,
@@ -66,6 +167,24 @@ export interface ConnectionEvents {
    * `FEAT_WDOG`). The event can be missed; `safety()` is the source of truth.
    */
   failsafe: [{ cause: "wdog" | "usb" }];
+  /** `! TS` shift block (version 2): periodic samples of a `shift_in_per` instance. */
+  "shift-samples": [ShiftBlock];
+  /** `! SHIFT_CHANGE`: a periodic shift register input changed. */
+  "shift-change": [ShiftChange];
+  /** `! CLK_DONE fn=<id>`: a counted clock output sent its last pulse. */
+  "clk-done": [{ function: string }];
+  /** `! SERVO_DONE fn=<id>`: a speed-limited servo move reached its target. */
+  "servo-done": [{ function: string }];
+  /** `! SEQ_DONE`: an on-board bus sequence ended. */
+  "seq-done": [SeqDone];
+  /** `! UART_RX`: bytes (or a framing error) received by a UART instance. */
+  "uart-rx": [UartRx];
+  /** `! UART_TX_DONE fn=<id>`: the last stop bit of a `uartSend` is out. */
+  "uart-tx-done": [{ function: string }];
+  /** `! BD`: one data block of a receive burst (judge it with a `BurstReceiver`). */
+  "burst-data": [BurstBlock];
+  /** `! BURST_DONE`: a burst ended. */
+  "burst-done": [BurstDone];
   /**
    * A subscription change started by `on` / `off` of "events" failed.
    * With no listener Node throws, so the failure is never silent; use
@@ -85,6 +204,14 @@ const DEFINITE_ANSWERS: ReadonlySet<ErrorCode> = new Set([
   ErrorCode.BadCommand,
   ErrorCode.BadParam,
 ]);
+
+/** A u32 argument of a command line. */
+function checkU32(what: string, value: number): number {
+  if (!Number.isInteger(value) || value < 0 || value > FIELD_U32_MAX) {
+    throw SdkError.invalidArgument(`${what} ${value} is not an unsigned 32-bit integer`);
+  }
+  return value;
+}
 
 /** `0x` + 8 lower-case hex digits, the form of the device's masks. */
 function hex32(value: number): string {
@@ -637,6 +764,451 @@ export class Connection {
     return heartbeat;
   }
 
+  // --- help and diagnostics ---
+
+  /**
+   * `help` — the device's command list, one entry per line (counted response);
+   * the two-space indent of the wire form is removed.
+   */
+  async help(): Promise<string[]> {
+    const [data, lines] = await this.transport.commandCounted("help");
+    const count = requireCount(data);
+    if (count !== lines.length) {
+      throw SdkError.parse(`help header announced ${count} lines but ${lines.length} were read`);
+    }
+    return lines.map((line) => {
+      const text = line.trimEnd();
+      return text.startsWith("  ") ? text.slice(2) : text;
+    });
+  }
+
+  /**
+   * `xfer diag` — the counters of the event stream: the longest superloop pass,
+   * the fullest the event buffer got, the events lost, the stalls and the
+   * blocks sent.
+   */
+  async xferDiag(): Promise<XferDiag> {
+    return parseXferDiag(await this.transport.command("xfer diag"));
+  }
+
+  // --- capabilities and map (function instances) ---
+
+  /**
+   * `caps fn [<from>]` — one page of the per-kind capabilities. `from` is the
+   * `next` of the page before; omitted it asks for the first page. A page past
+   * the last kind is `ERR BAD_PARAM`.
+   */
+  async capsFnPage(from?: number): Promise<FnCapsPage> {
+    const cmd = from === undefined ? "caps fn" : `caps fn ${from}`;
+    const [header, lines] = await this.transport.commandCounted(cmd);
+    const page = parseFnCapsPage(header, lines);
+    // A page that does not move forward would loop a caller forever.
+    if (page.next !== null && page.next <= (from ?? 0)) {
+      throw SdkError.parse(`caps fn page asked for next=${page.next} from ${from ?? 0}: ${header}`);
+    }
+    return page;
+  }
+
+  /**
+   * `caps fn` — the capabilities of every kind the device announces, following
+   * the `next=` of each page until a page has none. A kind this SDK does not
+   * know is returned as `{ unknown }`.
+   */
+  async capsFn(): Promise<FnCaps[]> {
+    // The device has far fewer than this many kinds; the bound keeps a device
+    // that never stops paging from holding the caller.
+    const MAX_PAGES = 64;
+    const rows: FnCaps[] = [];
+    let from: number | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const answer = await this.capsFnPage(from);
+      rows.push(...answer.rows);
+      if (answer.next === null) return rows;
+      from = answer.next;
+    }
+    throw SdkError.parse(`caps fn did not end after ${MAX_PAGES} pages`);
+  }
+
+  /** `map usage` — what is left of each kind next to the current map. */
+  async mapUsage(): Promise<KindUsage[]> {
+    const [header, lines] = await this.transport.commandCounted("map usage");
+    return parseMapUsage(header, lines);
+  }
+
+  /** `map stage count=<n>` — announce a draft of `count` rows. Staging changes nothing on the device until `mapCommit`. */
+  async mapStageBegin(count: number): Promise<void> {
+    await this.transport.command(`map stage count=${checkU32("count", count)}`);
+  }
+
+  /** `map stage row=<index> of=<count> data=<data>` — one row of the draft (at most 256 bytes with the prefix). */
+  async mapStageRow(index: number, count: number, data: string): Promise<void> {
+    await this.transport.command(
+      `map stage row=${checkU32("row", index)} of=${checkU32("count", count)} data=${data}`,
+    );
+  }
+
+  /**
+   * Stage a whole draft: `map stage count=<n>`, then the rows
+   * (`mapStageLines`). The draft is the text of a v3 map file
+   * (`version=3;[pins];...;[fn.<id>];kind=...`). It replaces the draft the
+   * device holds; nothing is applied until `mapCommit`. Not atomic on the wire:
+   * when a row is refused the error is thrown at once and the rows already sent
+   * stay staged.
+   */
+  async mapStage(draft: string): Promise<void> {
+    for (const line of mapStageLines(draft)) {
+      await this.transport.command(line);
+    }
+  }
+
+  /**
+   * `map check` — check the staged draft without applying it. Resolves when the
+   * draft is acceptable; a refusal is a `BadMapError` or `NoResourceError` with
+   * the continuation lines, and a `BadParamError` when the rows are missing.
+   */
+  async mapCheck(): Promise<void> {
+    const [header] = await this.transport.commandCounted("map check");
+    const issues = requireCount(header);
+    if (issues !== 0) throw SdkError.parse(`map check answered OK with ${issues} issues: ${header}`);
+  }
+
+  /**
+   * `map commit [force]` — apply the staged draft and report what happened to
+   * each function instance. Without `force` a running instance that the draft
+   * changes is refused (`ERR BUSY fn=<id>`). A successful commit also resets
+   * the pattern engine and disarms the timestamp engine.
+   */
+  async mapCommit(force = false): Promise<MapChange[]> {
+    const [header, lines] = await this.transport.commandCounted(
+      force ? "map commit force" : "map commit",
+    );
+    return parseMapCommit(header, lines);
+  }
+
+  // --- pwm ---
+
+  /** `pwm set <id> ...` — set frequency and duty (or pulse width) of a PWM instance; takes effect at the next period boundary while it runs. */
+  async pwmSet(id: string, set: PwmSet): Promise<PwmSetResult> {
+    return parsePwmSet(await this.transport.command(pwmSetCommand(id, set)));
+  }
+
+  /** `pwm start <id>[,<id>...]` — start the counters together. */
+  async pwmStart(ids: readonly string[]): Promise<void> {
+    await this.transport.command(`pwm start ${fnIdList(ids)}`);
+  }
+
+  /** `pwm stop <id>[,<id>...]` — stop at once; the pads fall Low. */
+  async pwmStop(ids: readonly string[]): Promise<void> {
+    await this.transport.command(`pwm stop ${fnIdList(ids)}`);
+  }
+
+  /** `pwm state <id>` — running or not, and the duty in percent. */
+  async pwmState(id: string): Promise<RunState> {
+    return parseRunState("pwm state", await this.transport.command(`pwm state ${checkFnId(id)}`));
+  }
+
+  // --- servo ---
+
+  /** `servo set <id> pulse_us=<d>|angle_deg=<d>` — set the position and start the servo. */
+  async servoSet(id: string, target: ServoTarget): Promise<ServoSetResult> {
+    return parseServoSet(await this.transport.command(servoSetCommand(id, target)));
+  }
+
+  /** `servo move <id> <target> <speed>` — move at a limited speed; the end is `! SERVO_DONE`. */
+  async servoMove(id: string, target: ServoTarget, speed: ServoSpeed): Promise<void> {
+    await this.transport.command(servoMoveCommand(id, target, speed));
+  }
+
+  /** `servo release <id>` — stop the pulses and leave the servo free. */
+  async servoRelease(id: string): Promise<void> {
+    await this.transport.command(`servo release ${checkFnId(id)}`);
+  }
+
+  /** `servo start <id>[,<id>...]` — start the pulses together. */
+  async servoStart(ids: readonly string[]): Promise<void> {
+    await this.transport.command(`servo start ${fnIdList(ids)}`);
+  }
+
+  /** `servo stop <id>[,<id>...]` — stop the pulses. */
+  async servoStop(ids: readonly string[]): Promise<void> {
+    await this.transport.command(`servo stop ${fnIdList(ids)}`);
+  }
+
+  /** `servo state <id>` — running or not, and the pulse width in microseconds. */
+  async servoState(id: string): Promise<RunState> {
+    return parseRunState("servo state", await this.transport.command(`servo state ${checkFnId(id)}`));
+  }
+
+  // --- clock output ---
+
+  /** `clk set <id> ...` — set the frequency and duty of a clock output. */
+  async clkSet(id: string, set: ClkSet): Promise<ClkSetResult> {
+    return parseClkSet(await this.transport.command(clkSetCommand(id, set)));
+  }
+
+  /** `clk start <id>[,<id>...] [pulses=<n>] [phase_deg=...]` — start the outputs together; a counted run ends with `! CLK_DONE`. */
+  async clkStart(ids: readonly string[], start: ClkStart = {}): Promise<void> {
+    await this.transport.command(clkStartCommand(ids, start));
+  }
+
+  /** `clk stop <id>[,<id>...]` — stop; the pulse in progress finishes. */
+  async clkStop(ids: readonly string[]): Promise<void> {
+    await this.transport.command(`clk stop ${fnIdList(ids)}`);
+  }
+
+  /** `clk state <id>` — running or not, and the frequency in Hz. */
+  async clkState(id: string): Promise<RunState> {
+    return parseRunState("clk state", await this.transport.command(`clk state ${checkFnId(id)}`));
+  }
+
+  // --- shift registers ---
+
+  /** `shift cfg <id> [key=value...]` — configure a shift register instance and answer the values in effect. With no key set it only asks. */
+  async shiftCfg(id: string, cfg: ShiftCfg = {}): Promise<ShiftConfig> {
+    return parseShiftConfig(await this.transport.command(shiftCfgCommand(id, cfg)));
+  }
+
+  /** `shift get <id>` — read an input register once, or the shadow of an output register. */
+  async shiftGet(id: string): Promise<ShiftValue> {
+    return parseShiftValue(await this.transport.command(`shift get ${checkFnId(id)}`));
+  }
+
+  /** `shift set <id> [bits=<n>] value=0x<hex>` — shift a value out of an output register and latch it. `value` is big endian. */
+  async shiftSet(id: string, bits: number | undefined, value: Uint8Array): Promise<void> {
+    await this.transport.command(shiftSetCommand(id, bits, value));
+  }
+
+  /** `shift update <id> bit=<n> value=<0|1>` — change one bit of an output register and shift the whole value out again. */
+  async shiftUpdate(id: string, bit: number, level: boolean): Promise<void> {
+    await this.transport.command(
+      `shift update ${checkFnId(id)} bit=${checkU32("bit", bit)} value=${level ? 1 : 0}`,
+    );
+  }
+
+  /** `shift start <id> [...]` — start a periodic capture, or enable the outputs of an output register. */
+  async shiftStart(id: string, start: ShiftStart = {}): Promise<void> {
+    await this.transport.command(shiftStartCommand(id, start));
+  }
+
+  /** `shift stop <id>` — stop a periodic capture or disable the outputs. */
+  async shiftStop(id: string): Promise<void> {
+    await this.transport.command(`shift stop ${checkFnId(id)}`);
+  }
+
+  /** `shift read <id> [max=<n>]` — take the samples of a periodic capture (`ERR BUSY` while `subscribe on` delivers them). */
+  async shiftRead(id: string, max?: number): Promise<ShiftRead> {
+    let cmd = `shift read ${checkFnId(id)}`;
+    if (max !== undefined) cmd += ` max=${checkU32("max", max)}`;
+    const [header, lines] = await this.transport.commandCounted(cmd);
+    return parseShiftRead(header, lines);
+  }
+
+  // --- one-shot bus transaction ---
+
+  /**
+   * `bus xfer <id> [addr=<a>|cs=<n>] [tx=<hex>] [rx=<n>] [unstick=1]` — one
+   * transfer on an SPI or I2C instance, whichever kind the id names. The answer
+   * has the form of the kind (`wrote` is set for I2C only).
+   */
+  async busXfer(
+    id: string,
+    target: BusTarget = "none",
+    tx?: Uint8Array,
+    rx?: number,
+    unstick = false,
+  ): Promise<XferResult> {
+    return parseXferResult(await this.transport.command(busXferCommand(id, target, tx, rx, unstick)));
+  }
+
+  // --- spi ---
+
+  /** `spi caps` — the limits of the SPI controller. */
+  async spiCaps(): Promise<SpiCaps> {
+    return parseSpiCaps(await this.transport.command("spi caps"));
+  }
+
+  /** `spi cfg <id> ...` — replace the configuration of an SPI instance and start it; answers the values the controller keeps. */
+  async spiCfg(id: string, cfg: SpiCfg = {}): Promise<SpiConfig> {
+    return parseSpiConfig(await this.transport.command(spiCfgCommand(id, cfg)));
+  }
+
+  /** `spi xfer <id> [cs=<n>] [tx=<hex>] [rx=<n>]` — one CS frame of `max(tx, rx)` words. A word of n bits is `ceil(n / 8)` bytes, big endian. */
+  async spiXfer(id: string, cs?: number, tx?: Uint8Array, rx?: number): Promise<XferResult> {
+    return parseXferResult(await this.transport.command(spiXferCommand(id, cs, tx, rx)));
+  }
+
+  // --- i2c ---
+
+  /** `i2c caps` — the limits of the I2C controller. */
+  async i2cCaps(): Promise<I2cCaps> {
+    return parseI2cCaps(await this.transport.command("i2c caps"));
+  }
+
+  /** `i2c cfg <id> ...` — replace the configuration of an I2C instance and start it; answers the values the controller keeps. */
+  async i2cCfg(id: string, cfg: I2cCfg = {}): Promise<I2cConfig> {
+    return parseI2cConfig(await this.transport.command(i2cCfgCommand(id, cfg)));
+  }
+
+  /** `i2c read <id> addr=<a> rx=<n> [unstick=1]` — read `rx` bytes. */
+  async i2cRead(id: string, addr: number, rx: number, unstick = false): Promise<XferResult> {
+    const cmd = i2cCommand("read", id, addr, undefined, rx, unstick);
+    return parseXferResult(await this.transport.command(cmd));
+  }
+
+  /** `i2c write <id> addr=<a> tx=<hex> [unstick=1]` — write `tx`. */
+  async i2cWrite(id: string, addr: number, tx: Uint8Array, unstick = false): Promise<XferResult> {
+    const cmd = i2cCommand("write", id, addr, tx, undefined, unstick);
+    return parseXferResult(await this.transport.command(cmd));
+  }
+
+  /** `i2c write_read <id> addr=<a> tx=<hex> rx=<n> [unstick=1]` — write, then read after a repeated START, in one transaction. */
+  async i2cWriteRead(
+    id: string,
+    addr: number,
+    tx: Uint8Array,
+    rx: number,
+    unstick = false,
+  ): Promise<XferResult> {
+    const cmd = i2cCommand("write_read", id, addr, tx, rx, unstick);
+    return parseXferResult(await this.transport.command(cmd));
+  }
+
+  /** `i2c scan <id> [unstick=1]` — ask 0x08 to 0x77 with an address-only write and list the ones that acknowledged. */
+  async i2cScan(id: string, unstick = false): Promise<I2cScan> {
+    const cmd = `i2c scan ${checkFnId(id)}${unstick ? " unstick=1" : ""}`;
+    return parseI2cScan(await this.transport.command(cmd));
+  }
+
+  // --- uart ---
+
+  /** `uart caps` — the limits of the UART controller. */
+  async uartCaps(): Promise<UartCaps> {
+    return parseUartCaps(await this.transport.command("uart caps"));
+  }
+
+  /** `uart cfg <id> ...` — replace the configuration of a UART instance and start it; answers the baud rate the divider really gives. */
+  async uartCfg(id: string, cfg: UartCfg = {}): Promise<UartConfig> {
+    return parseUartConfig(await this.transport.command(uartCfgCommand(id, cfg)));
+  }
+
+  /** `uart send <id> tx=<hex>` — queue bytes for sending; returns the number queued. The end of the frame is `! UART_TX_DONE`. */
+  async uartSend(id: string, tx: Uint8Array): Promise<number> {
+    return parseUartQueued(await this.transport.command(uartSendCommand(id, tx)));
+  }
+
+  /** `uart rx <id> on|off` — start or stop the receive push (`! UART_RX`). */
+  async uartRx(id: string, on: boolean): Promise<void> {
+    const data = await this.transport.command(`uart rx ${checkFnId(id)} ${on ? "on" : "off"}`);
+    const f = new Fields("uart rx", data, ["rx"]);
+    if (f.raw("rx") !== (on ? "on" : "off")) throw f.invalid("rx");
+  }
+
+  // --- sequences ---
+
+  /** `bus seq caps` — the limits of the on-board sequence. */
+  async busSeqCaps(): Promise<SeqCaps> {
+    return parseSeqCaps(await this.transport.command("bus seq caps"));
+  }
+
+  /** `bus seq begin <id>` — start collecting a sequence that does not fit one line. */
+  async busSeqBegin(id: string): Promise<void> {
+    await this.transport.command(`bus seq begin ${checkFnId(id)}`);
+  }
+
+  /** `bus seq add <id> <ops...>` — add operations to the collected sequence (at most 256 operations and 4096 bytes in all; the count so far is in the `building` answer of `busSeqResult`). */
+  async busSeqAdd(id: string, ops: readonly SeqOp[]): Promise<void> {
+    await this.transport.command(seqCommand("add", id, ops));
+  }
+
+  /**
+   * `bus seq run <id> <ops...>` — check the operations and start them as a new
+   * sequence. At least one operation is required; to run the ones collected
+   * with `busSeqBegin` and `busSeqAdd`, use `busSeqRunStaged`. The end is
+   * `! SEQ_DONE`.
+   */
+  async busSeqRun(id: string, ops: readonly SeqOp[]): Promise<SeqStarted> {
+    if (ops.length === 0) {
+      throw SdkError.invalidArgument(
+        "busSeqRun needs at least one operation (busSeqRunStaged runs the collected ones)",
+      );
+    }
+    return parseSeqStarted(await this.transport.command(seqCommand("run", id, ops)));
+  }
+
+  /** `bus seq run <id>` — check and start the operations collected with `busSeqBegin` and `busSeqAdd` (SPEC-P4-INST-004). The end is `! SEQ_DONE`. */
+  async busSeqRunStaged(id: string): Promise<SeqStarted> {
+    return parseSeqStarted(await this.transport.command(seqCommand("run", id, [])));
+  }
+
+  /** `bus seq abort <id>` — stop the running sequence; returns the step it was at. */
+  async busSeqAbort(id: string): Promise<number> {
+    return parseSeqAborted(await this.transport.command(`bus seq abort ${checkFnId(id)}`));
+  }
+
+  /**
+   * `bus seq result <id> [offset=<n>] [len=<n>]` — state, position, error,
+   * times and the bytes read (at most `resultChunk` a call); while a sequence
+   * is being collected, the operations collected so far.
+   */
+  async busSeqResult(id: string, offset?: number, len?: number): Promise<SeqStatus> {
+    let cmd = `bus seq result ${checkFnId(id)}`;
+    if (offset !== undefined) cmd += ` offset=${checkU32("offset", offset)}`;
+    if (len !== undefined) cmd += ` len=${checkU32("len", len)}`;
+    return parseSeqStatus(await this.transport.command(cmd));
+  }
+
+  // --- bursts ---
+
+  /** `bus burst caps` — the limits of bulk transfers. */
+  async busBurstCaps(): Promise<BurstCaps> {
+    return parseBurstCaps(await this.transport.command("bus burst caps"));
+  }
+
+  /** `bus burst rx <id> ... len=<n> [tx=<hex>] [unstick=1]` — open a receive burst. The data arrives as `! BD` blocks and the end as `! BURST_DONE`. */
+  async busBurstRx(
+    id: string,
+    target: BusTarget,
+    len: number,
+    tx?: Uint8Array,
+    unstick = false,
+  ): Promise<BurstRxStarted> {
+    const cmd = burstCommand("rx", id, target, len, tx, unstick);
+    return parseBurstRxStarted(await this.transport.command(cmd));
+  }
+
+  /** `bus burst tx <id> ... len=<n> [unstick=1]` — open a transmit burst; give the data with `busBurstData`. */
+  async busBurstTx(
+    id: string,
+    target: BusTarget,
+    len: number,
+    unstick = false,
+  ): Promise<BurstTxStarted> {
+    const cmd = burstCommand("tx", id, target, len, undefined, unstick);
+    return parseBurstTxStarted(await this.transport.command(cmd));
+  }
+
+  /**
+   * `bus burst data <id> <hex>` — hand bytes to the transmit burst; returns the
+   * free room of the buffer. A refusal because the data does not fit is a
+   * `BusyError` with `free` set: nothing was taken, send the same bytes again
+   * later.
+   */
+  async busBurstData(id: string, data: Uint8Array): Promise<number> {
+    if (data.length === 0) throw SdkError.invalidArgument("burst data needs at least one byte");
+    const cmd = `bus burst data ${checkFnId(id)} ${bytesToHex(data)}`;
+    return parseBurstFree(await this.transport.command(cmd));
+  }
+
+  /** `bus burst abort <id>` — stop the burst and close the frame; returns the bytes moved on the bus. */
+  async busBurstAbort(id: string): Promise<number> {
+    return parseBurstBytes(await this.transport.command(`bus burst abort ${checkFnId(id)}`));
+  }
+
+  /** `bus burst stat <id>` — where the burst stands. */
+  async busBurstStat(id: string): Promise<BurstStat> {
+    return parseBurstStat(await this.transport.command(`bus burst stat ${checkFnId(id)}`));
+  }
+
   // --- escape hatch ---
 
   /**
@@ -753,6 +1325,45 @@ export class Connection {
       case "failsafe":
         this.emitter.emit("failsafe", { cause: event.cause });
         break;
+      case "shift_samples": {
+        const { type: _type, ...block } = event;
+        this.emitter.emit("shift-samples", block);
+        break;
+      }
+      case "shift_change": {
+        const { type: _type, ...change } = event;
+        this.emitter.emit("shift-change", change);
+        break;
+      }
+      case "clk_done":
+        this.emitter.emit("clk-done", { function: event.function });
+        break;
+      case "servo_done":
+        this.emitter.emit("servo-done", { function: event.function });
+        break;
+      case "seq_done": {
+        const { type: _type, ...done } = event;
+        this.emitter.emit("seq-done", done);
+        break;
+      }
+      case "uart_rx": {
+        const { type: _type, ...rx } = event;
+        this.emitter.emit("uart-rx", rx);
+        break;
+      }
+      case "uart_tx_done":
+        this.emitter.emit("uart-tx-done", { function: event.function });
+        break;
+      case "burst_data": {
+        const { type: _type, ...block } = event;
+        this.emitter.emit("burst-data", block);
+        break;
+      }
+      case "burst_done": {
+        const { type: _type, ...done } = event;
+        this.emitter.emit("burst-done", done);
+        break;
+      }
     }
     for (const subscriber of [...this.subscribers]) subscriber(event);
   }

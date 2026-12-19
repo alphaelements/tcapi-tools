@@ -15,6 +15,8 @@ function snakeToCamel(key: string): string {
 type JsonValue = string | number | boolean | null | JsonValue[] | { [k: string]: JsonValue };
 
 function mapKeys(value: unknown, mapper: (k: string) => string): JsonValue {
+  // Bytes (shift values, bus payloads) are the array of numbers the other SDKs write.
+  if (value instanceof Uint8Array) return Array.from(value);
   if (Array.isArray(value)) {
     return value.map((v) => mapKeys(v, mapper));
   }

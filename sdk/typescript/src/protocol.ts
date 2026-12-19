@@ -9,6 +9,15 @@
  */
 
 import { SdkError } from "./errors.js";
+import {
+  decodeBurstPayload,
+  parseBurstDone,
+  parseSeqDone,
+  parseUartRx,
+  parseUartTxDone,
+} from "./bus.js";
+import { Fields } from "./fields.js";
+import { parseFnOnlyEvent, parseShiftChange } from "./instance.js";
 import { decodeTsPayload } from "./stream.js";
 import {
   MAX_EXCLUSIVE_GROUPS,
@@ -102,90 +111,6 @@ export function parseCountField(okDataStr: string): number | null {
     throw SdkError.parse(`invalid count= value: ${okDataStr}`);
   }
   return Number(value);
-}
-
-// --- key=value field parsing ---
-
-/**
- * The `key=value` fields of one response, checked against the exact key set
- * the protocol documents for it.
- */
-class Fields {
-  private readonly pairs = new Map<string, string>();
-
-  /**
-   * Split `data` into `key=value` tokens. Every key in `keys` must be present
-   * exactly once and no other key may appear (order is free).
-   */
-  constructor(
-    private readonly ctx: string,
-    private readonly data: string,
-    keys: readonly string[],
-  ) {
-    for (const token of data.split(/\s+/).filter((t) => t.length > 0)) {
-      const idx = token.indexOf("=");
-      if (idx < 0) throw this.error(`token without '=' (${token})`);
-      const key = token.slice(0, idx);
-      if (!keys.includes(key)) throw this.error(`unexpected key ${key}=`);
-      if (this.pairs.has(key)) throw this.error(`duplicate key ${key}=`);
-      this.pairs.set(key, token.slice(idx + 1));
-    }
-    const missing = keys.find((k) => !this.pairs.has(k));
-    if (missing !== undefined) throw this.error(`missing ${missing}= field`);
-  }
-
-  private error(msg: string): SdkError {
-    return SdkError.parse(`${msg} in ${this.ctx}: ${this.data}`);
-  }
-
-  invalid(key: string): SdkError {
-    return SdkError.parse(`invalid ${key}= value in ${this.ctx}: ${this.data}`);
-  }
-
-  raw(key: string): string {
-    const value = this.pairs.get(key);
-    if (value === undefined) throw this.invalid(key);
-    return value;
-  }
-
-  /** Plain decimal integer in `0..=max`. */
-  dec(key: string, max: number = Number.MAX_SAFE_INTEGER): number {
-    const raw = this.raw(key);
-    if (!/^\d+$/.test(raw)) throw this.invalid(key);
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value) || value > max) throw this.invalid(key);
-    return value;
-  }
-
-  /** Plain decimal integer in `0..=u64::MAX`, exact. */
-  u64(key: string): bigint {
-    const raw = this.raw(key);
-    if (!/^\d+$/.test(raw)) throw this.invalid(key);
-    const value = BigInt(raw);
-    if (value > U64_MAX) throw this.invalid(key);
-    return value;
-  }
-
-  /** Mask or bit value: `0x` hex (canonical) or decimal, as a u32. */
-  mask(key: string): number {
-    const raw = this.raw(key);
-    const ok = /^0[xX][0-9a-fA-F]+$/.test(raw) || /^\d+$/.test(raw);
-    const value = ok ? Number(raw) : Number.NaN;
-    if (!Number.isInteger(value) || value > U32_MAX) throw this.invalid(key);
-    return value;
-  }
-
-  /** `0` or `1`. */
-  flag(key: string): boolean {
-    switch (this.raw(key)) {
-      case "0":
-        return false;
-      case "1":
-        return true;
-      default:
-        throw this.invalid(key);
-    }
-  }
 }
 
 // --- version ---
@@ -719,12 +644,35 @@ export function parsePushEvent(payload: string): PushEvent | UnknownPushEvent {
 
   switch (kind) {
     case "TS": {
-      // Only version 1 (input event) blocks are decoded here; blocks of
-      // another version belong to function instances and are not read yet.
-      const block = decodeTsPayload(rest);
-      if (block === null) return { type: "unknown", raw: trimmed, reason: "block_version" };
-      return { type: "events", ...block };
+      // The block version tells the kind: 1 input events, 2 shift register
+      // samples. A version this SDK does not know is surfaced as `unknown`.
+      const decoded = decodeTsPayload(rest);
+      switch (decoded.kind) {
+        case "events":
+          return { type: "events", ...decoded.block };
+        case "shift":
+          return { type: "shift_samples", ...decoded.block };
+        case "other":
+          return { type: "unknown", raw: trimmed, reason: "block_version" };
+      }
+      break;
     }
+    case "BD":
+      return { type: "burst_data", ...decodeBurstPayload(rest) };
+    case "SEQ_DONE":
+      return { type: "seq_done", ...parseSeqDone(rest) };
+    case "BURST_DONE":
+      return { type: "burst_done", ...parseBurstDone(rest) };
+    case "UART_RX":
+      return { type: "uart_rx", ...parseUartRx(rest) };
+    case "UART_TX_DONE":
+      return { type: "uart_tx_done", function: parseUartTxDone(rest) };
+    case "SHIFT_CHANGE":
+      return { type: "shift_change", ...parseShiftChange(rest) };
+    case "CLK_DONE":
+      return { type: "clk_done", function: parseFnOnlyEvent("CLK_DONE event", rest) };
+    case "SERVO_DONE":
+      return { type: "servo_done", function: parseFnOnlyEvent("SERVO_DONE event", rest) };
     case "PATTERN_DONE":
       return {
         type: "pattern_done",

@@ -733,10 +733,10 @@ public class TransportTests : IDisposable
     }
 
     [Fact]
-    public void ABlockOfAnotherVersionIsDroppedWithoutALossALogLineOrAGap()
+    public void ABlockOfAnUnknownVersionIsLoggedAndDroppedWithoutALossOrAGap()
     {
         var events = CollectEvents();
-        _port.Feed("! TS IAAAAAA=", StreamBlockLine());
+        _port.Feed("! TS MAAAAAA=", StreamBlockLine());
         WaitForCount(events, 1);
         Thread.Sleep(50);
         lock (events)
@@ -746,7 +746,7 @@ public class TransportTests : IDisposable
 
         lock (_errors)
         {
-            Assert.Empty(_errors);
+            Assert.Contains("dropping unknown event", Assert.Single(_errors));
         }
     }
 

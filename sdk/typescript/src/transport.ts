@@ -63,6 +63,30 @@ interface Waiter {
   timer: NodeJS.Timeout;
 }
 
+/**
+ * Push events whose loss must not pass unseen: a malformed one is delivered as
+ * a `corrupt` loss and not just logged (a failsafe trip, the data of a burst,
+ * the end of a sequence or burst, received bytes).
+ */
+const NEVER_SILENT_EVENTS: readonly string[] = [
+  "FAILSAFE",
+  "BD",
+  "BURST_DONE",
+  "SEQ_DONE",
+  "SHIFT_CHANGE",
+  "UART_RX",
+];
+
+/**
+ * `true` for the command whose `count=` is not the number of continuation
+ * lines: `i2c scan` answers `OK count=<n> addrs=<hex>,...` in one line, `n`
+ * being the number of addresses that acknowledged.
+ */
+function countIsNotLines(cmd: string): boolean {
+  const [first, second] = cmd.trim().split(/\s+/);
+  return first?.toLowerCase() === "i2c" && second?.toLowerCase() === "scan";
+}
+
 export interface TransportEvents {
   "push-event": [PushEvent];
 }
@@ -138,7 +162,7 @@ export class Transport extends EventEmitter<TransportEvents> {
     return this.exclusive(async () => {
       const { header, lines } = await this.exchange(cmd);
       const data = this.okDataOf(header, lines);
-      if (lines.length > 0 || parseCountField(data) !== null) {
+      if (lines.length > 0 || (!countIsNotLines(cmd) && parseCountField(data) !== null)) {
         throw SdkError.parse(`unexpected counted response to \`${cmd}\`: ${header}`);
       }
       return data;
@@ -235,7 +259,7 @@ export class Transport extends EventEmitter<TransportEvents> {
     const announced = response.kind === "ok" ? response.data : response.kind === "err" ? response.code : "";
     let count: number | null;
     try {
-      count = parseCountField(announced);
+      count = countIsNotLines(cmd) ? null : parseCountField(announced);
     } catch (err) {
       this.desync = true; // the number of lines that follow is unknown
       throw err;
@@ -346,6 +370,16 @@ export class Transport extends EventEmitter<TransportEvents> {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       const trimmed = payload.trim();
+      const name = trimmed.split(" ")[0];
+      if (NEVER_SILENT_EVENTS.includes(name)) {
+        this.emit("push-event", {
+          type: "loss",
+          kind: "corrupt",
+          stream: null,
+          reason: `malformed ${name} event (${reason}): ! ${payload}`,
+        });
+        return;
+      }
       if (trimmed === "TS" || trimmed.startsWith("TS ")) {
         this.emit("push-event", {
           type: "loss",
@@ -363,6 +397,10 @@ export class Transport extends EventEmitter<TransportEvents> {
     if (event.type === "events") {
       const { type: _type, ...block } = event;
       const loss = this.monitor.observe(block);
+      if (loss !== null) this.emit("push-event", { type: "loss", ...loss });
+    } else if (event.type === "shift_samples") {
+      const { type: _type, ...block } = event;
+      const loss = this.monitor.observeShift(block);
       if (loss !== null) this.emit("push-event", { type: "loss", ...loss });
     }
     this.emit("push-event", event);

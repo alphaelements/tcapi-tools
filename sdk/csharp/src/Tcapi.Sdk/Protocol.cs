@@ -661,8 +661,14 @@ public static class Protocol
             t => t.StartsWith("start_reason=", StringComparison.Ordinal));
         string[] keys =
         [
-            "state", "gen", "freq_ppm", "residual_tick", "holdover_ms", "period_tick",
-            "seen_tick", "start",
+            "state",
+            "gen",
+            "freq_ppm",
+            "residual_tick",
+            "holdover_ms",
+            "period_tick",
+            "seen_tick",
+            "start",
         ];
         var f = new FieldSet(
             "sync status", data, hasReason ? [.. keys, "start_reason"] : keys);
@@ -881,13 +887,12 @@ public static class Protocol
 
     // --- push events ---
 
-    /// <summary>Parse the payload of a push line (after <c>! </c>). A
-    /// recognised event with malformed fields, and an unknown event name, are
-    /// both <see cref="ErrorCode.Parse"/> errors: the device sends exactly the
-    /// events of this SDK, anything else is logged and dropped by the
-    /// transport. A <c>! TS</c> block of another version is valid traffic the
-    /// SDK does not read: it parses to an internal marker the transport drops
-    /// without a word.</summary>
+    /// <summary>Parse the payload of a push line (after <c>! </c>). A recognised event
+    /// with malformed fields is an <see cref="ErrorCode.Parse"/> error; an event name
+    /// this SDK does not know, and a <c>! TS</c> block of a version it does not know, are
+    /// an <see cref="UnknownEvent"/> that keeps the whole text (the transport logs and
+    /// drops it). The block version of a <c>! TS</c> line tells the kind: 1 input events,
+    /// 2 shift register samples.</summary>
     public static PushEvent ParsePushEvent(string payload)
     {
         var trimmed = payload.Trim();
@@ -898,7 +903,32 @@ public static class Protocol
         switch (kind)
         {
             case "TS":
-                return (PushEvent?)StreamCodec.DecodeTsPayload(rest) ?? new OtherVersionBlock(trimmed);
+                return StreamCodec.DecodeTsLine(rest) ?? new UnknownEvent(trimmed);
+
+            case "BD":
+                return BusProtocol.DecodeBurstPayload(rest);
+
+            case "SEQ_DONE":
+                return BusProtocol.ParseSeqDone(rest);
+
+            case "BURST_DONE":
+                return BusProtocol.ParseBurstDone(rest);
+
+            case "UART_RX":
+                return BusProtocol.ParseUartRx(rest);
+
+            case "UART_TX_DONE":
+                return new UartTxDoneEvent(BusProtocol.ParseUartTxDone(rest));
+
+            case "SHIFT_CHANGE":
+                return InstanceProtocol.ParseShiftChange(rest);
+
+            case "CLK_DONE":
+                return new ClkDoneEvent(InstanceProtocol.ParseFnOnlyEvent("CLK_DONE event", rest));
+
+            case "SERVO_DONE":
+                return new ServoDoneEvent(
+                    InstanceProtocol.ParseFnOnlyEvent("SERVO_DONE event", rest));
 
             case "PATTERN_DONE":
                 return new PatternDoneEvent(
@@ -922,7 +952,7 @@ public static class Protocol
                 }
 
             default:
-                throw new SdkException(ErrorCode.Parse, $"unknown event: {trimmed}");
+                return new UnknownEvent(trimmed);
         }
     }
 }

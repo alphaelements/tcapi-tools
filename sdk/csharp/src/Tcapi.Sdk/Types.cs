@@ -453,7 +453,19 @@ public sealed record PinMap(
             }
         }
 
-        // Greedy rows: an item never straddles a row.
+        return StageLines(items);
+    }
+
+    /// <summary>Most bytes of one draft item (<c>map stage</c> splits drafts at items).</summary>
+    internal const int StageItemMaxBytes = Pins.StageRowDataBytes;
+
+    /// <summary>The <c>map stage</c> lines (the <c>count=</c> line, then the rows) for the
+    /// draft items. Greedy rows: an item never straddles a row and a row's data stays
+    /// within <see cref="Pins.StageRowDataBytes"/>, which is also what the firmware's own
+    /// transcripts do. An item longer than a row still gets a row of its own; the caller
+    /// refuses such items first.</summary>
+    internal static IReadOnlyList<string> StageLines(IReadOnlyList<string> items)
+    {
         var rows = new List<string>();
         foreach (var item in items)
         {
@@ -731,8 +743,12 @@ public sealed record SyncStatus(
 
 /// <summary>Asynchronous push event: a decoded <c>! TS</c> block
 /// (<see cref="EventBlock"/>), a loss the host found itself
-/// (<see cref="StreamLoss"/>), <c>! PATTERN_DONE</c>, <c>! PATTERN_TIMEOUT</c>
-/// or <c>! FAILSAFE</c>.</summary>
+/// (<see cref="StreamLoss"/>), <c>! PATTERN_DONE</c>, <c>! PATTERN_TIMEOUT</c>,
+/// <c>! FAILSAFE</c> and the events of the function instances and buses
+/// (<see cref="ShiftBlock"/>, <see cref="ShiftChange"/>, <see cref="ClkDoneEvent"/>,
+/// <see cref="ServoDoneEvent"/>, <see cref="SeqDone"/>, <see cref="UartRx"/>,
+/// <see cref="UartTxDoneEvent"/>, <see cref="BurstBlock"/>,
+/// <see cref="BurstDone"/>).</summary>
 public abstract record PushEvent;
 
 /// <summary>One input change of a <c>! TS</c> block: the logical level of every
@@ -793,13 +809,32 @@ public sealed record EventBlock(
 /// travel in the block (<see cref="EventBlock.Lost"/>, <see cref="EventBlock.Stall"/>).</summary>
 public abstract record StreamLoss : PushEvent;
 
+/// <summary>Which numbering of <c>! TS</c> blocks a loss was found in. The input
+/// event blocks (version 1) and the shift sample blocks (version 2) each count
+/// their <c>seq</c> from 0, so a gap means a different thing in each.</summary>
+public enum BlockStream
+{
+    /// <summary>Input event blocks (<c>! TS</c> version 1).</summary>
+    Inputs,
+
+    /// <summary>Shift register sample blocks (<c>! TS</c> version 2).</summary>
+    Shift,
+}
+
 /// <summary>Blocks are missing: <paramref name="Missing"/> blocks were expected
-/// between the last block and the one with <c>seq == Got</c>.</summary>
-public sealed record SeqGapLoss(ushort Expected, ushort Got, ushort Missing) : StreamLoss;
+/// between the last block and the one with <c>seq == Got</c>, in the numbering of
+/// <paramref name="Stream"/>.</summary>
+public sealed record SeqGapLoss(
+    ushort Expected, ushort Got, ushort Missing, BlockStream Stream = BlockStream.Inputs)
+    : StreamLoss;
 
 /// <summary>A <c>! TS</c> line could not be decoded (bad base64, a length that does
-/// not match its <c>count</c>, reserved codes). Its events are lost.</summary>
-public sealed record CorruptLoss(string Reason) : StreamLoss;
+/// not match its <c>count</c>, reserved codes), or a malformed <c>! FAILSAFE</c>,
+/// <c>! BD</c>, <c>! BURST_DONE</c>, <c>! SEQ_DONE</c>, <c>! SHIFT_CHANGE</c> or
+/// <c>! UART_RX</c>. Its content is lost. <paramref name="Stream"/> names the block
+/// numbering the damaged block belonged to when its header still shows it (a
+/// <c>! TS</c> line whose version could be read), and is null otherwise.</summary>
+public sealed record CorruptLoss(string Reason, BlockStream? Stream = null) : StreamLoss;
 
 /// <summary>This subscriber did not take events fast enough and the SDK's queue
 /// was full. The .NET SDK calls its observers on the reader thread and has no
@@ -807,10 +842,10 @@ public sealed record CorruptLoss(string Reason) : StreamLoss;
 /// in every SDK.</summary>
 public sealed record OverflowLoss(ulong Pushes, ulong Events) : StreamLoss;
 
-/// <summary>A <c>! TS</c> block of another version (function-instance samples):
-/// valid traffic this SDK does not read. The transport drops it; it never reaches
-/// a subscriber.</summary>
-internal sealed record OtherVersionBlock(string Raw) : PushEvent;
+/// <summary>A <c>! ...</c> line of none of the kinds this SDK knows (a newer
+/// device), kept whole so it is observable. <paramref name="Raw"/> is the text after
+/// <c>! </c>. The transport logs and drops it; it does not reach a subscriber.</summary>
+public sealed record UnknownEvent(string Raw) : PushEvent;
 
 /// <summary><c>! PATTERN_DONE loops=&lt;n&gt;</c>: a pattern run completed normally.</summary>
 public sealed record PatternDoneEvent(ushort Loops) : PushEvent;

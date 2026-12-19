@@ -121,9 +121,9 @@ public class SdkException : Exception
         var name = tokens.Length > 0 ? tokens[0] : "";
         return name switch
         {
-            "BAD_PARAM" => new(ErrorCode.BadParam, "device error: BAD_PARAM (invalid parameter)"),
+            "BAD_PARAM" => new BadParamException(Keyed(tokens, "fn")),
             "BAD_MAP" => new BadMapException(tokens.Skip(1).FirstOrDefault(t => !t.Contains('='))),
-            "BUSY" => new(ErrorCode.Busy, "device error: BUSY (device is busy)"),
+            "BUSY" => Busy(text, tokens),
             "FLASH" => new(ErrorCode.Flash, "device error: FLASH (flash write failed)"),
             "TOO_LONG" => new(ErrorCode.TooLong, "device error: TOO_LONG (payload too long)"),
             "NOT_ARMED" => new(ErrorCode.NotArmed, "device error: NOT_ARMED (timestamp not armed)"),
@@ -223,6 +223,29 @@ public class SdkException : Exception
     private static SdkException Malformed(string text, string key) =>
         new(ErrorCode.Parse, $"malformed ERR (expected {key}=<value>): ERR {text}");
 
+    /// <summary><c>ERR BUSY</c> with its optional <c>fn=</c> and <c>free=</c> data.
+    /// A <c>free=</c> that is not a number is a protocol violation, not a
+    /// default.</summary>
+    private static SdkException Busy(string text, string[] tokens)
+    {
+        uint? free = null;
+        if (Keyed(tokens, "free") is { } freeText)
+        {
+            if (!freeText.All(char.IsAsciiDigit)
+                || !uint.TryParse(
+                    freeText, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+            {
+                return new SdkException(
+                    ErrorCode.Parse, $"malformed ERR BUSY (free= is not a number): ERR {text}");
+            }
+
+            free = parsed;
+        }
+
+        return new BusyException(Keyed(tokens, "fn"), free);
+    }
+
     private static SdkException Exclusive(string text, string[] tokens)
     {
         byte? group = null;
@@ -262,6 +285,55 @@ public class SdkException : Exception
     /// speaks; never parsed leniently.</summary>
     public static SdkException UnsupportedFirmware(string detail) =>
         new(ErrorCode.UnsupportedFirmware, $"unsupported protocol: {detail}");
+}
+
+/// <summary><c>ERR BAD_PARAM [fn=&lt;id&gt;]</c>: a parameter is invalid.
+/// <see cref="SdkException.Code"/> is <see cref="ErrorCode.BadParam"/>.</summary>
+public sealed class BadParamException : SdkException
+{
+    public BadParamException(string? function)
+        : base(
+            ErrorCode.BadParam,
+            "device error: BAD_PARAM (invalid parameter)" + FnSuffix(function))
+    {
+        Function = function;
+    }
+
+    /// <summary>The <c>fn=&lt;id&gt;</c> datum, which the device adds when the target
+    /// is not (or not the right kind of) function instance; null for a plain
+    /// <c>ERR BAD_PARAM</c>.</summary>
+    public string? Function { get; }
+
+    internal static string FnSuffix(string? function) =>
+        function is null ? "" : " fn=" + function;
+}
+
+/// <summary><c>ERR BUSY [fn=&lt;id&gt;] [free=&lt;n&gt;]</c>: the device (or the
+/// instance <see cref="Function"/>) is busy. <see cref="SdkException.Code"/> is
+/// <see cref="ErrorCode.Busy"/>.</summary>
+public sealed class BusyException : SdkException
+{
+    public BusyException(string? function, uint? free)
+        : base(
+            ErrorCode.Busy,
+            "device error: BUSY (device is busy)"
+                + BadParamException.FnSuffix(function)
+                + (free is { } n
+                    ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $" free={n}")
+                    : ""))
+    {
+        Function = function;
+        Free = free;
+    }
+
+    /// <summary>The <c>fn=&lt;id&gt;</c> datum (a running function instance); null for
+    /// a plain <c>ERR BUSY</c>.</summary>
+    public string? Function { get; }
+
+    /// <summary>The <c>free=&lt;n&gt;</c> datum of a refused <c>bus burst data</c>: the
+    /// room the on-board burst buffer has left. Nothing was taken; send the same
+    /// bytes again later.</summary>
+    public uint? Free { get; }
 }
 
 /// <summary><c>ERR EXCLUSIVE group=&lt;i&gt; mask=0x%08x</c>: the instruction would put

@@ -277,7 +277,7 @@ describe("stream loss detection", () => {
     const { port, events } = collect();
     port.feed(BLOCK_LINE, emptyTsLine(3));
     expect(events.map((e) => e.type)).toEqual(["events", "loss", "events"]);
-    expect(events[1]).toEqual({ type: "loss", kind: "seq_gap", expected: 1, got: 3, missing: 2 });
+    expect(events[1]).toEqual({ type: "loss", kind: "seq_gap", stream: "inputs", expected: 1, got: 3, missing: 2 });
   });
 
   it("a repeated block is delivered without a loss and does not move the numbering", () => {
@@ -323,7 +323,7 @@ describe("stream loss detection", () => {
 
   it("a block of another version is dropped silently: no loss, no log, numbering untouched", () => {
     const { port, events, logged } = collect();
-    port.feed("! TS IAAAAAA=", BLOCK_LINE);
+    port.feed("! TS MAAAAAA=", BLOCK_LINE);
     expect(events).toEqual([BLOCK_EVENT]);
     expect(logged).toEqual([]);
   });

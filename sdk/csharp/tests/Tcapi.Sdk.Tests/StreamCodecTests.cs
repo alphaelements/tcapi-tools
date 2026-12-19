@@ -350,7 +350,8 @@ public class StreamMonitorTests
     {
         var m = new StreamMonitor();
         // head 0x12 = version 1 + END, seq 7, then cut.
-        Assert.Equal(new CorruptLoss("x"), m.ObserveCorrupt("EgcAAA==", "x"));
+        Assert.Equal(
+            new CorruptLoss("x", BlockStream.Inputs), m.ObserveCorrupt("EgcAAA==", "x"));
         Assert.Equal(0, m.Expected);
         // A corrupt block without END still counts on from its seq.
         m.ObserveCorrupt("EAcAAA==", "x");

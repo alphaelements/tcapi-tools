@@ -37,6 +37,8 @@ export {
 } from "./discovery.js";
 export {
   BadMapError,
+  BadParamError,
+  BusyError,
   BusStuckError,
   ErrorCode,
   ExclusiveError,
@@ -52,6 +54,8 @@ export {
   type StuckLines,
 } from "./errors.js";
 export { Heartbeat, heartbeatPeriodMs, type HeartbeatEvents } from "./heartbeat.js";
+export * from "./bus.js";
+export * from "./instance.js";
 export { fromWire, toWire, toWireJson } from "./json.js";
 export * as protocol from "./protocol.js";
 export * as stream from "./stream.js";
@@ -98,6 +102,7 @@ export {
   patternStepToText,
   pinLabel,
   pinMapToStageCommands,
+  stageLines,
   resetCauseFromName,
   startDropReasonFromName,
   syncServoFromName,
@@ -125,6 +130,7 @@ export {
   type SafetyConfig,
   type SafetyState,
   type StartDropReason,
+  type BlockStream,
   type StreamLoss,
   type SyncServo,
   type SyncStart,

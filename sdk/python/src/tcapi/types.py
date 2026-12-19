@@ -33,8 +33,30 @@ DIO_CHANNELS = 25
 #: 256 byte line limit.
 STAGE_ROW_DATA_BYTES = 200
 
+#: Most bytes of one draft item (``map stage`` splits drafts at items).
+STAGE_ITEM_MAX_BYTES = STAGE_ROW_DATA_BYTES
+
 #: Pattern tick: one ``hold_ticks`` unit in nanoseconds.
 PATTERN_TICK_NS = 200
+
+
+def stage_lines(items: list[str]) -> list[str]:
+    """The ``map stage`` lines (``count=`` line, then the rows) for the draft
+    items. Greedy rows: an item never straddles a row and a row's data stays
+    within :data:`STAGE_ROW_DATA_BYTES`, which is also what the firmware's own
+    transcripts do. An item longer than a row still gets a row of its own; the
+    caller refuses such items first."""
+    rows: list[str] = []
+    for item in items:
+        if rows and len(rows[-1]) + 1 + len(item) <= STAGE_ROW_DATA_BYTES:
+            rows[-1] += ";" + item
+        else:
+            rows.append(item)
+    n = len(rows)
+    return [f"map stage count={n}"] + [
+        f"map stage row={i} of={n} data={data}" for i, data in enumerate(rows)
+    ]
+
 
 #: First GP pin that is shifted past the unusable GP23-GP25 (ch23 -> GP26).
 _FIRST_RELOCATED_GP = 26
@@ -397,17 +419,7 @@ class PinMap:
                     f"edge={_bool(self.edge & bit)}"
                 )
             items.append(f"GP{gp}={attrs}")
-        # Greedy rows: an item never straddles a row.
-        rows: list[str] = []
-        for item in items:
-            if rows and len(rows[-1]) + 1 + len(item) <= STAGE_ROW_DATA_BYTES:
-                rows[-1] += ";" + item
-            else:
-                rows.append(item)
-        n = len(rows)
-        return [f"map stage count={n}"] + [
-            f"map stage row={i} of={n} data={data}" for i, data in enumerate(rows)
-        ]
+        return stage_lines(items)
 
 
 def _bool(mask: int) -> str:
@@ -659,22 +671,39 @@ class EventBlock:
     events: list[InputEvent] = field(default_factory=list)
 
 
+class BlockStream(str, Enum):
+    """Which numbering of ``! TS`` blocks a loss was found in. The input event
+    blocks (version 1) and the shift sample blocks (version 2) each count their
+    ``seq`` from 0, so a gap means a different thing in each."""
+
+    #: Input event blocks (``! TS`` version 1).
+    INPUTS = "inputs"
+    #: Shift register sample blocks (``! TS`` version 2).
+    SHIFT = "shift"
+
+
 @dataclass
 class SeqGapLoss:
     """Blocks are missing: ``missing`` blocks were expected between the last
-    block and the one with ``seq == got``."""
+    block and the one with ``seq == got``, in the numbering of ``stream``."""
 
     expected: int
     got: int
     missing: int
+    stream: BlockStream = BlockStream.INPUTS
 
 
 @dataclass
 class CorruptLoss:
     """A ``! TS`` line could not be decoded (bad base64, a length that does
-    not match its ``count``, reserved codes). Its events are lost."""
+    not match its ``count``, reserved codes; a malformed ``! FAILSAFE`` and
+    the like; an over-long line). Its content is lost. ``stream`` names the
+    block numbering the damaged block belonged to when its header still shows
+    it (a ``! TS`` line whose version could be read), and is ``None``
+    otherwise."""
 
     reason: str
+    stream: BlockStream | None = None
 
 
 @dataclass
@@ -717,6 +746,160 @@ class FailsafeEvent:
     cause: FailsafeCause
 
 
+@dataclass
+class ShiftBlockSample:
+    """One sample of a shift block of the event stream."""
+
+    #: The number of the period the sample was taken in.
+    period: int
+    #: Time in device ticks on the block's time base.
+    ticks: int
+    #: The sample, big endian, ``ceil(bits / 8)`` bytes.
+    value: bytes
+
+
+@dataclass
+class ShiftBlock:
+    """One decoded shift block: ``! TS <base64>`` with block version 2
+    (docs/30-usb-protocol.md section 14.12), the periodic samples of one
+    ``shift_in_per`` instance while ``subscribe on`` is in effect."""
+
+    #: Block number of the shift blocks (all instances share one count; it
+    #: starts at 0 with every subscription), apart from the numbering of the
+    #: input event blocks.
+    seq: int
+    #: The instance the samples belong to.
+    function: str
+    #: Width of every sample.
+    bits: int
+    #: Periods lost before the first sample of the block.
+    lost: int
+    #: The time base of the times; ``None`` for a block without samples.
+    kind: TimeKind | None
+    samples: list[ShiftBlockSample] = field(default_factory=list)
+
+
+@dataclass
+class ShiftChange:
+    """``! SHIFT_CHANGE fn=<id> value=0x<hex> changed=0x<hex> t=<ticks>``: a
+    periodic input changed and the change held for ``stable_reads`` reads."""
+
+    function: str
+    #: The new value, big endian.
+    value: bytes
+    #: The bits that differ from the previous stable value (all set for the
+    #: first one), big endian.
+    changed: bytes
+    #: Time of the change in device ticks.
+    ticks: int
+
+
+@dataclass
+class ClkDoneEvent:
+    """``! CLK_DONE fn=<id>``: a counted clock output sent its last pulse."""
+
+    function: str
+
+
+@dataclass
+class ServoDoneEvent:
+    """``! SERVO_DONE fn=<id>``: a speed-limited servo move reached its
+    target."""
+
+    function: str
+
+
+@dataclass
+class UartTxDoneEvent:
+    """``! UART_TX_DONE fn=<id>``: the last stop bit of a ``uart send`` is
+    out."""
+
+    function: str
+
+
+class JobState(str, Enum):
+    """How an on-board sequence or burst stands (``state=``)."""
+
+    RUNNING = "running"
+    DONE = "done"
+    ERROR = "error"
+    ABORTED = "aborted"
+
+
+@dataclass
+class SeqDone:
+    """``! SEQ_DONE fn=<id> state=<done|error|aborted>``: a sequence ended;
+    read the outcome with ``bus seq result``."""
+
+    function: str
+    #: ``DONE``, ``ERROR`` or ``ABORTED``.
+    state: JobState
+
+
+@dataclass
+class UartRx:
+    """``! UART_RX fn=<id> len=<n> [data=<hex>] lost=<n> framing=<n>
+    [err=FRAMING]``: bytes the receiver took, with the losses since the last
+    notice."""
+
+    function: str
+    #: The bytes received (at most 32 a line); empty when only an error is
+    #: reported.
+    data: bytes
+    #: Bytes the receive ring overwrote before they were taken.
+    lost: int
+    #: Frames with a low stop bit since the last notice.
+    framing: int
+    #: The line carries ``err=FRAMING``.
+    framing_error: bool
+
+
+class BurstDir(str, Enum):
+    """The direction of a burst (``dir=``)."""
+
+    RX = "rx"
+    TX = "tx"
+
+
+@dataclass
+class BurstBlock:
+    """One ``! BD <base64>`` data block of a receive burst
+    (docs/30-usb-protocol.md section 13.6a). Decoding a block checks only the
+    block itself; the host judges the stream with a
+    :class:`~tcapi.bus.BurstReceiver`."""
+
+    #: Block number, from 0 for each burst.
+    seq: int
+    #: Position of the first data byte in the burst.
+    offset: int
+    #: The clock was stopped after the previous block.
+    stall: bool
+    #: The last block of the burst.
+    end: bool
+    #: 1 to 377 bytes.
+    data: bytes
+
+
+@dataclass
+class BurstDone:
+    """``! BURST_DONE fn=<id> state=<done|error|aborted> dir=<rx|tx> bytes=<n>
+    lost=<n> blocks=<n> stalls=<n>``: a burst ended. The notice of a receive
+    burst comes after its last block."""
+
+    function: str
+    state: JobState
+    dir: BurstDir
+    #: Bytes moved on the bus.
+    bytes: int
+    #: Bytes the device could not deliver; 0 for ``done``.
+    lost: int
+    blocks: int
+    stalls: int
+
+
+#: A push event from the device (``! ...`` lines) or a loss the host found.
+#: ``! TS`` blocks arrive as :class:`EventBlock` (version 1) or
+#: :class:`ShiftBlock` (version 2).
 PushEvent = (
     EventBlock
     | SeqGapLoss
@@ -725,4 +908,13 @@ PushEvent = (
     | PatternDoneEvent
     | PatternTimeoutEvent
     | FailsafeEvent
+    | ShiftBlock
+    | ShiftChange
+    | ClkDoneEvent
+    | ServoDoneEvent
+    | SeqDone
+    | UartRx
+    | UartTxDoneEvent
+    | BurstBlock
+    | BurstDone
 )

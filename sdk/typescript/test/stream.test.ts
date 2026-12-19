@@ -30,8 +30,8 @@ function refused(fn: () => unknown): void {
 
 function block(text: string): EventBlock {
   const decoded = decodeTsPayload(text);
-  if (decoded === null) throw new Error("block of another version");
-  return decoded;
+  if (decoded.kind !== "events") throw new Error(`not an input event block: ${decoded.kind}`);
+  return decoded.block;
 }
 
 const mk = (seq: number, end = false): EventBlock => ({
@@ -110,8 +110,8 @@ describe("decodeBlock", () => {
   });
 
   it("a block of another version is not read", () => {
-    expect(decodeBlock(bytes(0x20, 0, 0, 0, 0, 0, 0, 0, 0))).toBeNull();
-    expect(decodeTsPayload("IAAAAAA=")).toBeNull();
+    expect(decodeBlock(bytes(0x30, 0, 0, 0, 0, 0, 0, 0, 0))).toBeNull();
+    expect(decodeTsPayload("MAAAAAA=")).toEqual({ kind: "other", version: 3 });
   });
 
   it("truncated and oversized blocks are refused", () => {
@@ -271,12 +271,12 @@ describe("StreamMonitor", () => {
   it("gaps are reported with the number of missing blocks", () => {
     const m = new StreamMonitor();
     expect(m.observe(mk(0))).toBeNull();
-    expect(m.observe(mk(3))).toEqual({ kind: "seq_gap", expected: 1, got: 3, missing: 2 });
+    expect(m.observe(mk(3))).toEqual({ kind: "seq_gap", stream: "inputs", expected: 1, got: 3, missing: 2 });
     // Counting resumes after the block that revealed the gap.
     expect(m.observe(mk(4))).toBeNull();
     // A gap across the wrap: expected 65530, got 2 -> 8 missing.
     m.expected = 65530;
-    expect(m.observe(mk(2))).toEqual({ kind: "seq_gap", expected: 65530, got: 2, missing: 8 });
+    expect(m.observe(mk(2))).toEqual({ kind: "seq_gap", stream: "inputs", expected: 65530, got: 2, missing: 8 });
     expect(m.expected).toBe(3);
   });
 
@@ -299,7 +299,7 @@ describe("StreamMonitor", () => {
   it("a jump of half the number space or more is a gap, not a duplicate", () => {
     const m = new StreamMonitor();
     m.expected = 100;
-    expect(m.observe(mk(32868))).toEqual({ kind: "seq_gap", expected: 100, got: 32868, missing: 32768 });
+    expect(m.observe(mk(32868))).toEqual({ kind: "seq_gap", stream: "inputs", expected: 100, got: 32868, missing: 32768 });
     // 32767 behind is still a duplicate.
     m.expected = 40000;
     expect(m.observe(mk(40000 - 32767))).toBeNull();
@@ -340,7 +340,7 @@ describe("StreamMonitor", () => {
   it("a corrupt END block leaves the next block expected at seq 0", () => {
     const m = new StreamMonitor();
     // head 0x12 = version 1 + END, seq 7, then cut.
-    expect(m.observeCorrupt("EgcAAA==", "x")).toEqual({ kind: "corrupt", reason: "x" });
+    expect(m.observeCorrupt("EgcAAA==", "x")).toEqual({ kind: "corrupt", stream: "inputs", reason: "x" });
     expect(m.expected).toBe(0);
     // A corrupt block without END still counts on from its seq.
     m.observeCorrupt("EAcAAA==", "x");
@@ -367,7 +367,7 @@ describe("StreamMonitor", () => {
         expect(reports).toEqual([]);
       } else {
         expect(reports).toEqual([
-          { kind: "seq_gap", expected: decoded[drop].seq, got: decoded[drop + 1].seq, missing: 1 },
+          { kind: "seq_gap", stream: "inputs", expected: decoded[drop].seq, got: decoded[drop + 1].seq, missing: 1 },
         ]);
       }
     }

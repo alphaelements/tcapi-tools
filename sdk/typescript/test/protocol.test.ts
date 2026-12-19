@@ -859,9 +859,9 @@ describe("parsePushEvent", () => {
   });
 
   it("TS of another block version is unknown traffic, not an error", () => {
-    expect(protocol.parsePushEvent("TS IAAAAAA=")).toEqual({
+    expect(protocol.parsePushEvent("TS MAAAAAA=")).toEqual({
       type: "unknown",
-      raw: "TS IAAAAAA=",
+      raw: "TS MAAAAAA=",
       reason: "block_version",
     });
   });

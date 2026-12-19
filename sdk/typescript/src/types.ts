@@ -10,7 +10,9 @@
  * re-deriving bit positions.
  */
 
+import type { BurstBlock, BurstDone, SeqDone, UartRx } from "./bus.js";
 import { SdkError } from "./errors.js";
+import type { ShiftBlock, ShiftChange } from "./instance.js";
 
 /** The only protocol version this SDK speaks (`version` reports `proto=2`). */
 export const PROTO_VERSION = 2;
@@ -453,7 +455,17 @@ export function pinMapToStageCommands(map: PinMap): string[] {
       );
     }
   }
-  // Greedy rows: an item never straddles a row.
+  return stageLines(items);
+}
+
+/**
+ * The `map stage` lines (`count=` line, then the rows) for the draft items.
+ * Greedy rows: an item never straddles a row and a row's data stays within
+ * `STAGE_ROW_DATA_BYTES`, which is also what the firmware's own transcripts do.
+ * An item longer than a row still gets a row of its own; the caller refuses
+ * such items first.
+ */
+export function stageLines(items: readonly string[]): string[] {
   const rows: string[] = [];
   for (const item of items) {
     const last = rows.length - 1;
@@ -702,6 +714,13 @@ export interface EventBlock {
 }
 
 /**
+ * The block numbering a stream loss belongs to: the input event blocks
+ * (`! TS` version 1) and the shift register sample blocks (`! TS` version 2)
+ * each count their `seq` from 0, so a gap means a different thing in each.
+ */
+export type BlockStream = "inputs" | "shift";
+
+/**
  * A loss the host found itself while receiving the stream, delivered in order
  * ahead of the block that revealed it. Losses the device counted travel in the
  * block (`EventBlock.lost`, `EventBlock.stall`).
@@ -717,8 +736,8 @@ export interface EventBlock {
  *   the same in every SDK.
  */
 export type StreamLoss =
-  | { kind: "seq_gap"; expected: number; got: number; missing: number }
-  | { kind: "corrupt"; reason: string }
+  | { kind: "seq_gap"; stream: BlockStream; expected: number; got: number; missing: number }
+  | { kind: "corrupt"; stream: BlockStream | null; reason: string }
   | { kind: "overflow"; pushes: number; events: number };
 
 /**
@@ -735,4 +754,22 @@ export type PushEvent =
   | ({ type: "loss" } & StreamLoss)
   | { type: "pattern_done"; loops: number }
   | { type: "pattern_timeout"; loops: number }
-  | { type: "failsafe"; cause: "wdog" | "usb" };
+  | { type: "failsafe"; cause: "wdog" | "usb" }
+  /** `! TS <base64>` with a shift block (block version 2): periodic samples of a `shift_in_per` instance while `subscribe on` is in effect. */
+  | ({ type: "shift_samples" } & ShiftBlock)
+  /** `! SHIFT_CHANGE`: a periodic shift register input changed. */
+  | ({ type: "shift_change" } & ShiftChange)
+  /** `! CLK_DONE fn=<id>`: a counted clock output sent its last pulse. */
+  | { type: "clk_done"; function: string }
+  /** `! SERVO_DONE fn=<id>`: a speed-limited servo move reached its target. */
+  | { type: "servo_done"; function: string }
+  /** `! SEQ_DONE`: an on-board bus sequence ended. */
+  | ({ type: "seq_done" } & SeqDone)
+  /** `! UART_RX`: bytes (or a framing error) received by a UART instance. */
+  | ({ type: "uart_rx" } & UartRx)
+  /** `! UART_TX_DONE fn=<id>`: the last stop bit of a `uartSend` is out. */
+  | { type: "uart_tx_done"; function: string }
+  /** `! BD <base64>`: one data block of a receive burst (judge it with a `BurstReceiver`). */
+  | ({ type: "burst_data" } & BurstBlock)
+  /** `! BURST_DONE`: a burst ended. */
+  | ({ type: "burst_done" } & BurstDone);

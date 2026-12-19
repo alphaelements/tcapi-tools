@@ -167,15 +167,20 @@ describe("failsafe event", () => {
     await conn.close();
   });
 
-  it("negative: a FAILSAFE event without a cause is discarded and logged", async () => {
+  it("negative: a FAILSAFE event without a cause is a corrupt loss, not a failsafe", async () => {
     const { conn, port } = await connect(() => undefined);
     const logged: string[] = [];
     conn.logError = (m) => logged.push(m);
     const seen: unknown[] = [];
+    const losses: unknown[] = [];
     conn.on("failsafe", (e) => seen.push(e));
+    conn.on("loss", (l) => losses.push(l));
     port.feed("! FAILSAFE cause=none");
     expect(seen).toEqual([]);
-    expect(logged).toHaveLength(1);
+    expect(logged).toEqual([]);
+    expect(losses).toHaveLength(1);
+    expect(losses[0]).toMatchObject({ kind: "corrupt", stream: null });
+    expect((losses[0] as { reason: string }).reason).toContain("malformed FAILSAFE event");
     await conn.close();
   });
 });

@@ -912,8 +912,10 @@ public class PushEventTests
             Protocol.ParsePushEvent(Block));
 
     [Fact]
-    public void TsOfAnotherBlockVersionIsOtherTrafficNotAnError() =>
-        Assert.IsType<OtherVersionBlock>(Protocol.ParsePushEvent("TS IAAAAAA="));
+    public void TsOfAnUnknownBlockVersionIsAnUnknownEventNotAnError() =>
+        Assert.Equal(
+            new UnknownEvent("TS MAAAAAA="),
+            Protocol.ParsePushEvent("TS MAAAAAA="));
 
     [Theory]
     [InlineData("TS")]
@@ -950,13 +952,10 @@ public class PushEventTests
     [InlineData("FUTURE_EVENT data=1")]
     [InlineData("INPUT in=0x00000005 t=99")] // the removed event
     [InlineData("")]
-    public void UnknownEventIsAnError(string payload)
+    public void UnknownEventIsKeptWhole(string payload)
     {
-        // The transport logs and drops anything else (TransportTests), the
-        // parser does not invent a type.
-        var ex = TestHelpers.AssertSdkThrows(
-            ErrorCode.Parse, () => Protocol.ParsePushEvent(payload));
-        Assert.Contains("unknown event", ex.Message);
+        // The transport logs and drops it (TransportTests), the parser keeps the text.
+        Assert.Equal(new UnknownEvent(payload), Protocol.ParsePushEvent(payload));
     }
 }
 

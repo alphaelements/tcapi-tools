@@ -205,9 +205,10 @@ public sealed class Transport : IDisposable
             cmd,
             () =>
             {
-                var (header, response, lines) = ReadResponse(MaxCountedLines, cancellationToken);
+                var (header, response, lines) = ReadResponse(cmd, MaxCountedLines, cancellationToken);
                 var data = OkDataOf(response, lines);
-                return lines.Count == 0 && Protocol.TryParseCountField(data) is null
+                return lines.Count == 0
+                    && (CountIsNotLines(cmd) || Protocol.TryParseCountField(data) is null)
                     ? data
                     : throw new SdkException(
                         ErrorCode.Parse, $"unexpected counted response to `{cmd}`: {header}");
@@ -231,7 +232,7 @@ public sealed class Transport : IDisposable
         Exchange(cmd, () =>
         {
             var limit = Math.Min(maxCount, MaxCountedLines);
-            var (_, response, lines) = ReadResponse(limit, cancellationToken);
+            var (_, response, lines) = ReadResponse(cmd, limit, cancellationToken);
             var data = OkDataOf(response, lines);
             _ = Protocol.ParseCountField(data);
             return (data, (IReadOnlyList<string>)lines);
@@ -245,7 +246,7 @@ public sealed class Transport : IDisposable
     public IReadOnlyList<string> Raw(string cmd, CancellationToken cancellationToken = default) =>
         Exchange(cmd, () =>
         {
-            var (header, _, lines) = ReadResponse(MaxCountedLines, cancellationToken);
+            var (header, _, lines) = ReadResponse(cmd, MaxCountedLines, cancellationToken);
             return (IReadOnlyList<string>)[header, .. lines];
         }, cancellationToken);
 
@@ -364,13 +365,26 @@ public sealed class Transport : IDisposable
     /// lines an <c>OK</c> or an <c>ERR</c> header announces with <c>count=N</c>. A
     /// count above <paramref name="limit"/> is refused before any line is waited
     /// for.</summary>
+    /// <summary>True for the command whose <c>count=</c> is not the number of
+    /// continuation lines: <c>i2c scan</c> answers <c>OK count=&lt;n&gt;
+    /// addrs=&lt;hex&gt;,...</c> in one line, <c>n</c> being the number of addresses
+    /// that acknowledged.</summary>
+    private static bool CountIsNotLines(string cmd)
+    {
+        var words = cmd.Split((char[]?)null, 3, StringSplitOptions.RemoveEmptyEntries);
+        return words.Length >= 2
+            && words[0].Equals("i2c", StringComparison.OrdinalIgnoreCase)
+            && words[1].Equals("scan", StringComparison.OrdinalIgnoreCase);
+    }
+
     private (string Header, Response Response, List<string> Lines) ReadResponse(
-        int limit, CancellationToken cancellationToken)
+        string cmd, int limit, CancellationToken cancellationToken)
     {
         var header = RecvResponse(cancellationToken);
         var response = Protocol.ParseResponse(header);
         var lines = new List<string>();
         if (response.Kind != ResponseKind.Push
+            && !(response.Kind == ResponseKind.Ok && CountIsNotLines(cmd))
             && Protocol.TryParseCountField(response.Data) is { } count)
         {
             if (count > (ulong)limit)
@@ -587,12 +601,18 @@ public sealed class Transport : IDisposable
         }
     }
 
+    /// <summary>Push events whose loss must not pass unseen: a malformed one is delivered
+    /// as a <see cref="CorruptLoss"/> notice and not just logged (a failsafe trip, the data
+    /// of a burst, the end of a sequence or burst, received bytes).</summary>
+    private static readonly string[] NeverSilentEvents =
+        ["FAILSAFE", "BD", "BURST_DONE", "SEQ_DONE", "SHIFT_CHANGE", "UART_RX"];
+
     /// <summary>Route one push line. An unknown or malformed event is logged
     /// as an error and discarded: it is never delivered to a subscriber and
-    /// never queued as a response. A <c>! TS</c> line is different: one that does
-    /// not decode is a loss (the events in it are gone), delivered as a
-    /// <see cref="CorruptLoss"/>; a block of another version is valid traffic
-    /// this SDK does not read and is dropped without a word.</summary>
+    /// never queued as a response. Exceptions are losses, delivered as a
+    /// <see cref="CorruptLoss"/>: a <c>! TS</c> line that does not decode (both block
+    /// versions are decoded, each with its own block numbering) and a malformed event of
+    /// <see cref="NeverSilentEvents"/>.</summary>
     private void DispatchEvent(string payload)
     {
         var events = new List<PushEvent>(2);
@@ -601,7 +621,8 @@ public sealed class Transport : IDisposable
             var ev = Protocol.ParsePushEvent(payload);
             switch (ev)
             {
-                case OtherVersionBlock:
+                case UnknownEvent:
+                    LogError($"dropping unknown event \"! {payload}\"");
                     return;
                 case EventBlock block:
                     SeqGapLoss? loss;
@@ -617,6 +638,20 @@ public sealed class Transport : IDisposable
 
                     events.Add(block);
                     break;
+                case ShiftBlock shiftBlock:
+                    SeqGapLoss? shiftLoss;
+                    lock (_monitorLock)
+                    {
+                        shiftLoss = _monitor.ObserveShift(shiftBlock);
+                    }
+
+                    if (shiftLoss is not null)
+                    {
+                        events.Add(shiftLoss);
+                    }
+
+                    events.Add(shiftBlock);
+                    break;
                 default:
                     events.Add(ev);
                     break;
@@ -625,16 +660,23 @@ public sealed class Transport : IDisposable
         catch (SdkException ex)
         {
             var trimmed = payload.Trim();
-            if (trimmed != "TS" && !trimmed.StartsWith("TS ", StringComparison.Ordinal))
+            var name = trimmed.Split(' ', 2)[0];
+            if (NeverSilentEvents.Contains(name))
+            {
+                events.Add(new CorruptLoss($"malformed {name} event ({ex.Message}): ! {payload}"));
+            }
+            else if (trimmed != "TS" && !trimmed.StartsWith("TS ", StringComparison.Ordinal))
             {
                 LogError($"discarded event line \"! {payload}\": {ex.Message}");
                 return;
             }
-
-            // A `! TS` line that does not decode is a loss, not noise.
-            lock (_monitorLock)
+            else
             {
-                events.Add(_monitor.ObserveCorrupt(trimmed[2..].Trim(), ex.Message));
+                // A `! TS` line that does not decode is a loss, not noise.
+                lock (_monitorLock)
+                {
+                    events.Add(_monitor.ObserveCorrupt(trimmed[2..].Trim(), ex.Message));
+                }
             }
         }
 

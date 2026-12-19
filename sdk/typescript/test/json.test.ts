@@ -48,8 +48,8 @@ describe("wire JSON", () => {
         kind: "holdover",
         events: [{ ticks: 9n, inputs: 0x0c000000 }],
       },
-      { type: "loss", kind: "seq_gap", expected: 5, got: 9, missing: 4 },
-      { type: "loss", kind: "corrupt", reason: "x" },
+      { type: "loss", kind: "seq_gap", stream: "inputs", expected: 5, got: 9, missing: 4 },
+      { type: "loss", kind: "corrupt", stream: null, reason: "x" },
       { type: "loss", kind: "overflow", pushes: 2, events: 7 },
       { type: "pattern_done", loops: 1 },
       { type: "failsafe", cause: "usb" },
@@ -64,8 +64,8 @@ describe("wire JSON", () => {
         kind: "holdover",
         events: [{ ticks: 9, inputs: 0x0c000000 }],
       },
-      { type: "loss", kind: "seq_gap", expected: 5, got: 9, missing: 4 },
-      { type: "loss", kind: "corrupt", reason: "x" },
+      { type: "loss", kind: "seq_gap", stream: "inputs", expected: 5, got: 9, missing: 4 },
+      { type: "loss", kind: "corrupt", stream: null, reason: "x" },
       { type: "loss", kind: "overflow", pushes: 2, events: 7 },
       { type: "pattern_done", loops: 1 },
       { type: "failsafe", cause: "usb" },
@@ -154,5 +154,25 @@ describe("wire JSON", () => {
   it("MapView keys", () => {
     const view: MapView = { pins: defaultPinMap(), fnCount: 2 };
     expect(JSON.parse(toWireJson(view))).toMatchObject({ fn_count: 2, pins: { pull_down: 0x0c7fffff } });
+  });
+});
+
+describe("byte payloads and instance types", () => {
+  it("bytes are written as an array of numbers, like the other SDKs", () => {
+    const event: PushEvent = {
+      type: "shift_change",
+      function: "k0",
+      value: Uint8Array.of(0x0a, 0xbc),
+      changed: Uint8Array.of(0xff),
+      ticks: 12345678901234567890n,
+    };
+    expect(JSON.parse(toWireJson(event))).toEqual({
+      type: "shift_change",
+      function: "k0",
+      value: [10, 188],
+      changed: [255],
+      ticks: 12345678901234567890,
+    });
+    expect(toWireJson({ usPerS: 1, notifyOnChange: true })).toBe('{"us_per_s":1,"notify_on_change":true}');
   });
 });

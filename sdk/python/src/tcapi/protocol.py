@@ -14,6 +14,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .bus import (
+    decode_burst_payload,
+    parse_burst_done,
+    parse_seq_done,
+    parse_uart_rx,
+    parse_uart_tx_done,
+)
 from .errors import (
     InvalidArgumentError,
     ParseError,
@@ -22,12 +29,19 @@ from .errors import (
     from_error_code,
     from_error_lines,
 )
+from .fields import U8 as _U8
+from .fields import U16 as _U16
+from .fields import U32 as _U32
+from .fields import U64 as _U64
+from .fields import Fields as _Fields
+from .instance import parse_fn_only_event, parse_shift_change
 from .stream import decode_ts_payload
 from .types import (
     MAX_EXCLUSIVE_GROUPS,
     WDOG_MAX_MS,
     WDOG_MIN_MS,
     Capabilities,
+    ClkDoneEvent,
     EdgeMode,
     FailsafeCause,
     FailsafeEvent,
@@ -45,6 +59,7 @@ from .types import (
     ResetCause,
     ResetInfo,
     SafetyState,
+    ServoDoneEvent,
     StartDropReason,
     SyncServo,
     SyncStart,
@@ -52,6 +67,7 @@ from .types import (
     TimeKind,
     TimestampEvent,
     TsStatus,
+    UartTxDoneEvent,
     VersionInfo,
     check_dio_mask,
 )
@@ -66,11 +82,6 @@ TS_GET_MAX_EVENTS = 63
 
 #: ``pattern run loop <repeat>``: accepted range (u16, no infinite mode).
 PATTERN_LOOP_MAX = 0xFFFF
-
-_U8 = 0xFF
-_U16 = 0xFFFF
-_U32 = 0xFFFFFFFF
-_U64 = 0xFFFFFFFFFFFFFFFF
 
 _DEC = re.compile(r"[0-9]+")
 _HEX = re.compile(r"0[xX][0-9a-fA-F]+")
@@ -120,73 +131,6 @@ def parse_count_field(ok_data: str) -> int:
     raise ParseError(f"missing count= field: {ok_data}")
 
 
-# --- key=value field parsing ---
-
-
-def _parse_number(text: str) -> int | None:
-    """A number given as decimal or ``0x`` hex. Digits only: no sign, no
-    whitespace, no empty digit string. ``None`` when malformed."""
-    if _HEX.fullmatch(text):
-        return int(text, 16)
-    if _DEC.fullmatch(text):
-        return int(text)
-    return None
-
-
-class _Fields:
-    """The ``key=value`` fields of one response, checked against the exact
-    key set the protocol documents for it (order is free)."""
-
-    def __init__(self, ctx: str, data: str, keys: tuple[str, ...]) -> None:
-        self.ctx = ctx
-        self.data = data
-        self.pairs: dict[str, str] = {}
-        for token in data.split():
-            key, sep, value = token.partition("=")
-            if not sep:
-                raise self._error(f"token without '=' ({token})")
-            if key not in keys:
-                raise self._error(f"unexpected key {key}=")
-            if key in self.pairs:
-                raise self._error(f"duplicate key {key}=")
-            self.pairs[key] = value
-        for key in keys:
-            if key not in self.pairs:
-                raise self._error(f"missing {key}= field")
-
-    def _error(self, msg: str) -> ParseError:
-        return ParseError(f"{msg} in {self.ctx}: {self.data}")
-
-    def _invalid(self, key: str) -> ParseError:
-        return ParseError(f"invalid {key}= value in {self.ctx}: {self.data}")
-
-    def raw(self, key: str) -> str:
-        return self.pairs[key]
-
-    def dec(self, key: str, maximum: int) -> int:
-        """Plain decimal integer up to ``maximum``."""
-        value = self.pairs[key]
-        if not _DEC.fullmatch(value) or int(value) > maximum:
-            raise self._invalid(key)
-        return int(value)
-
-    def mask(self, key: str, maximum: int = _U32) -> int:
-        """Mask or bit value: ``0x`` hex (canonical) or decimal."""
-        number = _parse_number(self.pairs[key])
-        if number is None or number > maximum:
-            raise self._invalid(key)
-        return number
-
-    def flag(self, key: str) -> bool:
-        """``0`` or ``1``."""
-        value = self.pairs[key]
-        if value == "0":
-            return False
-        if value == "1":
-            return True
-        raise self._invalid(key)
-
-
 # --- version ---
 
 
@@ -198,7 +142,7 @@ def parse_version(data: str) -> VersionInfo:
     f = _Fields("version", data, ("fw", "proto"))
     parts = f.raw("fw").split(".")
     if len(parts) != 3 or not all(_DEC.fullmatch(p) and int(p) <= _U8 for p in parts):
-        raise f._invalid("fw")
+        raise f.invalid("fw")
     major, minor, patch = (int(p) for p in parts)
     return VersionInfo(
         major=major,
@@ -258,7 +202,7 @@ def parse_info(data: str) -> tuple[str, int | None]:
     f = _Fields("info", data, ("uid", "devnum"))
     uid = f.raw("uid")
     if not _UID.fullmatch(uid):
-        raise f._invalid("uid")
+        raise f.invalid("uid")
     devnum = f.dec("devnum", _U8)
     return uid, None if devnum == 255 else devnum
 
@@ -442,7 +386,7 @@ def parse_ts_get_header(data: str) -> tuple[int, bool]:
     f = _Fields("ts get", data, ("count", "overflow"))
     count = f.dec("count", _U32)
     if count > TS_GET_MAX_EVENTS:
-        raise f._invalid("count")
+        raise f.invalid("count")
     return count, f.flag("overflow")
 
 
@@ -454,7 +398,7 @@ def parse_ts_event_line(line: str) -> TimestampEvent:
     try:
         kind = TimeKind(f.dec("k", _U8))
     except ValueError:
-        raise f._invalid("k") from None
+        raise f.invalid("k") from None
     return TimestampEvent(inputs=f.mask("in"), ticks=f.dec("t", _U64), kind=kind)
 
 
@@ -529,25 +473,25 @@ def parse_sync_status(data: str) -> SyncStatus:
     try:
         state = SyncServo(f.raw("state"))
     except ValueError:
-        raise f._invalid("state") from None
+        raise f.invalid("state") from None
     try:
         start = SyncStart(f.raw("start"))
     except ValueError:
-        raise f._invalid("start") from None
+        raise f.invalid("start") from None
     if (start is SyncStart.DROPPED) != has_reason:
-        raise f._invalid("start")
+        raise f.invalid("start")
     reason: StartDropReason | None = None
     if has_reason:
         try:
             reason = StartDropReason(f.raw("start_reason"))
         except ValueError:
-            raise f._invalid("start_reason") from None
+            raise f.invalid("start_reason") from None
     ppm = f.raw("freq_ppm")
     residual = f.raw("residual_tick")
     if not _PPM.fullmatch(ppm):
-        raise f._invalid("freq_ppm")
+        raise f.invalid("freq_ppm")
     if not _SIGNED.fullmatch(residual) or not -(2**31) <= int(residual) < 2**31:
-        raise f._invalid("residual_tick")
+        raise f.invalid("residual_tick")
     return SyncStatus(
         state=state,
         generation=f.dec("gen", _U8),
@@ -611,13 +555,13 @@ def parse_safety(data: str) -> SafetyState:
     try:
         cause = FailsafeCause(f.raw("cause"))
     except ValueError:
-        raise f._invalid("cause") from None
+        raise f.invalid("cause") from None
     failsafe = f.flag("failsafe")
     if failsafe == (cause is FailsafeCause.NONE):
         raise ParseError(f"failsafe latch and cause disagree in safety: {data}")
     excl = f.dec("excl", _U8)
     if excl > MAX_EXCLUSIVE_GROUPS:
-        raise f._invalid("excl")
+        raise f.invalid("excl")
     return SafetyState(
         wdog_ms=f.dec("wdog_ms", _U32),
         remaining_ms=f.dec("remaining_ms", _U32),
@@ -635,7 +579,7 @@ def parse_rstinfo(data: str) -> ResetInfo:
     try:
         cause = ResetCause(f.raw("cause"))
     except ValueError:
-        raise f._invalid("cause") from None
+        raise f.invalid("cause") from None
     return ResetInfo(
         cause=cause, uptime_ms=f.dec("uptime_ms", _U64), boot=f.mask("boot")
     )
@@ -678,13 +622,29 @@ def parse_push_event(payload: str) -> PushEvent:
     trimmed = payload.strip()
     kind, _, rest = trimmed.partition(" ")
     if kind == "TS":
-        # Only version 1 (input event) blocks are decoded here; blocks of
-        # another version belong to function instances and are not
-        # supported yet (they are discarded like an unknown event).
+        # The block version tells the kind: 1 input events, 2 shift register
+        # samples. A version this SDK does not know is not delivered (it is
+        # valid traffic of a newer device, discarded like an unknown event).
         block = decode_ts_payload(rest)
         if block is None:
             raise UnknownEventError(f"unsupported ! TS block version: {trimmed}")
         return block
+    if kind == "BD":
+        return decode_burst_payload(rest)
+    if kind == "SEQ_DONE":
+        return parse_seq_done(rest)
+    if kind == "BURST_DONE":
+        return parse_burst_done(rest)
+    if kind == "UART_RX":
+        return parse_uart_rx(rest)
+    if kind == "UART_TX_DONE":
+        return UartTxDoneEvent(function=parse_uart_tx_done(rest))
+    if kind == "SHIFT_CHANGE":
+        return parse_shift_change(rest)
+    if kind == "CLK_DONE":
+        return ClkDoneEvent(function=parse_fn_only_event("CLK_DONE event", rest))
+    if kind == "SERVO_DONE":
+        return ServoDoneEvent(function=parse_fn_only_event("SERVO_DONE event", rest))
     if kind == "PATTERN_DONE":
         f = _Fields("PATTERN_DONE event", rest, ("loops",))
         return PatternDoneEvent(loops=f.dec("loops", _U16))
@@ -697,9 +657,9 @@ def parse_push_event(payload: str) -> PushEvent:
         try:
             cause = FailsafeCause(f.raw("cause"))
         except ValueError:
-            raise f._invalid("cause") from None
+            raise f.invalid("cause") from None
         if cause is FailsafeCause.NONE:
-            raise f._invalid("cause")
+            raise f.invalid("cause")
         return FailsafeEvent(cause=cause)
     raise UnknownEventError(f"unknown event: {trimmed}")
 
