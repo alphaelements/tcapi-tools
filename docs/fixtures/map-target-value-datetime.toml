@@ -1,0 +1,9 @@
+# A date or time has no place in a wiring parameter.
+# expected_error: target.t: at must not be a datetime, nan or inf
+# expected_line: 9
+version = 3
+
+[target.t]
+profile = "p"
+fn = "f"
+at = 1979-05-27

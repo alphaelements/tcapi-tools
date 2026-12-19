@@ -227,11 +227,21 @@ pub async fn map_default(state: State<'_, SharedState>) -> Result<(), String> {
     with_state(shared, |inner| inner.conn()?.map_default().map_err(err)).await
 }
 
-/// Evaluate a `map.toml` (schema v2, `docs/config-files.md`) into a
+/// Evaluate a `map.toml` (schema v3, `docs/config-files.md`) into a
 /// [`PinMap`] without touching the device; the frontend reviews it and
 /// applies it via `map_set`. Errors read `<path>:<line>: <message>`.
+///
+/// The map editor edits `[pins]` only, so a file with function instances or
+/// targets is refused instead of having them dropped without a word.
 fn load_map_file(path: &str) -> Result<PinMap, String> {
-    config::load_map(Path::new(path)).map_err(err)
+    let doc = config::load_map(Path::new(path)).map_err(err)?;
+    if !doc.functions.is_empty() || !doc.targets.is_empty() {
+        return Err(format!(
+            "{path}: the file has function instances or targets ([fn.*], [target.*]); \
+             the map editor handles [pins] only"
+        ));
+    }
+    Ok(doc.pins)
 }
 
 #[tauri::command]
@@ -743,6 +753,24 @@ mod tests {
         let e = load_map_file(&path).unwrap_err();
         // The fixture's syntax error is on line 6 (`# expected_line: 6`).
         assert!(e.contains(&format!("{path}:6: toml syntax")), "{e}");
+    }
+
+    #[test]
+    fn load_map_file_refuses_function_instances_instead_of_dropping_them() {
+        let path = fixture("map-fn-pwm.toml");
+        let e = load_map_file(&path).unwrap_err();
+        assert!(e.starts_with(&path), "{e}");
+        assert!(e.contains("[fn.*]"), "{e}");
+    }
+
+    #[test]
+    fn load_map_file_refuses_a_v2_file() {
+        let path = fixture("map-version-2.toml");
+        let e = load_map_file(&path).unwrap_err();
+        assert!(
+            e.contains(&format!("{path}:4: unsupported version: expected 3, got 2")),
+            "{e}"
+        );
     }
 
     #[test]

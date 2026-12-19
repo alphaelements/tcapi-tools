@@ -1,0 +1,5 @@
+# Check order: the version of a v2 file is reported before its unknown top-level key.
+# expected_error: unsupported version: expected 3, got 2
+# expected_line: 4
+version = 2
+legacy_layout = 0

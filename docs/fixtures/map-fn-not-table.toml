@@ -1,0 +1,5 @@
+# `fn` must be a table of instances.
+# expected_error: fn must be a table
+# expected_line: 5
+version = 3
+fn = 1

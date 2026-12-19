@@ -4,7 +4,7 @@
 # is rejected.
 # expected_error: GP4: pull must be "up", "down" or "none"
 # expected_line: 10
-version = 2
+version = 3
 
 [pins]
 GP4 = { dir = "in", pull = ["up", "down"] }

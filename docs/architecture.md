@@ -235,7 +235,7 @@ tcapi-tools/
 │   ├── architecture.md     # This document
 │   ├── protocol-reference.md   # proto=2 text protocol
 │   ├── sdk-api-design.md
-│   ├── config-files.md     # map.toml / pattern.toml schema v2
+│   ├── config-files.md     # map.toml (schema v3) / pattern.toml / safety.toml (schema v2)
 │   ├── fixtures/           # TOML conformance fixtures
 │   ├── gui-feature-spec.md
 │   └── mockups/            # SVG mockups for GUI design

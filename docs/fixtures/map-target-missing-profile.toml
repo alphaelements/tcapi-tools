@@ -1,0 +1,7 @@
+# Every wiring has a profile. Reported on the wiring header.
+# expected_error: target.t: missing key "profile"
+# expected_line: 6
+version = 3
+
+[target.t]
+fn = "f"

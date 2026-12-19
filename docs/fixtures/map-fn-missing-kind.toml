@@ -1,0 +1,7 @@
+# Every instance has a kind. Reported on the instance header.
+# expected_error: fn.x: missing key "kind"
+# expected_line: 6
+version = 3
+
+[fn.x]
+pin = "GP7"

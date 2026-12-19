@@ -2,6 +2,6 @@
 # the rest of the message is parser specific.
 # expected_error_prefix: toml syntax: 
 # expected_line: 6
-version = 2
+version = 3
 [pins
 GP0 = { dir = "out" }

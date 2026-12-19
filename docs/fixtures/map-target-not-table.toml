@@ -1,0 +1,5 @@
+# `target` must be a table of wirings.
+# expected_error: target must be a table
+# expected_line: 5
+version = 3
+target = 1

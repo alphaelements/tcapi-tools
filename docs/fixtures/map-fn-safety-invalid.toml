@@ -1,0 +1,8 @@
+# safety is "stop_low" or "hold"; the value read is reported.
+# expected_error: fn.p0: safety must be "stop_low" or "hold", got "high"
+# expected_line: 8
+version = 3
+
+[fn.p0]
+kind = "pwm"
+safety = "high"

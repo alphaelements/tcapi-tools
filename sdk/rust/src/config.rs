@@ -1,11 +1,19 @@
-//! Parsers for the host-side TOML files `map.toml`, `pattern.toml` and
-//! `safety.toml` (schema v2, `docs/config-files.md`, R-TOML1/R-TOML2).
+//! Parsers for the host-side TOML files `map.toml` (schema v3),
+//! `pattern.toml` and `safety.toml` (schema v2, `docs/config-files.md`,
+//! R-TOML1/R-TOML2).
 //!
-//! There is no lenient mode: a `version` other than 2, an unknown key or a
+//! There is no lenient mode: a `version` the file kind does not accept (`map.toml`
+//! takes 3 only and a v2 file is refused, not converted), an unknown key or a
 //! contradictory setting is an error, and every error names the file and the
 //! 1-based line of the offending element (`<file>:<line>: <message>`). The
 //! message texts are the ones of section 4 of the document; the shared
 //! fixtures in `docs/fixtures/` pin them down for every implementation.
+//!
+//! A `map.toml` is a [`MapDocument`]: the pin masks of `[pins]`, the function
+//! instances of `[fn.*]` and the wirings of `[target.*]`. It is read with
+//! [`parse_map`] / [`load_map`], written back with [`write_map`] /
+//! [`save_map`] and applied to a device with
+//! [`Connection::apply_map`](crate::Connection::apply_map).
 //!
 //! Exactly one error is reported: the first failing check, in the order the
 //! document defines (syntax, `version`, unknown top-level keys, then the
@@ -19,9 +27,19 @@ use toml::{Table, Value};
 
 use crate::error::SdkError;
 use crate::types::{
-    PatternStep, PinMap, SafetyConfig, MAX_EXCLUSIVE_GROUPS, PATTERN_TICK_NS, PROTO_VERSION,
-    VALID_DIO_MASK, WDOG_MAX_MS, WDOG_MIN_MS,
+    PatternStep, PinMap, SafetyConfig, MAX_EXCLUSIVE_GROUPS, PATTERN_TICK_NS, VALID_DIO_MASK,
+    WDOG_MAX_MS, WDOG_MIN_MS,
 };
+
+mod map;
+
+pub use map::{
+    load_map, parse_map, save_map, write_map, FnSafetySetting, MapDocument, MapFn, MapTarget,
+    MapValue, MAP_TOML_VERSION,
+};
+
+/// The `version` of `pattern.toml` and `safety.toml`.
+const PATTERN_SAFETY_TOML_VERSION: i64 = 2;
 
 /// Nanoseconds in a microsecond (`unit = "us"`).
 const NS_PER_US: i64 = 1000;
@@ -51,13 +69,6 @@ impl From<ConfigError> for SdkError {
     }
 }
 
-/// Parse the text of a `map.toml` into the pin map it describes. `file` only
-/// labels errors. Pins that are not listed are inputs with pull-down and edge
-/// detection; `flags` is always 0.
-pub fn parse_map(src: &str, file: &str) -> Result<PinMap, ConfigError> {
-    eval_map(src).map_err(|f| f.in_file(file))
-}
-
 /// Parse the text of a `pattern.toml` into its steps, in file order, with
 /// every hold converted to pattern ticks. `file` only labels errors.
 pub fn parse_pattern(src: &str, file: &str) -> Result<Vec<PatternStep>, ConfigError> {
@@ -70,12 +81,6 @@ pub fn parse_pattern(src: &str, file: &str) -> Result<Vec<PatternStep>, ConfigEr
 /// [`crate::Connection::apply_safety`].
 pub fn parse_safety(src: &str, file: &str) -> Result<SafetyConfig, ConfigError> {
     eval_safety(src).map_err(|f| f.in_file(file))
-}
-
-/// Read and parse a `map.toml`. Errors carry the path of the file.
-pub fn load_map(path: &Path) -> Result<PinMap, SdkError> {
-    let src = std::fs::read_to_string(path)?;
-    Ok(parse_map(&src, &path.display().to_string())?)
 }
 
 /// Read and parse a `pattern.toml`. Errors carry the path of the file.
@@ -111,6 +116,13 @@ enum Loc<'a> {
     /// Key `name` inside exclusive group `n`; the group header if the key is
     /// absent.
     GroupKey(usize, &'a str),
+    /// The `[table.name]` section of a `map.toml` (`[fn.pwm0]`,
+    /// `[target.lcd0]`); the line of the key that holds it for the inline
+    /// spellings.
+    Named(&'a str, &'a str),
+    /// Key `key` inside the `[table.name]` section; the section header if the
+    /// key is absent.
+    NamedKey(&'a str, &'a str, &'a str),
 }
 
 /// An error before the file name is attached.
@@ -202,6 +214,24 @@ impl<'a> Src<'a> {
             .map_or(h, |p| h + 1 + p)
     }
 
+    /// Line index of the header of `[table.name]` (the name bare or quoted).
+    fn named_header(&self, table: &str, name: &str) -> Option<usize> {
+        let bare = format!("[{table}.{name}]");
+        let quoted = format!("[{table}.\"{name}\"]");
+        self.lines.iter().position(|l| {
+            let t = l.trim();
+            Self::is_code(l) && (t == bare || t == quoted)
+        })
+    }
+
+    /// Line index of `[table.name]`: its header, else the key that holds it
+    /// (`name = { ... }` under `[table]`), else the `table` key.
+    fn named_line(&self, table: &str, name: &str) -> Option<usize> {
+        self.named_header(table, name)
+            .or_else(|| self.key_line(name))
+            .or_else(|| self.key_line(table))
+    }
+
     fn line(&self, loc: Loc) -> usize {
         let idx = match loc {
             Loc::File => None,
@@ -219,6 +249,11 @@ impl<'a> Src<'a> {
                 .nth_header("[[exclusive]]", n)
                 .map(|h| self.key_in_section(h, k))
                 .or_else(|| self.key_line("exclusive")),
+            Loc::Named(t, n) => self.named_line(t, n),
+            Loc::NamedKey(t, n, k) => self
+                .named_header(t, n)
+                .map(|h| self.key_in_section(h, k))
+                .or_else(|| self.named_line(t, n)),
         };
         // Whole-file errors, and elements that cannot be located, are line 1.
         idx.map_or(1, |i| i + 1)
@@ -276,25 +311,25 @@ fn check_keys(
     Ok(())
 }
 
-fn check_version(s: &Src, t: &Table) -> Result<(), Fail> {
+/// Check the `version` key against the one version `expected` for the file kind.
+fn check_version(s: &Src, t: &Table, expected: i64) -> Result<(), Fail> {
     match t.get("version") {
         None => s.fail(Loc::File, "missing key \"version\""),
-        Some(Value::Integer(v)) if *v == i64::from(PROTO_VERSION) => Ok(()),
+        Some(Value::Integer(v)) if *v == expected => Ok(()),
         Some(Value::Integer(v)) => s.fail(
             Loc::Key("version"),
-            format!("unsupported version: expected {PROTO_VERSION}, got {v}"),
+            format!("unsupported version: expected {expected}, got {v}"),
         ),
         Some(_) => s.fail(Loc::Key("version"), "version must be an integer"),
     }
 }
 
-// --------------------------------------------------------------------- map
+// -------------------------------------------------------------------- pins
 
-fn eval_map(src: &str) -> Result<PinMap, Fail> {
-    let s = Src::new(src);
-    let t = s.parse(src)?;
-    check_version(&s, &t)?;
-    check_keys(&s, &t, &["version", "pins"], None, "")?;
+/// Evaluate the `[pins]` table of a `map.toml` (the same rules in v2 and v3)
+/// into the pin masks. Pins that are not listed are inputs with pull-down and
+/// edge detection.
+fn eval_pins(s: &Src, t: &Table) -> Result<PinMap, Fail> {
     let empty = Table::new();
     let pins = match t.get("pins") {
         None => &empty,
@@ -325,7 +360,7 @@ fn eval_map(src: &str) -> Result<PinMap, Fail> {
             return s.fail(loc, format!("{name}: pin must be a table"));
         };
         check_keys(
-            &s,
+            s,
             cfg,
             &["dir", "default", "invert", "pull", "edge"],
             None,
@@ -510,7 +545,7 @@ fn eval_group(s: &Src, n: usize, g: &Value) -> Result<u32, Fail> {
 fn eval_safety(src: &str) -> Result<SafetyConfig, Fail> {
     let s = Src::new(src);
     let t = s.parse(src)?;
-    check_version(&s, &t)?;
+    check_version(&s, &t, PATTERN_SAFETY_TOML_VERSION)?;
     check_keys(
         &s,
         &t,
@@ -586,7 +621,7 @@ fn ticks(s: &Src, step: usize, unit: &str, hold: &Value) -> Result<u32, Fail> {
 fn eval_pattern(src: &str) -> Result<Vec<PatternStep>, Fail> {
     let s = Src::new(src);
     let t = s.parse(src)?;
-    check_version(&s, &t)?;
+    check_version(&s, &t, PATTERN_SAFETY_TOML_VERSION)?;
     check_keys(&s, &t, &["version", "unit", "step"], None, "")?;
     let unit = match t.get("unit") {
         None => "tick",

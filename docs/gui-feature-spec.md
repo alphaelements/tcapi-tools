@@ -720,10 +720,11 @@ fn map_save() -> Result<(), String>
 #[tauri::command]
 fn map_default() -> Result<(), String>
 
-/// Evaluates a map.toml (schema v2, docs/config-files.md) with the SDK
+/// Evaluates a map.toml (schema v3, docs/config-files.md) with the SDK
 /// config parser (`tcapi_sdk::config::load_map`) and returns the map
 /// without touching the device; the frontend applies it via `map_set`.
-/// Errors read `<path>:<line>: <message>`.
+/// A file with `[fn.*]` or `[target.*]` is refused (the editor handles
+/// `[pins]` only). Errors read `<path>:<line>: <message>`.
 #[tauri::command]
 fn map_load_toml(path: String) -> Result<PinMap, String>
 ```

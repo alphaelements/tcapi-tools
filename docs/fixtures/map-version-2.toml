@@ -1,0 +1,7 @@
+# A v2 map file is refused whole: it is not converted, not even its valid [pins].
+# expected_error: unsupported version: expected 3, got 2
+# expected_line: 4
+version = 2
+
+[pins]
+GP0 = { dir = "out" }

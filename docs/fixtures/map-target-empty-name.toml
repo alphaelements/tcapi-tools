@@ -1,0 +1,8 @@
+# A wiring name must not be empty.
+# expected_error: target: a name must not be empty
+# expected_line: 6
+version = 3
+
+[target.""]
+profile = "p"
+fn = "f"

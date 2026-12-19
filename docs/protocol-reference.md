@@ -1518,7 +1518,7 @@ drives no output.
 The same map as `map.toml` (see [`config-files.md`](config-files.md)):
 
 ```toml
-version = 2
+version = 3
 
 [pins]
 GP0 = { dir = "out", default = 0 }
@@ -1550,8 +1550,9 @@ magic is ignored: the device starts with the default map and device number 255.
 
 ### TOML Format
 
-Host-side tools read `map.toml` and `pattern.toml` and convert them to the
-`map set` / `pattern add` commands above. The schema is defined in
+Host-side tools read `map.toml` (schema v3) and `pattern.toml` and convert them
+to the `map stage` / `map check` / `map commit` sequence and to the
+`pattern add` commands above. The schema is defined in
 [`config-files.md`](config-files.md) and its fixtures in
 [`fixtures/`](fixtures/); it is not repeated here.
 

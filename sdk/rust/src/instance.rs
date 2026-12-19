@@ -10,8 +10,11 @@
 //! SDKs: a request struct with optional fields where the protocol has optional
 //! keys, a result struct with the keys of the answer.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
+use crate::config::{self, MapDocument};
 use crate::connection::Connection;
 use crate::error::{Result, SdkError};
 use crate::protocol::{parse_count_field, Fields};
@@ -1279,6 +1282,29 @@ impl Connection {
         parse_map_commit(&header, &lines)
     }
 
+    /// Apply a `map.toml` document: its draft ([`MapDocument::to_draft`]),
+    /// `map stage`, `map check`, then `map commit` — never the removed
+    /// `map set`. A document the draft cannot express fails before anything
+    /// is sent. A refused row or a failed check stops the sequence: the
+    /// error ([`SdkError::BadMap`], [`SdkError::NoResource`], ...) is returned
+    /// with its continuation lines and nothing is committed. A running
+    /// instance the draft changes is [`SdkError::Busy`] unless `force`, which
+    /// is passed to `map commit` only when the caller asks for it.
+    pub fn apply_map(&mut self, doc: &MapDocument, force: bool) -> Result<Vec<MapChange>> {
+        let draft = doc.to_draft()?;
+        self.map_stage(&draft)?;
+        self.map_check()?;
+        self.map_commit(force)
+    }
+
+    /// Read the `map.toml` at `path` and apply it ([`Connection::apply_map`]).
+    /// A file that does not read (a `version = 2` file included) sends
+    /// nothing.
+    pub fn map_load(&mut self, path: &Path, force: bool) -> Result<Vec<MapChange>> {
+        let doc = config::load_map(path)?;
+        self.apply_map(&doc, force)
+    }
+
     // --- pwm ---
 
     /// `pwm set <id> ...` — set frequency and duty (or pulse width) of a PWM
@@ -2133,6 +2159,180 @@ mod tests {
         // A refused draft sends nothing.
         assert_matches!(conn.map_stage(""), Err(SdkError::InvalidArgument(_)));
         assert_eq!(device.commands().len(), 3);
+    }
+
+    /// The golden transcript's requests, in order.
+    fn golden_requests(file: &str) -> Vec<String> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../protocol/golden")
+            .join(format!("{file}.txt"));
+        std::fs::read_to_string(path)
+            .expect("golden file")
+            .lines()
+            .filter_map(|l| l.strip_prefix("> ").map(str::to_string))
+            .collect()
+    }
+
+    const PWM_TOML: &str = "version = 3\n[pins]\n[fn.pwm0]\nkind = \"pwm\"\npin = \"GP7\"\n";
+
+    /// A device that answers the map draft sequence like the golden one.
+    fn map_device(
+        check: Vec<String>,
+        commit: Vec<String>,
+    ) -> impl Fn(&str) -> Option<Vec<String>> + Send + 'static {
+        move |cmd| match cmd {
+            c if c.starts_with("map stage") => Some(vec!["OK".to_string()]),
+            "map check" => Some(check.clone()),
+            c if c.starts_with("map commit") => Some(commit.clone()),
+            _ => None,
+        }
+    }
+
+    fn sent(device: &FakeDevice) -> Vec<String> {
+        device.commands()[1..].to_vec()
+    }
+
+    #[test]
+    fn apply_map_sends_stage_check_commit_as_the_golden_transcript_does() {
+        let (mut conn, device) = connect(map_device(
+            golden_response("map-v3", "map check", 0),
+            // The second `map commit` of the transcript: a new instance, `added`.
+            golden_response("map-v3", "map commit", 1),
+        ));
+        let doc = config::parse_map(PWM_TOML, "m.toml").unwrap();
+        let changes = conn.apply_map(&doc, false).unwrap();
+        assert_eq!(
+            changes,
+            [MapChange {
+                function: "pwm0".into(),
+                change: FnChange::Added
+            }]
+        );
+        let commands = sent(&device);
+        assert_eq!(
+            commands,
+            [
+                "map stage count=1",
+                "map stage row=0 of=1 data=version=3;[pins];;[fn.pwm0];kind=pwm;pin=GP7",
+                "map check",
+                "map commit"
+            ]
+        );
+        assert!(commands.iter().all(|c| !c.starts_with("map set")));
+        // Every request is in the golden transcript.
+        let golden = golden_requests("map-v3");
+        for c in &commands {
+            assert!(golden.contains(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn apply_map_of_a_map_without_instances_stages_a_counted_draft() {
+        let (mut conn, device) = connect(map_device(
+            vec!["OK count=0".into()],
+            vec!["OK count=0".into()],
+        ));
+        let doc = config::parse_map("version = 3\n", "m.toml").unwrap();
+        assert!(conn.apply_map(&doc, false).unwrap().is_empty());
+        assert_eq!(
+            &sent(&device)[..2],
+            [
+                "map stage count=1",
+                "map stage row=0 of=1 data=version=3;[pins]"
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_map_stops_at_a_failed_check_and_keeps_its_lines() {
+        let (mut conn, device) = connect(map_device(
+            vec!["ERR BAD_MAP count=1".into(), "  pin=7 owner=fn.pwm0".into()],
+            vec!["OK count=0".into()],
+        ));
+        let doc = config::parse_map(PWM_TOML, "m.toml").unwrap();
+        match conn.apply_map(&doc, false) {
+            Err(SdkError::BadMap { details, .. }) => assert_eq!(details.len(), 1),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(sent(&device).last().unwrap(), "map check");
+    }
+
+    #[test]
+    fn apply_map_reports_a_busy_instance_and_never_forces_on_its_own() {
+        let (mut conn, device) = connect(map_device(
+            vec!["OK count=0".into()],
+            vec!["ERR BUSY fn=pwm0".into()],
+        ));
+        let doc = config::parse_map(PWM_TOML, "m.toml").unwrap();
+        assert_matches!(
+            conn.apply_map(&doc, false),
+            Err(SdkError::Busy { function: Some(f), .. }) if f == "pwm0"
+        );
+        assert!(!sent(&device).iter().any(|c| c == "map commit force"));
+        // The scripted device answers BUSY to every commit; only the wire matters here.
+        assert_matches!(conn.apply_map(&doc, true), Err(SdkError::Busy { .. }));
+        assert_eq!(sent(&device).last().unwrap(), "map commit force");
+    }
+
+    #[test]
+    fn apply_map_stops_at_a_refused_row() {
+        // A draft of several rows; the device refuses row 1.
+        let mut toml = String::from("version = 3\n");
+        for i in 0..12 {
+            toml.push_str(&format!(
+                "[fn.f{i}]\nkind = \"pwm\"\npin = \"GP{i}\"\nlabel = \"{}\"\n",
+                "x".repeat(30)
+            ));
+        }
+        let doc = config::parse_map(&toml, "m.toml").unwrap();
+        let (mut conn, device) = connect(|cmd| match cmd {
+            c if c.starts_with("map stage row=1 ") => Some(vec!["ERR BAD_PARAM".to_string()]),
+            c if c.starts_with("map stage") => Some(vec!["OK".to_string()]),
+            _ => None,
+        });
+        assert_matches!(conn.apply_map(&doc, false), Err(SdkError::BadParam { .. }));
+        let commands = sent(&device);
+        assert!(commands.last().unwrap().starts_with("map stage row=1 "));
+        assert!(commands.iter().all(|c| c.starts_with("map stage")));
+    }
+
+    #[test]
+    fn apply_map_sends_nothing_for_a_document_that_has_no_draft() {
+        let (mut conn, device) = connect(|_| None);
+        let doc = config::parse_map(
+            "version = 3\n[fn.p]\nkind = \"pwm\"\nlabel = \"a;b\"\n",
+            "m.toml",
+        )
+        .unwrap();
+        assert_matches!(
+            conn.apply_map(&doc, false),
+            Err(SdkError::InvalidArgument(_))
+        );
+        assert!(sent(&device).is_empty());
+    }
+
+    #[test]
+    fn map_load_applies_a_v3_file_and_sends_nothing_for_a_v2_file() {
+        let dir = std::env::temp_dir().join(format!("tcapi-map-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v3 = dir.join("v3.toml");
+        let v2 = dir.join("v2.toml");
+        std::fs::write(&v3, PWM_TOML).unwrap();
+        std::fs::write(&v2, PWM_TOML.replace("version = 3", "version = 2")).unwrap();
+        let (mut conn, device) = connect(map_device(
+            vec!["OK count=0".into()],
+            vec!["OK count=1".into(), "  fn=pwm0 state=added".into()],
+        ));
+        assert_matches!(conn.map_load(&v2, false), Err(SdkError::Parse(m))
+            if m.contains("v2.toml:1: unsupported version: expected 3, got 2"));
+        assert_matches!(
+            conn.map_load(&dir.join("none.toml"), false),
+            Err(SdkError::Io(_))
+        );
+        assert!(sent(&device).is_empty(), "{:?}", sent(&device));
+        assert_eq!(conn.map_load(&v3, false).unwrap().len(), 1);
+        assert_eq!(sent(&device).len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

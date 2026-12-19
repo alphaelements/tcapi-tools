@@ -1,0 +1,8 @@
+# A date or time has no place in a function parameter.
+# expected_error: fn.x: at must not be a datetime, nan or inf
+# expected_line: 8
+version = 3
+
+[fn.x]
+kind = "pwm"
+at = 1979-05-27

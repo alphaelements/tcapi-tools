@@ -871,20 +871,38 @@ changes the outputs.
 
 ```rust
 pub mod config {
-    pub fn parse_map(src: &str, file: &str) -> Result<PinMap, ConfigError>
+    pub fn parse_map(src: &str, file: &str) -> Result<MapDocument, ConfigError>
     pub fn parse_pattern(src: &str, file: &str) -> Result<Vec<PatternStep>, ConfigError>
     pub fn parse_safety(src: &str, file: &str) -> Result<SafetyConfig, ConfigError>
-    pub fn load_map(path: &Path) -> Result<PinMap>
+    pub fn load_map(path: &Path) -> Result<MapDocument>
+    pub fn write_map(doc: &MapDocument) -> Result<String>     // canonical `version = 3` text
+    pub fn save_map(path: &Path, doc: &MapDocument) -> Result<()>
     pub fn load_pattern(path: &Path) -> Result<Vec<PatternStep>>
     pub fn load_safety(path: &Path) -> Result<SafetyConfig>
 
     pub struct ConfigError { pub file: String, pub line: usize, pub message: String }
     // Display: "<file>:<line>: <message>"
+
+    /// An evaluated map.toml v3: the `[pins]` masks, the `[fn.*]` instances and
+    /// the `[target.*]` wirings, in file order, values with their TOML type.
+    pub struct MapDocument { pub pins: PinMap, pub functions: Vec<MapFn>, pub targets: Vec<MapTarget> }
+    impl MapDocument {
+        pub fn to_toml(&self) -> Result<String>   // what write_map returns
+        pub fn to_draft(&self) -> Result<String>  // the `map stage` text
+    }
+}
+
+impl Connection {
+    /// `map stage` -> `map check` -> `map commit` of a document (never `map set`).
+    pub fn apply_map(&mut self, doc: &MapDocument, force: bool) -> Result<Vec<MapChange>>
+    /// `config::load_map` + `apply_map`; a `version = 2` file sends nothing.
+    pub fn map_load(&mut self, path: &Path, force: bool) -> Result<Vec<MapChange>>
 }
 ```
 
-Implements [`config-files.md`](config-files.md) exactly (schema v2, no lenient
-mode). Every fixture in `docs/fixtures/` (`map-*`, `pattern-*` and `safety-*`)
+Implements [`config-files.md`](config-files.md) exactly (`map.toml` schema v3,
+`pattern.toml` and `safety.toml` schema v2, no lenient mode; a v2 `map.toml` is
+refused, not converted). Every fixture in `docs/fixtures/` (`map-*`, `pattern-*` and `safety-*`)
 yields the documented masks, steps, settings, apply commands, message and line
 (`sdk/rust/tests/config_fixtures.rs`). `ConfigError` converts
 into `SdkError::Parse` with the same text.
