@@ -37,7 +37,7 @@ pub use discovery::{discover, discover_detailed, enumerate_ports, Discovery, Pro
 pub use error::{ErrorDetail, NakAt, Result, SdkError, StuckLines};
 pub use heartbeat::{heartbeat_period, Heartbeat};
 pub use protocol::TS_GET_MAX;
-pub use transport::{TrafficDirection, TrafficHook, EVENT_QUEUE_CAPACITY};
+pub use transport::{EventReceiver, TrafficDirection, TrafficHook, EVENT_QUEUE_CAPACITY};
 pub use types::{
     ch_to_gp, check_dio_mask, gp_to_ch, hold_ticks_from_ns, pin_label, Capabilities, DeviceInfo,
     EdgeMode, EventBlock, FailsafeCause, Feature, InputEvent, IoState, MapView, Pads, PatternMode,

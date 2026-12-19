@@ -1,7 +1,7 @@
 //! Push event and traffic-log forwarding: SDK channels → Tauri events.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 #[cfg(test)]
 use tcapi_sdk::{EventBlock, InputEvent, StreamLoss, TimeKind};
-use tcapi_sdk::{Heartbeat, PushEvent, TrafficDirection, TrafficHook};
+use tcapi_sdk::{EventReceiver, Heartbeat, PushEvent, TrafficDirection, TrafficHook};
 
 /// One line of device traffic for the frontend command log.
 #[derive(Debug, Clone, Serialize)]
@@ -85,7 +85,7 @@ const FORWARDER_POLL: Duration = Duration::from_millis(100);
 /// sending side of the channel) is dropped or the returned flag is set.
 /// Ending the forwarder drops `rx`, which tells the SDK this subscriber is
 /// gone.
-pub fn spawn_forwarder(app: AppHandle, rx: Receiver<PushEvent>) -> Arc<AtomicBool> {
+pub fn spawn_forwarder(app: AppHandle, rx: EventReceiver) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     std::thread::spawn({
         let stop = Arc::clone(&stop);

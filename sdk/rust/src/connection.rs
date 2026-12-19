@@ -1,17 +1,16 @@
 //! High-level typed connection to one Tcapi-DIO device.
 
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use crate::discovery;
 use crate::error::{Result, SdkError};
 use crate::heartbeat::{self, Heartbeat};
 use crate::protocol;
-use crate::transport::{SharedTransport, TrafficHook, Transport};
+use crate::transport::{EventReceiver, SharedTransport, TrafficHook, Transport};
 use crate::types::{
     Capabilities, DeviceInfo, EdgeMode, IoState, MapView, Pads, PatternMode, PatternStatus,
-    PatternStep, PinMap, PushEvent, ResetInfo, SafetyConfig, SafetyState, SyncStatus,
-    TimestampResult, TsStatus, VersionInfo, PROTO_VERSION,
+    PatternStep, PinMap, ResetInfo, SafetyConfig, SafetyState, SyncStatus, TimestampResult,
+    TsStatus, VersionInfo, PROTO_VERSION,
 };
 
 /// An open connection to a Tcapi-DIO device.
@@ -175,6 +174,14 @@ impl Connection {
     /// leaves no function instances; the device refuses with `ERR BUSY
     /// fn=<id>` while one runs. `map commit` also resets the pattern engine
     /// and disarms the timestamp engine.
+    ///
+    /// # Errors / side effects
+    ///
+    /// Not atomic on the wire: if a `map stage` line is refused, the error is
+    /// returned at once and nothing is sent to undo the rows already staged
+    /// (the SDK does not invent wire semantics for that); the live map is
+    /// unchanged until `map commit` succeeds. Because only the `[pins]` part
+    /// is staged, a successful commit deletes every function instance.
     pub fn map_set(&mut self, map: &PinMap) -> Result<()> {
         for line in map.to_stage_commands()? {
             self.transport.command(&line)?;
@@ -309,9 +316,10 @@ impl Connection {
     /// carries at most 63 events, so draining the ring takes several calls.
     /// While `subscribe on` is in effect the device answers `ERR BUSY`.
     pub fn ts_get(&mut self, max_events: u16) -> Result<TimestampResult> {
-        let (data, lines) = self
-            .transport
-            .command_counted(&protocol::ts_get_command(max_events)?)?;
+        let (data, lines) = self.transport.command_counted_max(
+            &protocol::ts_get_command(max_events)?,
+            u64::from(max_events),
+        )?;
         let (count, overflow) = protocol::parse_ts_get_header(&data)?;
         if count as usize != lines.len() {
             return Err(SdkError::Parse(format!(
@@ -349,7 +357,7 @@ impl Connection {
     /// first subscriber attaches and off once the last receiver has been
     /// dropped (noticed lazily, before the next command). Every subscriber
     /// gets every event.
-    pub fn subscribe_events(&mut self) -> Result<Receiver<PushEvent>> {
+    pub fn subscribe_events(&mut self) -> Result<EventReceiver> {
         self.transport.subscribe_events()
     }
 
@@ -785,6 +793,26 @@ mod tests {
         }
         assert!(conn.ts_get(63).unwrap().events.is_empty());
         assert_eq!(dev.commands(), ["version", "ts get 63"]);
+    }
+
+    #[test]
+    fn ts_get_refuses_a_count_above_the_requested_max_or_63() {
+        for (max, header) in [
+            (5u16, "OK count=6 overflow=0"),
+            (5, "OK count=500 overflow=0"),
+            (63, "OK count=64 overflow=0"),
+        ] {
+            let reply = header.to_string();
+            let (conn, _dev) = connect(FW, move |cmd| {
+                (cmd == format!("ts get {max}")).then(|| vec![reply.clone()])
+            });
+            let mut conn = conn.unwrap();
+            assert_matches!(
+                conn.ts_get(max),
+                Err(SdkError::Parse(_)),
+                "{max} {header:?}"
+            );
+        }
     }
 
     #[test]

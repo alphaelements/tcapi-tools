@@ -37,9 +37,6 @@ pub enum SdkError {
     #[error("device error: SYNC_STATE (invalid sync state transition)")]
     SyncState,
 
-    #[error("device error: SYNC_TIMEOUT (sync pulse not detected)")]
-    SyncTimeout,
-
     /// `ERR NO_RESOURCE` or `ERR NO_RESOURCE count=N` with N continuation
     /// lines (`fn=<name> resource=<..> need=<n> have=<n> reason=<..>`).
     #[error("device error: NO_RESOURCE (required resource not configured)")]
@@ -282,7 +279,6 @@ impl SdkError {
             "TOO_LONG" | "LINE_TOO_LONG" => Self::TooLong,
             "NOT_ARMED" => Self::NotArmed,
             "SYNC_STATE" => Self::SyncState,
-            "SYNC_TIMEOUT" => Self::SyncTimeout,
             "SYNC_START_PAST" => Self::SyncStartPast,
             "NO_RESOURCE" => Self::NoResource {
                 details: Vec::new(),
@@ -390,9 +386,11 @@ mod tests {
             SdkError::BadCommand
         ));
         assert!(matches!(SdkError::from_error_code("BUSY"), SdkError::Busy));
+        // The spec has no SYNC_TIMEOUT (status 0x09 is reserved): it is just
+        // an unknown name.
         assert!(matches!(
             SdkError::from_error_code("SYNC_TIMEOUT"),
-            SdkError::SyncTimeout
+            SdkError::UnknownDevice(_)
         ));
         assert!(matches!(
             SdkError::from_error_code("NOT_RUNNING"),

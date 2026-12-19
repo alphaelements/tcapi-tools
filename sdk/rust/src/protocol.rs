@@ -67,10 +67,15 @@ pub fn parse_response(line: &str) -> Result<Response> {
 /// Extract `count=N` from the header of a counted multi-line response
 /// (`ts get`, `help`).
 pub fn parse_count_field(ok_data: &str) -> Result<u64> {
-    ok_data
+    let value = ok_data
         .split_whitespace()
         .find_map(|part| part.strip_prefix("count="))
-        .ok_or_else(|| SdkError::Parse(format!("missing count= field: {ok_data}")))?
+        .ok_or_else(|| SdkError::Parse(format!("missing count= field: {ok_data}")))?;
+    // Digits only, like `Fields::dec`: no sign, no radix prefix.
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SdkError::Parse(format!("invalid count= value: {ok_data}")));
+    }
+    value
         .parse()
         .map_err(|_| SdkError::Parse(format!("invalid count= value: {ok_data}")))
 }
@@ -429,10 +434,16 @@ pub fn ts_get_command(max: u16) -> Result<String> {
 }
 
 /// Parse the header of a `ts get` response, `count=3 overflow=0`, into the
-/// number of event lines that follow and the ring-overflow flag.
+/// number of event lines that follow and the ring-overflow flag. A count above
+/// [`TS_GET_MAX`] cannot be a legal response and is a parse error (the caller
+/// also checks it against the `max` it asked for).
 pub fn parse_ts_get_header(data: &str) -> Result<(u32, bool)> {
     let f = Fields::parse("ts get", data, &["count", "overflow"])?;
-    Ok((f.dec("count")?, f.flag("overflow")?))
+    let count: u32 = f.dec("count")?;
+    if count > u32::from(TS_GET_MAX) {
+        return Err(f.invalid("count"));
+    }
+    Ok((count, f.flag("overflow")?))
 }
 
 /// Parse one `ts get` event line: `in=0x00000001 t=150000 k=1`
@@ -686,8 +697,9 @@ pub fn parse_push_event(payload: &str) -> Result<PushEvent> {
 
     match kind {
         // Only version 1 (input event) blocks are decoded here; blocks of
-        // another version belong to function instances and are surfaced as
-        // `Unknown` until they are supported.
+        // another version (version 2: shift samples of function instances)
+        // are valid traffic surfaced as `Unknown`. The transport drops them
+        // silently until `p4-sdk-instance-api` decodes them.
         "TS" => match crate::stream::decode_ts_payload(rest)? {
             Some(block) => Ok(PushEvent::Events(block)),
             None => Ok(PushEvent::Unknown {
@@ -789,6 +801,34 @@ mod tests {
         assert_matches!(parse_count_field("n=2"), Err(SdkError::Parse(_)));
         assert_matches!(parse_count_field("count=abc"), Err(SdkError::Parse(_)));
         assert_matches!(parse_count_field("count=-1"), Err(SdkError::Parse(_)));
+    }
+
+    #[test]
+    fn count_field_is_digits_only() {
+        for bad in ["count=+3", "count=", "count=0x3", "count= 3", "count=3.0"] {
+            assert_matches!(parse_count_field(bad), Err(SdkError::Parse(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ts_get_header_refuses_a_count_above_63() {
+        assert_eq!(
+            parse_ts_get_header("count=63 overflow=0").unwrap(),
+            (63, false)
+        );
+        for bad in ["count=64 overflow=0", "count=500 overflow=1"] {
+            assert_matches!(parse_ts_get_header(bad), Err(SdkError::Parse(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn version_2_blocks_are_unknown_not_an_error() {
+        // A shift-sample block (version 2) is valid traffic this decoder
+        // does not read.
+        assert_matches!(
+            parse_push_event("TS IAAAAAA=").unwrap(),
+            PushEvent::Unknown { raw } if raw == "TS IAAAAAA="
+        );
     }
 
     // --- Fields strictness (shared by every parser) ---

@@ -862,3 +862,100 @@ fn a_slow_subscriber_does_not_cost_the_other_one_events() {
     assert_eq!(slow.try_iter().count(), EVENT_QUEUE_CAPACITY);
     assert_matches!(fast.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
+
+// --- review fixes ---
+
+#[test]
+fn a_dropped_receiver_releases_the_subscription_on_a_quiet_bus() {
+    // S1: no event ever arrives, so the reader never fails to deliver; the
+    // drop itself must be noticed.
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    drop(rx);
+    assert_eq!(t.live_subscribers(), 0);
+    t.command("read").unwrap();
+    assert_eq!(dev.commands(), ["subscribe on", "subscribe off", "read"]);
+}
+
+#[test]
+fn an_unconfirmed_subscribe_off_resyncs_the_monitor_instead_of_expecting_seq_0() {
+    // S2: the off was refused, so the device is still on and keeps its seq;
+    // `subscribe on` is idempotent and does not restart the numbering.
+    let (mut t, dev) = transport_with(|c| match c {
+        "subscribe off" => lines(&["ERR BUSY"]),
+        other => basic_device(other),
+    });
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::Events(_));
+    drop(rx);
+    t.command("read").unwrap(); // lazy off, refused
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    // The first block after the unsure state is taken as it comes.
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(1, 1500, 1))
+    );
+}
+
+#[test]
+fn version_2_blocks_are_dropped_silently_without_a_loss_or_a_gap() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    dev.inject("! TS IAAAAAA="); // version 2
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(0, 750, 1))
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(1, 1500, 1))
+    );
+}
+
+#[test]
+fn an_endless_line_is_capped_resynced_and_reported() {
+    // S5: 10 KB with no newline must not grow the accumulator unbounded.
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject_raw(&vec![b'x'; 10 * 1024]);
+    dev.inject_raw(b"tail\r\n"); // the end of the runaway line
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { .. })
+    );
+    // Exactly one notice, then the stream is back in step.
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(0, 750, 1))
+    );
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+}
+
+#[test]
+fn a_malformed_failsafe_push_is_surfaced_as_a_loss() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject("! FAILSAFE cause=disk");
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { reason }) if reason.contains("FAILSAFE")
+    );
+}
+
+#[test]
+fn ts_get_style_count_above_the_caller_limit_is_a_parse_error_and_resyncs() {
+    let (mut t, _dev) = transport_with(|c| match c {
+        "ts get 5" => lines(&["OK count=6 overflow=0"]),
+        other => basic_device(other),
+    });
+    assert_matches!(
+        t.command_counted_max("ts get 5", 5),
+        Err(SdkError::Parse(_))
+    );
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+}

@@ -202,12 +202,16 @@ pub fn decode_ts_payload(base64: &str) -> Result<Option<EventBlock>> {
     decode_block(&base64_decode(base64.trim())?)
 }
 
-/// The sequence number of a block whose base64 text decodes far enough to
-/// read it, even when the rest of the block is damaged.
-fn peek_seq(base64: &str) -> Option<u16> {
+/// `(seq, END flag)` of a block whose base64 text decodes far enough to
+/// read them, even when the rest of the block is damaged.
+fn peek_head(base64: &str) -> Option<(u16, bool)> {
     let bytes = base64_decode(base64.trim()).ok()?;
-    (bytes.len() >= 3 && bytes[0] >> 4 == BLOCK_VERSION)
-        .then(|| u16::from_le_bytes([bytes[1], bytes[2]]))
+    (bytes.len() >= 3 && bytes[0] >> 4 == BLOCK_VERSION).then(|| {
+        (
+            u16::from_le_bytes([bytes[1], bytes[2]]),
+            bytes[0] & FLAG_END != 0,
+        )
+    })
 }
 
 /// Follows the block numbers of one subscription and reports what the host
@@ -225,14 +229,29 @@ impl StreamMonitor {
         Self { expected: Some(0) }
     }
 
+    /// The device state is unknown (a `subscribe on` / `off` went
+    /// unconfirmed): accept the next block whatever its number.
+    pub fn resync(&mut self) {
+        self.expected = None;
+    }
+
     /// The device starts a new subscription (`subscribe on` sent, or the
     /// `END` block seen): the next block is number 0.
     pub fn restart(&mut self) {
         self.expected = Some(0);
     }
 
-    /// Account for one decoded block; a gap in `seq` is a loss.
+    /// Account for one decoded block; a gap in `seq` is a loss. A `seq` that
+    /// is not ahead of the expected one (a repeat or an older block: the
+    /// distance back is less than half the number space) is a duplicate: no
+    /// loss, and the count does not move.
     pub fn observe(&mut self, block: &EventBlock) -> Option<StreamLoss> {
+        if let Some(expected) = self.expected {
+            let behind = expected.wrapping_sub(block.seq);
+            if (1..=u16::MAX / 2).contains(&behind) {
+                return None;
+            }
+        }
         let loss = match self.expected {
             Some(expected) if expected != block.seq => Some(StreamLoss::SeqGap {
                 expected,
@@ -254,7 +273,9 @@ impl StreamMonitor {
     /// always a loss. When its `seq` can still be read the count stays in
     /// step, so the next good block does not report the same hole again.
     pub fn observe_corrupt(&mut self, base64: &str, reason: &str) -> StreamLoss {
-        self.expected = peek_seq(base64).map(|s| s.wrapping_add(1));
+        // After an END block the next one starts at 0.
+        self.expected =
+            peek_head(base64).map(|(seq, end)| if end { 0 } else { seq.wrapping_add(1) });
         StreamLoss::Corrupt {
             reason: reason.to_string(),
         }
@@ -489,15 +510,55 @@ mod tests {
         );
         // Counting resumes after the block that revealed the gap.
         assert_eq!(m.observe(&mk(4)), None);
-        // A gap across the wrap: expected 5, got 2 -> 65533 missing.
+        // A gap across the wrap: expected 65530, got 2 -> 8 missing.
+        m.expected = Some(65530);
         assert_eq!(
             m.observe(&mk(2)),
             Some(StreamLoss::SeqGap {
-                expected: 5,
+                expected: 65530,
                 got: 2,
-                missing: 65533
+                missing: 8
             })
         );
+    }
+
+    #[test]
+    fn monitor_treats_a_duplicate_or_backward_seq_as_a_duplicate_not_a_loss() {
+        let mut m = StreamMonitor::new();
+        let mk = |seq| EventBlock {
+            seq,
+            stall: false,
+            end: false,
+            lost: 0,
+            kind: TimeKind::Local,
+            events: vec![],
+        };
+        for seq in 0..=4 {
+            assert_eq!(m.observe(&mk(seq)), None);
+        }
+        // Repeat of the last block, and an older one: no loss, no movement.
+        assert_eq!(m.observe(&mk(4)), None);
+        assert_eq!(m.expected, Some(5));
+        assert_eq!(m.observe(&mk(2)), None);
+        assert_eq!(m.expected, Some(5));
+        // The stream goes on where it was.
+        assert_eq!(m.observe(&mk(5)), None);
+        // A duplicate across the wrap.
+        m.expected = Some(1);
+        assert_eq!(m.observe(&mk(65535)), None);
+        assert_eq!(m.expected, Some(1));
+    }
+
+    #[test]
+    fn a_corrupt_end_block_leaves_the_next_block_expected_at_seq_0() {
+        let mut m = StreamMonitor::new();
+        // head 0x12 = version 1 + END, seq 7, then cut.
+        let loss = m.observe_corrupt("EgcAAA==", "x");
+        assert_matches!(loss, StreamLoss::Corrupt { .. });
+        assert_eq!(m.expected, Some(0));
+        // A corrupt block without END still counts on from its seq.
+        let _ = m.observe_corrupt("EAcAAA==", "x");
+        assert_eq!(m.expected, Some(8));
     }
 
     #[test]

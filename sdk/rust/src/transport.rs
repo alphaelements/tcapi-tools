@@ -25,9 +25,10 @@
 //! - **Subscription (R-H4).** The SDK owns `subscribe`. The device is
 //!   switched on when the first subscriber attaches and off again once the
 //!   last one is gone; one device subscription is fanned out to all
-//!   subscribers. A dropped receiver is noticed when the reader next fails
-//!   to deliver an event to it, so the `subscribe off` is sent lazily, before
-//!   the next operation. That `subscribe off` is housekeeping: if it fails the
+//!   subscribers. A dropped [`EventReceiver`] is noticed at once (its drop
+//!   is counted, not inferred from a failed delivery, so a quiet bus does not
+//!   hide it), and the `subscribe off` is sent lazily, before the next
+//!   operation. That `subscribe off` is housekeeping: if it fails the
 //!   failure is logged and the operation proceeds (resynchronising first after
 //!   a timeout).
 //! - **Delivery and loss (AC9).** The reader thread decodes `! TS` blocks
@@ -39,11 +40,17 @@
 //!   full (reported ahead of the next push that fits).
 //! - **Unknown events (R-E2).** An unknown or malformed push line is logged
 //!   to stderr and dropped; it is never delivered and never queued as a
-//!   response.
+//!   response. Exceptions: a version-2 (shift sample) `! TS` block is valid
+//!   traffic and dropped silently until `p4-sdk-instance-api` decodes it; a
+//!   malformed `! FAILSAFE` is delivered as a [`StreamLoss::Corrupt`] notice.
+//! - **Line length.** The reader keeps at most [`MAX_LINE_BYTES`] of a line
+//!   (the longest legal one is 519 bytes). A longer line is discarded up to
+//!   its next newline and reported once as [`StreamLoss::Corrupt`].
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -77,27 +84,60 @@ const SUBSCRIBE_COMMAND: &str = "subscribe";
 /// holds several seconds of a saturated stream.
 pub const EVENT_QUEUE_CAPACITY: usize = 4096;
 
+/// Longest line the reader keeps. The longest legal line is 519 bytes
+/// (`ERR` / `OK` with a full payload); anything beyond this is not a line.
+pub const MAX_LINE_BYTES: usize = 1024;
+
+/// The receiving end of one event subscription. It derefs to the standard
+/// [`Receiver`] (`recv`, `recv_timeout`, `try_recv`, `iter`, ...). Dropping
+/// it is what unsubscribes: the transport counts live handles, so the device
+/// subscription is released at the next command even when no event arrives.
+#[derive(Debug)]
+pub struct EventReceiver {
+    rx: Receiver<PushEvent>,
+    /// Dropped with the receiver; the transport holds a `Weak` to it.
+    _alive: Arc<()>,
+}
+
+impl Deref for EventReceiver {
+    type Target = Receiver<PushEvent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
 /// One attached subscriber: its bounded queue and what was dropped for it
 /// since the last push that fitted.
 struct Subscriber {
     tx: SyncSender<PushEvent>,
+    alive: Weak<()>,
     dropped_pushes: u64,
     dropped_events: u64,
 }
 
 impl Subscriber {
-    fn new(tx: SyncSender<PushEvent>) -> Self {
+    fn new(tx: SyncSender<PushEvent>, alive: Weak<()>) -> Self {
         Self {
             tx,
+            alive,
             dropped_pushes: 0,
             dropped_events: 0,
         }
+    }
+
+    /// The receiver handle has not been dropped.
+    fn is_alive(&self) -> bool {
+        self.alive.strong_count() > 0
     }
 
     /// Queue `event`; `false` when the receiver is gone. A full queue drops
     /// the push and remembers it; the loss is announced before the next push
     /// that fits.
     fn deliver(&mut self, event: &PushEvent) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
         if self.dropped_pushes > 0 {
             let notice = PushEvent::Loss(StreamLoss::Overflow {
                 pushes: self.dropped_pushes,
@@ -191,6 +231,12 @@ pub struct Transport {
     closed: bool,
     /// The device-side `subscribe` state as last confirmed by the device.
     device_subscribed: bool,
+    /// A `subscribe on` / `off` was sent and not confirmed, so the device may
+    /// be on although `device_subscribed` is false. A new subscription then
+    /// cannot assume numbering from 0 (`subscribe on` while on keeps `seq`).
+    subscribe_unconfirmed: bool,
+    /// Most continuation lines the response being read may announce.
+    count_limit: u64,
 }
 
 impl Transport {
@@ -243,6 +289,8 @@ impl Transport {
             desync: false,
             closed: false,
             device_subscribed: false,
+            subscribe_unconfirmed: false,
+            count_limit: MAX_COUNTED_LINES,
         }
     }
 
@@ -275,7 +323,22 @@ impl Transport {
     /// Send a command whose response is `OK count=<N> ...` followed by
     /// exactly N data lines (`ts get`). Returns the `OK` data and the N lines.
     pub fn command_counted(&mut self, cmd: &str) -> Result<(String, Vec<String>)> {
-        let mut lines = self.exchange(cmd)?;
+        self.command_counted_max(cmd, MAX_COUNTED_LINES)
+    }
+
+    /// Like [`Transport::command_counted`] with a tighter bound: a header
+    /// announcing more than `max_count` lines is a protocol violation
+    /// (`ts get <max>` answers at most `max` events), refused before any line
+    /// is waited for.
+    pub fn command_counted_max(
+        &mut self,
+        cmd: &str,
+        max_count: u64,
+    ) -> Result<(String, Vec<String>)> {
+        self.count_limit = max_count.min(MAX_COUNTED_LINES);
+        let result = self.exchange(cmd);
+        self.count_limit = MAX_COUNTED_LINES;
+        let mut lines = result?;
         let data = parse_first(&lines)?;
         protocol::parse_count_field(&data)?;
         lines.remove(0);
@@ -301,18 +364,29 @@ impl Transport {
     /// device subscription on; later ones share it. Every subscriber
     /// receives every event. Dropping the receiver unsubscribes; the device
     /// is switched off once no subscriber is left (see the module docs).
-    pub fn subscribe_events(&mut self) -> Result<Receiver<PushEvent>> {
+    pub fn subscribe_events(&mut self) -> Result<EventReceiver> {
         self.ensure_synced()?;
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let alive = Arc::new(());
         // Register before asking the device so no event slips through
         // between its `OK` and the registration.
         self.subscribers
             .lock()
             .expect("subscribers poisoned")
-            .push(Subscriber::new(tx));
+            .push(Subscriber::new(tx, Arc::downgrade(&alive)));
         if !self.device_subscribed {
-            // A new device subscription numbers its blocks from 0.
-            self.monitor.lock().expect("monitor poisoned").restart();
+            {
+                let mut monitor = self.monitor.lock().expect("monitor poisoned");
+                if self.subscribe_unconfirmed {
+                    // The device may still be on (an earlier switch was not
+                    // confirmed) and then keeps its numbering: take the first
+                    // block as it comes.
+                    monitor.resync();
+                } else {
+                    // A new device subscription numbers its blocks from 0.
+                    monitor.restart();
+                }
+            }
             let switched_on = self
                 .exchange_unsynced("subscribe on")
                 .and_then(|lines| parse_first(&lines));
@@ -320,16 +394,27 @@ impl Transport {
                 // Only this call registers subscribers (`&mut self`) and the
                 // reader only ever removes dead ones, so ours is the last.
                 self.subscribers.lock().expect("subscribers poisoned").pop();
+                // A device error is a definite answer; silence is not.
+                self.subscribe_unconfirmed = !matches!(
+                    e,
+                    SdkError::Busy | SdkError::BadCommand | SdkError::BadParam
+                );
                 return Err(e);
             }
             self.device_subscribed = true;
+            self.subscribe_unconfirmed = false;
         }
-        Ok(rx)
+        Ok(EventReceiver { rx, _alive: alive })
     }
 
-    /// Number of subscribers not yet known to be gone.
+    /// Number of subscribers whose receiver has not been dropped.
     fn live_subscribers(&self) -> usize {
-        self.subscribers.lock().expect("subscribers poisoned").len()
+        self.subscribers
+            .lock()
+            .expect("subscribers poisoned")
+            .iter()
+            .filter(|s| s.is_alive())
+            .count()
     }
 
     // --- exchange machinery ---
@@ -374,8 +459,13 @@ impl Transport {
         let switched_off = self
             .exchange_unsynced("subscribe off")
             .and_then(|lines| parse_first(&lines));
-        if let Err(e) = switched_off {
-            eprintln!("tcapi-sdk: error: releasing the unused device subscription failed: {e}");
+        match switched_off {
+            Ok(_) => self.subscribe_unconfirmed = false,
+            Err(e) => {
+                eprintln!("tcapi-sdk: error: releasing the unused device subscription failed: {e}");
+                // The device may still be on.
+                self.subscribe_unconfirmed = true;
+            }
         }
         self.device_subscribed = false;
     }
@@ -416,9 +506,10 @@ impl Transport {
             return Ok(0);
         }
         let count = protocol::parse_count_field(data).map_err(|e| self.desynchronised(e))?;
-        if count > MAX_COUNTED_LINES {
+        let limit = self.count_limit;
+        if count > limit {
             return Err(self.desynchronised(SdkError::Parse(format!(
-                "count={count} exceeds the {MAX_COUNTED_LINES} line limit: {data}"
+                "count={count} exceeds the {limit} line limit: {data}"
             ))));
         }
         // Bounded by MAX_COUNTED_LINES above.
@@ -561,11 +652,19 @@ impl SharedTransport {
         self.lock()?.command_counted(cmd)
     }
 
+    pub(crate) fn command_counted_max(
+        &self,
+        cmd: &str,
+        max_count: u64,
+    ) -> Result<(String, Vec<String>)> {
+        self.lock()?.command_counted_max(cmd, max_count)
+    }
+
     pub(crate) fn raw(&self, cmd: &str) -> Result<Vec<String>> {
         self.lock()?.raw(cmd)
     }
 
-    pub(crate) fn subscribe_events(&self) -> Result<Receiver<PushEvent>> {
+    pub(crate) fn subscribe_events(&self) -> Result<EventReceiver> {
         self.lock()?.subscribe_events()
     }
 
@@ -627,28 +726,50 @@ fn reader_loop(
     shutdown: Arc<AtomicBool>,
 ) {
     let mut acc: Vec<u8> = Vec::new();
+    let mut discarding = false;
     let mut chunk = [0u8; 256];
 
     while !shutdown.load(Ordering::Relaxed) {
         match port.read(&mut chunk) {
             Ok(0) => break, // EOF: device gone
             Ok(n) => {
-                acc.extend_from_slice(&chunk[..n]);
-                while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
-                    let line = String::from_utf8_lossy(&line_bytes);
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(Response::Push(payload)) = protocol::parse_response(trimmed) {
-                        notify_hook(&hook_slot, TrafficDirection::Event, trimmed);
-                        dispatch_event(&subscribers, &monitor, trimmed, &payload);
-                    } else {
-                        notify_hook(&hook_slot, TrafficDirection::Received, trimmed);
-                        if resp_tx.send(trimmed.to_string()).is_err() {
-                            return; // Transport dropped
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        if std::mem::take(&mut discarding) {
+                            // The end of the runaway line: back in step.
+                            acc.clear();
+                            continue;
                         }
+                        let line = String::from_utf8_lossy(&acc).into_owned();
+                        acc.clear();
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(Response::Push(payload)) = protocol::parse_response(trimmed) {
+                            notify_hook(&hook_slot, TrafficDirection::Event, trimmed);
+                            dispatch_event(&subscribers, &monitor, trimmed, &payload);
+                        } else {
+                            notify_hook(&hook_slot, TrafficDirection::Received, trimmed);
+                            if resp_tx.send(trimmed.to_string()).is_err() {
+                                return; // Transport dropped
+                            }
+                        }
+                    } else if discarding {
+                        // Skipping to the next newline.
+                    } else if acc.len() >= MAX_LINE_BYTES {
+                        acc.clear();
+                        discarding = true;
+                        deliver(
+                            &subscribers,
+                            &[PushEvent::Loss(StreamLoss::Corrupt {
+                                reason: format!(
+                                    "a line longer than {MAX_LINE_BYTES} bytes was discarded"
+                                ),
+                            })],
+                        );
+                    } else {
+                        acc.push(byte);
                     }
                 }
             }
@@ -669,6 +790,10 @@ fn reader_loop(
 fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str, payload: &str) {
     let mut events: Vec<PushEvent> = Vec::with_capacity(2);
     match protocol::parse_push_event(payload) {
+        // A version-2 (shift sample) `! TS` block is valid traffic that
+        // `p4-sdk-instance-api` will decode; until then it is dropped without
+        // noise and without a loss monitor (it has its own numbering).
+        Ok(PushEvent::Unknown { raw }) if is_ts_push(&raw) => return,
         Ok(PushEvent::Unknown { .. }) => {
             eprintln!("tcapi-sdk: error: dropping unknown event: {line}");
             return;
@@ -681,6 +806,14 @@ fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str
         Ok(event) => events.push(event),
         Err(err) => {
             let trimmed = payload.trim();
+            if trimmed == "FAILSAFE" || trimmed.starts_with("FAILSAFE ") {
+                // A failsafe trip that cannot be read must not vanish.
+                events.push(PushEvent::Loss(StreamLoss::Corrupt {
+                    reason: format!("malformed FAILSAFE event ({err}): {line}"),
+                }));
+                deliver(subscribers, &events);
+                return;
+            }
             let Some(b64) = trimmed
                 .strip_prefix("TS")
                 .filter(|rest| rest.is_empty() || rest.starts_with(' '))
@@ -695,8 +828,19 @@ fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str
             events.push(PushEvent::Loss(loss));
         }
     }
+    deliver(subscribers, &events);
+}
+
+/// `true` for the payload of a `! TS` line.
+fn is_ts_push(payload: &str) -> bool {
+    let payload = payload.trim();
+    payload == "TS" || payload.starts_with("TS ")
+}
+
+/// Fan `events` out to every live subscriber, pruning the gone ones.
+fn deliver(subscribers: &Subscribers, events: &[PushEvent]) {
     let mut subscribers = subscribers.lock().expect("subscribers poisoned");
-    for event in &events {
+    for event in events {
         subscribers.retain_mut(|sub| sub.deliver(event));
     }
 }
