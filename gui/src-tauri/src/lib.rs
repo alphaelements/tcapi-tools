@@ -29,7 +29,6 @@ pub fn run() {
             commands::map_replace,
             commands::map_apply_file,
             commands::map_usage,
-            commands::map_fn,
             commands::caps_fn,
             commands::pwm_set,
             commands::servo_set,

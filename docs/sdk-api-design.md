@@ -679,7 +679,7 @@ following `next=` the same way. Each `FnInstance` has the instance `id`, its
 asks for the first page, which is an empty list for a map without instances;
 `map_fn_page(Some(n))` starts at instance `n` and is `BadParam` when `n` is at
 or past the last instance. The other SDKs have the same two calls: Python
-`map_fn()` / `map_fn_page(from_index)`, TypeScript `mapFn()` /
+`map_fn()` / `map_fn_page(start)`, TypeScript `mapFn()` /
 `mapFnPage(from)`, C# `MapFn()` / `MapFnPage(from)`.
 
 ### Pattern Commands
