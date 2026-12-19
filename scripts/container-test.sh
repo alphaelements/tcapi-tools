@@ -16,7 +16,9 @@
 #   (cd sdk/python && python3 -m venv .venv && .venv/bin/pip install -e '.[dev]')
 #   (cd sdk/csharp && dotnet restore)
 #
-# Usage: scripts/container-test.sh [rust|python|typescript|csharp|gui ...]   (default: all)
+# Usage: scripts/container-test.sh [rust|python|typescript|csharp|gui|sim ...]   (default: all but sim)
+# `sim` runs the four SDKs against the firmware simulator (scripts/sim-e2e.sh, HOST-017); it needs
+# tcapi-dio next to this repository (or TCAPI_DIO_SIM=<binary>) and is not in the default set.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -31,6 +33,7 @@ for s in "${suites[@]}"; do
     typescript) (cd sdk/typescript && npx vitest run) ;;
     csharp) (cd sdk/csharp && dotnet test --no-restore) ;;
     gui) (cd gui && npx vitest run) ;;
+    sim) scripts/sim-e2e.sh ;;
     *) echo "unknown suite: $s" >&2; exit 2 ;;
   esac
 done
