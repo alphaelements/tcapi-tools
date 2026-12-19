@@ -57,6 +57,7 @@ void IdentityAndCapabilities(Connection conn)
 
     var view = conn.MapGet();
     Check(view.FnCount == 0, "fn_count at power on");
+    Check(conn.MapFn().Count == 0, "map fn of the power-on map");
     Check(view.Pins == PinMap.Default, "default map");
     conn.TsArm(0x1, EdgeMode.Both);
     var status = conn.TsStatus();
@@ -75,6 +76,9 @@ void MapDraft(Connection conn)
     var changes = conn.MapCommit();
     Check(changes.Count == 1 && changes[0].Function == "pwm0", "commit");
     Check(conn.MapGet().FnCount == 1, "fn_count 1");
+    var listed = conn.MapFn();
+    Check(listed.Count == 1 && listed[0].Id == "pwm0" && !listed[0].Running, "map fn rows");
+    Check(listed[0].PinOf("out") == 7, "map fn pin of out");
     conn.MapStage(
         "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7,GP8;;"
         + "[fn.pwm2];kind=pwm;pin=GP8");

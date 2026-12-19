@@ -336,4 +336,26 @@ describe("function instances in a map (beyond the golden transcripts)", () => {
     stage(dev, "version=3;[fn.u0];kind=uart;tx=GP9;rx=GP10");
     expect(() => dev.execute("map commit")).toThrow(/not modelled/);
   });
+  it("map fn lists the instances in the order of the map, with their pins and run state", () => {
+    const dev = new MockDeviceCore();
+    expect(dev.execute("map fn")).toEqual(["OK count=0"]);
+    stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.servo0];kind=servo;pin=GP8;autostart=true");
+    dev.execute("map commit");
+    const rows = [
+      "  fn=pwm0 kind=pwm out=GP7 running=0",
+      "  fn=servo0 kind=servo out=GP8 running=1",
+    ];
+    expect(dev.execute("map fn")).toEqual(["OK count=2", ...rows]);
+    // The rows add up to the fn_count of map get, which stays one line.
+    expect(dev.execute("map get")).toHaveLength(1);
+    expect(dev.execute("map get")[0]).toContain("fn_count=2");
+    // A page that starts at an instance; a start past the last one is refused.
+    expect(dev.execute("map fn 1")).toEqual(["OK count=1", rows[1]]);
+    expect(dev.execute("map fn 2")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("map fn 1 2")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("map fn x")).toEqual(["ERR BAD_PARAM"]);
+    // It follows the state of the instances and changes nothing.
+    dev.execute("pwm start pwm0");
+    expect(dev.execute("map fn")[1]).toBe("  fn=pwm0 kind=pwm out=GP7 running=1");
+  });
 });

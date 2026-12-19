@@ -37,6 +37,7 @@ async function identityAndCapabilities(conn) {
   for (const kind of KINDS) assert.ok(kinds.includes(kind), `${kind} in ${kinds}`);
   const view = await conn.mapGet();
   assert.equal(view.fnCount, 0);
+  assert.deepEqual(await conn.mapFn(), []);
   assert.deepEqual(view.pins, defaultPinMap());
   await conn.tsArm(0x1, "both");
   const status = await conn.tsStatus();
@@ -55,6 +56,9 @@ async function mapDraft(conn) {
   const changes = await conn.mapCommit();
   assert.deepEqual(changes.map((c) => c.function), ["pwm0"]);
   assert.equal((await conn.mapGet()).fnCount, 1);
+  assert.deepEqual(await conn.mapFn(), [
+    { id: "pwm0", kind: "pwm", signals: [{ signal: "out", pin: 7 }], running: false },
+  ]);
   await conn.mapStage(
     "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7,GP8;;" +
       "[fn.pwm2];kind=pwm;pin=GP8",

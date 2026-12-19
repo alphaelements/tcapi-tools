@@ -108,16 +108,19 @@ export function ticksAt(ns: number): number {
 export const HELP_LINES: readonly string[] = [
   "  version                                  Get firmware version",
   "  caps                                     Get device capabilities",
+  "  caps fn [<from>]                         Get what each function kind can do (paged, next=)",
   "  info                                     Get device UID and number",
   "  devnum <n>                               Set device number (0-254, 255=clear)",
   "  ping <u32>                               Echo a number",
   "  map get|save|default|stage|check|commit|usage  Pin map operations",
+  "  map fn [<from>]                          List the function instances (paged, next=)",
   "  read                                     Read all inputs",
   "  write <val> <mask>                       Set outputs",
   "  state                                    Get inputs and outputs",
   "  pattern add|run|stop|reset|status        Output pattern operations",
   "  ts arm|disarm|get|status                 Timestamp operations",
   "  subscribe on|off                         Input change events",
+  "  xfer diag                                Get the stream diagnostic counters",
   "  sync arm|master|start|stop|disarm        Multi-device time sync",
   "  sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time",
   "  wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)",
@@ -128,6 +131,14 @@ export const HELP_LINES: readonly string[] = [
   "  usbsafe on|off                           Failsafe when the USB link is lost",
   "  rstinfo                                  Get the reset cause and uptime",
   "  pads                                     Read the output pad levels",
+  "  bus xfer|seq|burst <id> ...              Bus transaction, on-board sequence, burst transfer",
+  "  spi caps|cfg|xfer                        SPI bus limits, settings, transfer",
+  "  i2c caps|cfg|read|write|write_read|scan  I2C bus limits, settings, transfers, scan",
+  "  uart caps|cfg|send|rx                    UART limits, settings, send, receive",
+  "  pwm set|start|stop|state <id>            PWM output",
+  "  servo set|move|release|start|stop|state <id>  Servo output",
+  "  clk set|start|stop|state <id>            Clock output",
+  "  shift cfg|get|set|update|start|stop|read <id>  Shift register input and output",
   "  reset                                    Reboot the device",
   "  bootsel                                  Reboot into the USB bootloader",
   "  help                                     Show this help",
@@ -363,6 +374,18 @@ interface FnInstance {
   running: boolean;
   /// The value in effect (`<kind> state actual=`): Hz, duty % or pulse µs.
   actual?: number;
+}
+
+/// The `map fn` row of an instance: `fn=<id> kind=<kind> <signal>=GP<n>...
+/// running=<0|1>`. The signals are the pin items of its section, in the order
+/// the map wrote them; `pin=` of a one-signal kind is that kind's `out`.
+function fnRow(fn: FnInstance): string {
+  const signals = fn.spec
+    .split(";")
+    .map((item) => /^(\w+)=GP(\d+)$/i.exec(item))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => `${m[1] === "pin" ? "out" : m[1]}=GP${Number(m[2])}`);
+  return [`fn=${fn.id}`, `kind=${fn.kind}`, ...signals, `running=${fn.running ? 1 : 0}`].join(" ");
 }
 
 /// The one error line of a pin two owners claim: `pin=7 owner=fn.pwm0`.
@@ -1193,6 +1216,18 @@ export class MockDeviceCore {
     return [`OK count=${rows.length}${next}`, ...rows];
   }
 
+  /// `map fn [<from>]`: one row per function instance, in the order of the
+  /// map, from instance `from`. A start has to name an instance, so any start
+  /// is refused when the map has none. The device caps a page at the payload
+  /// size; its 8 instances always fit one page, so `next=` never appears.
+  private mapFn(args: string[]): string[] {
+    if (args.length > 1) throw new DeviceError("BAD_PARAM");
+    const from = args.length === 1 ? u32(args[0]) : 0;
+    if (args.length === 1 && from >= this.fns.length) throw new DeviceError("BAD_PARAM");
+    const rows = this.fns.slice(from).map((fn) => `  ${fnRow(fn)}`);
+    return [`OK count=${rows.length}`, ...rows];
+  }
+
   private caps(): string {
     const out = popcount(this.map.direction);
     return (
@@ -1329,6 +1364,8 @@ export class MockDeviceCore {
       }
       case "commit":
         return this.mapCommit(rest);
+      case "fn":
+        return this.mapFn(rest);
       case "usage":
         noArgs(rest);
         // What is left of each kind needs the firmware's allocator; only the

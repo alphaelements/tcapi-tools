@@ -747,6 +747,16 @@ export function installMockDevice(): void {
           buf_total: num(f, "buf_total"),
         }));
       }
+      case "map_fn":
+        // `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`: what is neither the id, the kind nor the state is a signal.
+        return rows(run("map fn")).map((f) => ({
+          id: f.fn,
+          kind: f.kind,
+          signals: Object.entries(f)
+            .filter(([key]) => !["fn", "kind", "running"].includes(key))
+            .map(([signal, pin]) => ({ signal, pin: Number(pin.replace(/^GP/i, "")) })),
+          running: f.running === "1",
+        }));
       case "caps_fn":
         return capsFn();
 

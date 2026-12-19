@@ -63,6 +63,7 @@ def identity_and_capabilities(conn: Connection) -> None:
     check(kinds >= KINDS, f"caps fn kinds {kinds}")
     view = conn.map_get()
     check(view.fn_count == 0, "fn_count at power on")
+    check(conn.map_fn() == [], "map fn of the power-on map")
     check(view.pins == PinMap.default(), "default map")
     conn.ts_arm(0x1, EdgeMode.BOTH)
     status = conn.ts_status()
@@ -80,6 +81,9 @@ def map_draft(conn: Connection) -> None:
     changes = conn.map_commit()
     check([c.function for c in changes] == ["pwm0"], f"commit {changes}")
     check(conn.map_get().fn_count == 1, "fn_count 1")
+    listed = conn.map_fn()
+    check([(r.id, r.kind.name, r.running) for r in listed] == [("pwm0", "pwm", False)], f"map fn {listed}")
+    check(listed[0].pin_of("out") == 7, "map fn pin of out")
     conn.map_stage(
         "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7,GP8;;"
         "[fn.pwm2];kind=pwm;pin=GP8"
