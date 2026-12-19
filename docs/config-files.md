@@ -243,7 +243,7 @@ errors. The type is kept: `1` is an integer and `1.0` a real number.
 - **Applying** (`map load`): the document becomes a draft in the text the device
   reads (`tcapi-dio/docs/20-pin-map.md` section 8.2) and goes out as `map stage
   count=<n>`, the `map stage row=<i> of=<n> data=...` rows, `map check`, `map commit`.
-  `map set` is not used. The draft is `version=3;[pins];GP<n>=<attributes>...`,
+  The device has no single-command map form. The draft is `version=3;[pins];GP<n>=<attributes>...`,
   then for each instance and wiring an empty item, `[fn.<name>]` or
   `[target.<name>]`, and `key=value` items (`kind=pwm;pin=GP7`). Rows hold whole
   items. A failed `map check` (`ERR BAD_MAP`, `ERR NO_RESOURCE`) stops before
@@ -292,7 +292,7 @@ hold = 5
 | `unit`    | `"tick"` \| `"ns"` \| `"us"`| no       | `"tick"` | Unit of every step's `hold`. |
 | `step`    | array of tables (`[[step]]`)| yes      | -        | At least one step; executed in file order. |
 
-One tick is 200 ns (the device time base). Conversion to ticks:
+One tick is 200 ns (the pattern tick, `pattern_tick_hz` of `caps`). Conversion to ticks:
 
 | `unit`   | ticks                | Error                                              |
 |----------|----------------------|----------------------------------------------------|
@@ -742,8 +742,8 @@ match the file: `wdog_ms`, `usbsafe` and `excl` of `safety`, and the masks of
 
 The commands are CDC only. They need a map with the pins already configured as
 outputs: apply `map.toml` first. While groups exist the device refuses
-`map default`, and a `map set` that turns a pin of a group into an input
-(`ERR BAD_MAP`); changing the map that way afterwards needs `excl clear` (which
+`map default`, and a `map commit` that turns a pin of a group into an input
+(`ERR BAD_MAP`, reason word `excl`); changing the map that way afterwards needs `excl clear` (which
 removes the protection) and a new apply of `safety.toml`.
 
 ### Watchdog and the host

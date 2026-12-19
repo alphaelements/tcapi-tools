@@ -5,10 +5,20 @@ contracts for all Tcapi SDK implementations. The Rust SDK is the reference
 implementation; TypeScript, Python, and C# SDKs must match its behavior
 exactly.
 
-It describes protocol **v2** (`proto=2`) only. The wire protocol is defined in
-[`protocol-reference.md`](protocol-reference.md); the TOML file formats in
-[`config-files.md`](config-files.md). There is no v1 type, constant or
-fallback in any SDK.
+It describes protocol **v2** (`proto=2`) on the main wire of the Tcapi-DIO
+firmware: device-tick timestamps, `! TS` event blocks, `sync status`, and the
+`map stage` / `map check` / `map commit` map sequence. The wire protocol is
+defined in [`protocol-reference.md`](protocol-reference.md); the TOML file
+formats in [`config-files.md`](config-files.md). There is no older-wire type,
+constant or fallback in any SDK.
+
+Scope of the API: every SDK (Rust, TypeScript, Python, C#) offers the same
+set: digital I/O, patterns, timestamps and the event stream, sync, safety, the
+unified pin map (draft sequence, `caps fn`, `map usage`), the function
+instances (PWM, servo, clock output, shift register), the virtual buses (SPI,
+I2C, UART, transactions, on-board sequences, bulk transfers) and the twelve
+push events. Rust is the reference; the signatures below are Rust, and the
+other languages follow the naming rule of section 1.
 
 ## 1. Design Principles
 
@@ -41,9 +51,11 @@ fallback in any SDK.
    ch0-ch24 are a display concept; applications convert with the SDK pin
    helpers and never re-implement the bit arithmetic.
 
-8. **One protocol version.** An SDK accepts the `proto` value it was built
-   for (2) and nothing else. Adding, renaming or removing a key, command or
-   event bumps the protocol version.
+8. **One protocol version, one wire.** An SDK accepts the `proto` value it was
+   built for (2) and nothing else, and it parses every response with the exact
+   key set of the protocol reference. A firmware of an older wire (a `caps`
+   answer without `tick_hz`, a `map get` answer with `v=2`) stops the SDK with
+   a parse error or `UnsupportedFirmware`; no value is ever taken from it.
 
 ## 2. Core Types
 
@@ -142,19 +154,24 @@ pub struct VersionInfo {
 
 ### Capabilities
 
-Parsed from `caps` (`OK dio=25 out=<n> in=<n> ts_res_ns=40 tick_ns=200
-pattern=<n> ring=<n> feat=0x%08x`).
+Parsed from `caps` (`OK dio=25 out=<n> in=<n> tick_hz=<n> pattern_tick_hz=<n>
+pattern=<n> ring=<n> sync_period_min=<n> sync_period_max=<n> feat=0x%08x
+evbuf=<n> warp_max=<n>`).
 
 ```rust
 pub struct Capabilities {
     pub dio: u8,                // 25
     pub out: u8,                // number of output pins
     pub r#in: u8,               // number of input pins (Python: `in_`)
-    pub ts_res_ns: u32,         // 40
-    pub tick_ns: u32,           // 200
+    pub tick_hz: u32,           // unit of every time value (150000000)
+    pub pattern_tick_hz: u32,   // unit of `hold_ticks` (5000000)
     pub pattern_max: u16,       // wire key `pattern`
-    pub ring: u16,
+    pub ring: u32,
+    pub sync_period_min: u32,   // ticks
+    pub sync_period_max: u32,   // ticks
     pub features: u32,          // wire key `feat`
+    pub evbuf: u32,             // event buffer behind `subscribe on`
+    pub warp_max: u32,          // ticks; see protocol-reference.md, `caps`
 }
 ```
 
@@ -163,11 +180,11 @@ Helper methods on `Capabilities`:
 - `has_sync() -> bool` — bit 0 (`FEAT_SYNC = 0x1`): multi-device clock
   sync (`sync` commands).
 - `has_reset() -> bool` — bit 1 (`FEAT_RESET = 0x2`): reset commands.
-- `has(feature: Feature) -> bool` — any of the eight bits below.
+- `has(feature: Feature) -> bool` — any of the nine bits below.
 - `feature_list() -> Vec<Feature>` — the defined features whose bit is set,
   in bit order.
 
-The eight feature bits of `caps feat=` are a public type (`Feature` enum in
+The nine feature bits of `caps feat=` are a public type (`Feature` enum in
 Rust/Python/TS/C#) with a constant for each bit, so callers test feature
 support without hard-coded literals:
 
@@ -181,8 +198,9 @@ support without hard-coded literals:
 | 5 | `RstInfo` | `FEAT_RSTINFO = 0x20` | `rstinfo` |
 | 6 | `UsbSafe` | `FEAT_USBSAFE = 0x40` | `usbsafe` |
 | 7 | `Pads` | `FEAT_PADS = 0x80` | `pads` |
+| 8 | `StartAt` | `FEAT_START_AT = 0x100` | `sync start_at` |
 
-`Feature::ALL` lists them in bit order and `Feature::MASK` (`0xff`) is the mask
+`Feature::ALL` lists them in bit order and `Feature::MASK` (`0x1ff`) is the mask
 of all defined bits. A host sends a command only when its bit is set (an older
 firmware answers `UNKNOWN_CMD`). The SDK does not check the bit before every
 call; applications that must support older firmware call `caps()` first.
@@ -201,8 +219,9 @@ pub struct IoState {
 
 ### PinMap
 
-The v2 pin map. The type name has no version suffix. Parsed from `map get`
-and sent with `map set`.
+The digital I/O part of the pin map. The type name has no version suffix.
+Parsed from `map get` (together with the function-instance count, see
+`MapView`) and sent as a `map stage` draft.
 
 ```rust
 pub struct PinMap {
@@ -213,7 +232,13 @@ pub struct PinMap {
     pub out_default: u32,   // key `def`
     pub out_polarity: u32,  // key `opol`
     pub in_polarity: u32,   // key `ipol`
-    pub edge: u32,          // key `edge`, inputs that raise ! INPUT events
+    pub edge: u32,          // key `edge`, inputs captured by `subscribe on` and `ts arm`
+}
+
+/// `map get`: the digital I/O masks and the number of function instances.
+pub struct MapView {
+    pub pins: PinMap,       // valid (R-M1) or the response is refused
+    pub fn_count: u16,      // key `fn_count`
 }
 
 impl PinMap {
@@ -223,14 +248,21 @@ impl PinMap {
     /// Same rules as the firmware (BAD_MAP); error on the first violation.
     pub fn validate(&self) -> Result<()>
 
-    /// Validates, then formats
-    /// `flags=0x00 dir=0x... pu=0x... pd=0x... def=0x... opol=0x... ipol=0x... edge=0x...`
-    pub fn to_set_args(&self) -> Result<String>
-
-    /// Parse the text after `OK ` of a `map get` response.
-    pub fn parse_get(args: &str) -> Result<PinMap>
+    /// Validates, then returns the `map stage` command lines of this map:
+    /// `map stage count=<n>` and the `map stage row=<i> of=<n> data=...`
+    /// rows (every DIO pin stated, no function instance).
+    pub fn to_stage_commands(&self) -> Result<Vec<String>>
 }
+
+/// Parse the text after `OK ` of a `map get` response (`protocol` module).
+pub fn parse_map(data: &str) -> Result<MapView>
 ```
+
+`parse_map` accepts exactly `v=3` and the ten keys of `map get`; any other
+version, a missing or an unknown key, or an invalid map is `Parse`. The eight
+masks of `map get` are display values: they are not sent back to the device.
+The SDK sends a map as a draft (`map stage` rows, `map check`, `map commit`,
+see "Pin Map Commands").
 
 `validate()` rules (R-M1), the same in every language and the same as the
 firmware:
@@ -246,15 +278,12 @@ firmware:
 | `in_polarity` | subset of `VALID_DIO_MASK & !direction` |
 | `edge` | subset of `VALID_DIO_MASK & !direction` |
 
-`map get` output pasted back into `map set` yields the same map
-(round trip): `parse_get(x).to_set_args()` equals the key list of `x`.
-
 ### PatternStep
 
 ```rust
 pub struct PatternStep {
     pub out_bits: u32,      // logical output levels, physical GP bits, subset of direction
-    pub hold_ticks: u32,    // >= 1; one tick = 200 ns (Capabilities.tick_ns)
+    pub hold_ticks: u32,    // >= 1; one tick = 200 ns (PATTERN_TICK_NS; 1 / Capabilities.pattern_tick_hz)
 }
 
 /// Nanoseconds -> ticks. Only the hold part is converted: an exact multiple
@@ -298,43 +327,47 @@ pub enum PatternMode {
 
 ### TimestampEvent
 
-One line of a `ts get` response (`in=0x%08x c=<u32> p=<0-24> s=<0|1>`).
+One line of a `ts get` response (`in=0x%08x t=<u64> k=<0-2>`).
 
 ```rust
 pub struct TimestampEvent {
     pub inputs: u32,        // logical levels of the armed pins, other bits 0
-    pub raw_count: u32,
-    pub raw_phase: u8,
-    pub sync_active: bool,
+    pub ticks: u64,         // 64-bit time in device ticks (Capabilities.tick_hz per second; TypeScript: bigint)
+    pub kind: TimeKind,     // the time base `ticks` is on
 }
 
-impl TimestampEvent {
-    /// raw_count * 1000 + raw_phase * ts_res_ns
-    pub fn ns(&self, ts_res_ns: u32) -> i64
+pub enum TimeKind {
+    Local,                  // k=0: not synchronised
+    Global,                 // k=1: the sync master's time base, servo locked
+    Holdover,               // k=2: the sync master's time base, servo in holdover
 }
 ```
 
-The event carries no pre-computed nanosecond field and the SDK has no
-resolution constant: the caller passes `Capabilities.ts_res_ns`.
+`TimeKind::code()` is the wire code (0-2) and `TimeKind::from_code` the
+inverse; a code above 2 is `Parse`. The event carries no nanosecond field and
+the SDK has no conversion: the caller computes
+`ticks * 1_000_000_000 / Capabilities.tick_hz` with arithmetic wide enough for
+the product. The SDK does no count extension and no correction (section 7).
 
 ### TimestampResult
 
 ```rust
 pub struct TimestampResult {
     pub events: Vec<TimestampEvent>,
-    pub overflow: bool,     // ring overwrote events since the last ts get
+    pub overflow: bool,     // the ring was full and dropped events since the last ts get
 }
 ```
 
 ### TsStatus
 
-Parsed from `ts status` (`OK armed=<0|1> pending=<n> overflow=<0|1>`).
+Parsed from `ts status` (`OK armed=<0|1> pending=<n> overflow=<0|1> maxused=<n>`).
 
 ```rust
 pub struct TsStatus {
     pub armed: bool,
     pub pending: u32,
     pub overflow: bool,
+    pub maxused: u32,       // peak number of events held in the device event buffer
 }
 ```
 
@@ -391,17 +424,31 @@ pub enum EdgeMode {
 
 ### Sync Types
 
+Parsed from `sync status` (`OK state=<..> gen=<n> freq_ppm=<..>
+residual_tick=<..> holdover_ms=<n> period_tick=<n> seen_tick=<n>
+start=<..> [start_reason=<..>]`).
+
 ```rust
-pub enum SyncRole {
-    Master,
-    Slave,
+pub enum SyncServo { Unsynced, Acquiring, Locked, Holdover }   // `state`
+
+pub enum SyncStart {            // `start` (+ `start_reason`)
+    Idle, Scheduled, Armed, Started,
+    Dropped(StartDropReason),
 }
 
-pub enum SyncState {
-    Idle,
-    Armed,
-    MasterArmed,
-    Clocking,
+pub enum StartDropReason {      // `start_reason`
+    NotLocked, Past, TooFar, PatternRefused, EngineRefused, LockLost, EarlyFire,
+}
+
+pub struct SyncStatus {
+    pub state: SyncServo,
+    pub generation: u8,         // `gen`, wraps at 256
+    pub freq_ppm: f64,          // negative when the local clock is fast
+    pub residual_tick: i32,
+    pub holdover_ms: u32,
+    pub period_tick: u32,       // the pulse period this device expects
+    pub seen_tick: u32,         // the interval of the last two valid pulses
+    pub start: SyncStart,
 }
 ```
 
@@ -580,7 +627,7 @@ no output pin configured is `NoResource`.
 ```rust
 impl Connection {
     pub fn map_get(&mut self) -> Result<MapView>          // DIO masks + fn_count
-    pub fn map_set(&mut self, map: &PinMap) -> Result<()> // DIO only, full replacement
+    pub fn map_set(&mut self, map: &PinMap) -> Result<()> // DIO only, full replacement (stage + commit)
     pub fn map_save(&mut self) -> Result<()>
     pub fn map_default(&mut self) -> Result<()>
 
@@ -597,7 +644,8 @@ impl Connection {
 ```
 
 `map_set` calls `PinMap::validate()` first and sends the `[pins]` draft with
-`map stage` and `map commit` (the text `map set` is gone). **It is a full
+`map stage` rows and `map commit` (it is a convenience over the draft
+sequence; the device has no single-command form). **It is a full
 replacement and DIO only**: the draft names no function instance, so a
 successful commit removes every instance the device holds (the pins return to
 digital input), and a running instance is refused with `Busy { function }`. It
@@ -661,13 +709,15 @@ Notes:
 
 ```rust
 impl Connection {
-    pub fn reset(self) -> Result<()>
-    pub fn bootsel(self) -> Result<()>
+    pub fn system_reset(self) -> Result<()>     // `reset`
+    pub fn bootsel_reset(self) -> Result<()>    // `bootsel`
 }
 ```
 
 Both commands trigger a USB re-enumeration (so the Rust SDK consumes
-`self`; other languages document that the connection must be reopened).
+`self`; other languages document that the connection must be reopened). The
+Rust and Python methods are `system_reset` / `bootsel_reset`; TypeScript and C#
+call them `reset` / `bootsel` (`Reset` / `Bootsel`).
 `reset` reboots the device (RAM state returns to defaults, flash state is
 kept); `bootsel` reboots into BOOTSEL mass-storage mode for UF2 reflash.
 
@@ -683,33 +733,46 @@ impl Connection {
 ```
 
 `ts_arm` requires a non-zero `mask` inside the input pins. `ts_get` accepts
-`max_events` 1-85 (anything else is rejected locally), reads the counted
-response, and returns the parsed events with the `overflow` flag. It does
-not compute nanoseconds: use `TimestampEvent::ns(ts_res_ns)` or the
-reconcile API with `Capabilities.ts_res_ns`.
+`max_events` 1-`TS_GET_MAX` (63; anything else is rejected locally), reads the
+counted response, and returns the parsed events with the `overflow` flag. It
+does not compute nanoseconds: the events carry device ticks and a time kind
+(`TimestampEvent`), and `Capabilities.tick_hz` converts them. While
+`subscribe on` is in effect (a subscriber is attached) the device answers
+`ts_arm`, `ts_get` and `ts_disarm` with `Busy`; `ts_status` keeps working.
 
 ### Event Subscription
 
 Events are obtained from `subscribe_events()` (section 5). The first
 subscriber turns the device subscription on, the last one turns it off.
-Push events (`! INPUT ...`) arrive between command/response pairs; the
-delivery mechanism is language-specific.
+Push events (`! TS` blocks and the other eleven kinds) arrive between
+command/response pairs; the delivery mechanism is language-specific.
 
 ### Sync Commands
 
 ```rust
 impl Connection {
     pub fn sync_arm(&mut self) -> Result<()>
-    pub fn sync_master(&mut self) -> Result<()>
+    pub fn sync_master(&mut self, period_tick: Option<u32>) -> Result<()>
     pub fn sync_start(&mut self) -> Result<()>
     pub fn sync_stop(&mut self) -> Result<()>
-    pub fn sync_count(&mut self) -> Result<u64>      // `OK clocks=<u64>`
+    pub fn sync_status(&mut self) -> Result<SyncStatus>
+    pub fn sync_period(&mut self) -> Result<u32>                 // `sync period`
+    pub fn sync_set_period(&mut self, period_tick: u32) -> Result<u32> // `sync period <ticks>`
+    pub fn sync_start_at(&mut self, time: u64, mode: PatternMode, repeat: u16) -> Result<()>
     pub fn sync_disarm(&mut self) -> Result<()>
 }
 ```
 
-`sync_count` parses the single line `OK clocks=<n>`; it is not a counted
-response. Wrong-state calls fail with `SyncState`.
+`sync_status` parses the single line of `sync status`; it is not a counted
+response and it is valid in every state. `sync_master(None)` sends `sync master`
+(the default period), `sync_master(Some(n))` sends `sync master <n>`.
+`sync_start_at` sends `sync start_at <time>` for `Once` (the repeat is not
+sent) and `sync start_at <time> loop <repeat>` for `Loop` (a repeat of 0 is
+`InvalidArgument`); what becomes of the accepted start is read in
+`SyncStatus.start`. Wrong-state calls
+fail with `SyncState`; a start time that has passed fails with
+`SyncStartPast`. The SDK does no time correction: events carry the device's
+time and kind (section 7).
 
 ### Safety Commands
 
@@ -893,7 +956,7 @@ pub mod config {
 }
 
 impl Connection {
-    /// `map stage` -> `map check` -> `map commit` of a document (never `map set`).
+    /// `map stage` -> `map check` -> `map commit` of a document.
     pub fn apply_map(&mut self, doc: &MapDocument, force: bool) -> Result<Vec<MapChange>>
     /// `config::load_map` + `apply_map`; a `version = 2` file sends nothing.
     pub fn map_load(&mut self, path: &Path, force: bool) -> Result<Vec<MapChange>>
@@ -992,14 +1055,23 @@ pub enum SdkError {
     TooLong,
     NotArmed,
     SyncState,
-    NoResource,
+    NoResource { details: Vec<ErrorDetail> },
     NotRunning,
-    UnknownCmd,
-    LineTooLong,
+    Failsafe,
+    Exclusive { group: u8, mask: u32 },
+    SyncStartPast,
+    OutOfRange,
+    OwnedByFn { owner: String },
+    Nak { at: NakAt },
+    BusTimeout,                              // `ERR TIMEOUT` of a bus step
+    ArbLost,
+    BusStuck { lines: StuckLines },
+    Internal,
     // Binary / HID transports only; a text device never answers them
     BadCommand,
     TransportNotSupported,
     UnknownDevice(String),  // any other ERR <NAME>, raw name preserved
+    SafetyMismatch(String),
 
     // SDK errors
     Connection(serialport::Error),
@@ -1014,101 +1086,30 @@ pub enum SdkError {
 }
 ```
 
-**TypeScript:**
-```typescript
-class SdkError extends Error {
-    readonly code: ErrorCode;
-}
+**TypeScript:** `SdkError` carries `code: ErrorCode`; `ErrorCode` is a string
+enum whose members are the cross-language names of the table below
+(`BadParam = "BAD_PARAM"`, ..., `BusTimeout = "BUS_TIMEOUT"`,
+`UnknownDevice = "UNKNOWN_DEVICE"`, `SafetyMismatch = "SAFETY_MISMATCH"`), and
+the errors that carry data are subclasses (`ExclusiveError`, `OwnedByFnError`,
+`NakError`, `BusStuckError`).
 
-enum ErrorCode {
-    BadParam = "BAD_PARAM",
-    BadMap = "BAD_MAP",
-    Busy = "BUSY",
-    Flash = "FLASH",
-    TooLong = "TOO_LONG",
-    NotArmed = "NOT_ARMED",
-    SyncState = "SYNC_STATE",
-    NoResource = "NO_RESOURCE",
-    NotRunning = "NOT_RUNNING",
-    UnknownCmd = "UNKNOWN_CMD",
-    LineTooLong = "LINE_TOO_LONG",
-    BadCommand = "BAD_CMD",
-    TransportNotSupported = "TRANSPORT_NOT_SUPPORTED",
-    UnknownDevice = "UNKNOWN_DEVICE",
-    Connection = "CONNECTION",
-    Io = "IO",
-    Parse = "PARSE",
-    InvalidArgument = "INVALID_ARGUMENT",
-    Timeout = "TIMEOUT",
-    NoDevice = "NO_DEVICE",
-    MultipleDevices = "MULTIPLE_DEVICES",
-    Disconnected = "DISCONNECTED",
-    UnsupportedFirmware = "UNSUPPORTED_FIRMWARE",
-}
-```
+**Python:** `SdkError(Exception)` with `code: str` and `message: str`, and one
+subclass per name (`BadParamError`, `BadMapError`, `BusyError`, `FlashError`,
+`TooLongError`, `NotArmedError`, `SyncStateError`, `NoResourceError`,
+`NotRunningError`, `UnknownCmdError`, `LineTooLongError`, `FailsafeError`,
+`ExclusiveError`, `SyncStartPastError`, `OutOfRangeError`, `OwnedByFnError`,
+`NakError`, `BusTimeoutError`, `ArbLostError`, `BusStuckError`,
+`InternalDeviceError`, `BadCommandError`, `TransportNotSupportedError`,
+`UnknownDeviceError`, `ConnectionError_`, `IoError`, `ParseError`,
+`InvalidArgumentError`, `TimeoutError_`, `NoDeviceError`,
+`MultipleDevicesError`, `DisconnectedError`, `UnsupportedFirmwareError`,
+`SafetyMismatchError`).
 
-**Python:**
-```python
-class SdkError(Exception):
-    code: str
-    message: str
-
-class BadParamError(SdkError): ...
-class BadMapError(SdkError): ...
-class BusyError(SdkError): ...
-class FlashError(SdkError): ...
-class TooLongError(SdkError): ...
-class NotArmedError(SdkError): ...
-class SyncStateError(SdkError): ...
-class NoResourceError(SdkError): ...
-class NotRunningError(SdkError): ...
-class UnknownCmdError(SdkError): ...
-class LineTooLongError(SdkError): ...
-class BadCommandError(SdkError): ...
-class TransportNotSupportedError(SdkError): ...
-class UnknownDeviceError(SdkError): ...
-class ConnectionError(SdkError): ...
-class ParseError(SdkError): ...
-class InvalidArgumentError(SdkError): ...
-class TimeoutError(SdkError): ...
-class NoDeviceError(SdkError): ...
-class MultipleDevicesError(SdkError): ...
-class DisconnectedError(SdkError): ...
-class UnsupportedFirmwareError(SdkError): ...
-```
-
-**C#:**
-```csharp
-public class SdkException : Exception {
-    public ErrorCode Code { get; }
-}
-
-public enum ErrorCode {
-    BadParam { function: Option<String> },   // `ERR BAD_PARAM [fn=<id>]`
-    BadMap { word: Option<String>, details: Vec<ErrorDetail> },
-    Busy { function: Option<String>, free: Option<u32> }, // `ERR BUSY [fn=<id>] [free=<n>]`
-    Flash,
-    TooLong,
-    NotArmed,
-    SyncState,
-    NoResource,
-    NotRunning,
-    UnknownCmd,
-    LineTooLong,
-    BadCommand,
-    TransportNotSupported,
-    UnknownDevice,
-    Connection,
-    Io,
-    Parse,
-    InvalidArgument,
-    Timeout,
-    NoDevice,
-    MultipleDevices,
-    Disconnected,
-    UnsupportedFirmware,
-}
-```
+**C#:** `SdkException` carries `Code` of the enum `ErrorCode`, whose members
+are the cross-language names of the table below (`BadParam`, `BadMap`, `Busy`,
+..., `BusTimeout`, `Internal`, `UnknownDevice`, `SafetyMismatch`, ...); the
+errors that carry data are subclasses (`ExclusiveException`,
+`OwnedByFnException`, `NakException`, `BusStuckException`).
 
 ### Error Code Mapping
 
@@ -1116,14 +1117,15 @@ The SDK parses `ERR <name>` responses and maps them 1:1:
 
 | ERR response | Error variant |
 |---|---|
-| `ERR BAD_PARAM` | BadParam |
-| `ERR BAD_MAP` | BadMap |
-| `ERR BUSY` | Busy |
+| `ERR BAD_PARAM [fn=<id>]` | BadParam |
+| `ERR BAD_MAP [<word>]`, `ERR BAD_MAP count=<N>` | BadMap (reason word, or the continuation lines `pin=<n> owner=<..>`) |
+| `ERR BUSY [fn=<id>] [free=<n>]` | Busy |
 | `ERR FLASH` | Flash |
 | `ERR TOO_LONG` | TooLong |
 | `ERR NOT_ARMED` | NotArmed |
 | `ERR SYNC_STATE` | SyncState |
-| `ERR NO_RESOURCE` | NoResource |
+| `ERR SYNC_START_PAST` | SyncStartPast |
+| `ERR NO_RESOURCE`, `ERR NO_RESOURCE count=<N>` | NoResource (with the continuation lines) |
 | `ERR NOT_RUNNING` | NotRunning |
 | `ERR UNKNOWN_CMD` | UnknownCmd |
 | `ERR LINE_TOO_LONG` | LineTooLong |
@@ -1131,14 +1133,21 @@ The SDK parses `ERR <name>` responses and maps them 1:1:
 | `ERR TRANSPORT_NOT_SUPPORTED` | TransportNotSupported |
 | `ERR FAILSAFE` | Failsafe |
 | `ERR EXCLUSIVE group=<i> mask=0x%08x` | Exclusive { group: u8, mask: u32 } |
+| `ERR OUT_OF_RANGE` | OutOfRange |
+| `ERR OWNED_BY_FN owner=fn.<id>` | OwnedByFn { owner } |
+| `ERR NAK at=<addr\|addr_r\|data<i>>` | Nak { at } |
+| `ERR TIMEOUT` | BusTimeout (not the host-side `Timeout`) |
+| `ERR ARB_LOST` | ArbLost |
+| `ERR BUS_STUCK lines=<sda\|scl\|sda_scl>` | BusStuck { lines } |
+| `ERR INTERNAL` | Internal |
 | Anything else | UnknownDevice(raw name) |
 
-The first token after `ERR` is the error name; further `key=value` tokens are
-data and **never make the line unparseable**. `Exclusive` reads `group=` (the
-0-based index of the first violating group) and `mask=` (decimal or `0x` hex,
-any token order, unknown extra tokens ignored); an `ERR EXCLUSIVE` line without
-both is a protocol violation and is reported as `Parse`, not with default
-values. Data tokens after any other known name are ignored.
+The first token after `ERR` is the error name; further tokens are data and
+**never make the line unparseable**. `Exclusive` reads `group=` (the 0-based
+index of the first violating group) and `mask=` (decimal or `0x` hex, any token
+order, unknown extra tokens ignored); an `ERR EXCLUSIVE` line without both is a
+protocol violation and is reported as `Parse`, not with default values. Data
+tokens after a name that defines none are ignored.
 
 The names above are the cross-language vocabulary. **Rust folds two of them**:
 `UNKNOWN_CMD` and `BAD_CMD` both become `BadCommand`, and `LINE_TOO_LONG` becomes
@@ -1148,9 +1157,8 @@ Python, `ErrorCode.UnknownCmd` / `LineTooLong` / `BadCommand` in TypeScript and 
 Callers that must behave the same in every language match on the wire name
 (`ERR UNKNOWN_CMD`), not on the variant.
 
-There is no `SYNC_TIMEOUT` error: a slave that sees no sync edge returns to
-idle without reporting an error. (Rust still carries a `SyncTimeout` variant that
-the device never produces.)
+There is no `SYNC_TIMEOUT` error: a slave that sees no sync pulse goes through
+`holdover` to `unsynced` without reporting an error (`sync status`).
 
 ### SDK-Specific Errors
 
@@ -1159,12 +1167,12 @@ the device never produces.)
 | Connection | Serial port open/close failure |
 | Io | Read/write error on the serial port |
 | Parse | Response does not match the expected format (including unknown keys and wrong counted-line counts) |
-| InvalidArgument | Host-side validation failed before anything was sent (mask outside `VALID_DIO_MASK`, `PinMap::validate()` violation, `hold_ticks` 0, `ts_get` max outside 1-85, ns not a multiple of 200, line over 256 bytes, ...) |
+| InvalidArgument | Host-side validation failed before anything was sent (mask outside `VALID_DIO_MASK`, `PinMap::validate()` violation, `hold_ticks` 0, `ts_get` max outside 1-63, ns not a multiple of 200, line over 256 bytes, ...) |
 | Timeout | No response received within the timeout period |
 | NoDevice | No Tcapi-DIO device found during discovery |
 | MultipleDevices | Multiple devices found but no selector specified |
 | Disconnected | Device went away mid-session (unplug, reader thread exit), or resynchronisation failed |
-| UnsupportedFirmware | `version` reported a `proto` other than 2 ("unsupported protocol"). Never parsed leniently |
+| UnsupportedFirmware | `version` reported a `proto` other than 2 ("unsupported protocol"). Never parsed leniently. A firmware of an older wire with `proto=2` is stopped by the strict parsers (`Parse`: a missing `tick_hz`, an unknown key, a `map get` version other than `v=3`) |
 | SafetyMismatch | The `safety` / `excl get` read-back after `apply_safety` differs from the applied file (the message lists the differences) |
 
 ## 5. Event Model
@@ -1208,17 +1216,17 @@ other SDKs write the same class with the same words.
 ### Rust
 
 ```rust
-use std::sync::mpsc;
-
 impl Connection {
     /// Attach a push event subscriber on the existing reader thread.
-    /// Returns a receiver that yields events as they arrive (including
-    /// while commands are in flight). The first subscriber sends
-    /// `subscribe on`; once the last receiver is dropped, `subscribe off`
-    /// is sent before the next operation (the drop is noticed when the
-    /// reader next fails to deliver an event, so the switch-off is lazy).
-    /// No async runtime dependency.
-    pub fn subscribe_events(&mut self) -> Result<mpsc::Receiver<PushEvent>>
+    /// Returns an `EventReceiver` that derefs to `std::sync::mpsc::Receiver`
+    /// (`recv`, `recv_timeout`, `try_recv`, `iter`) and yields events as they
+    /// arrive (including while commands are in flight). The first
+    /// subscriber sends `subscribe on`; once the last receiver is dropped,
+    /// `subscribe off` is sent before the next operation. Each subscriber
+    /// has a bounded queue (`EVENT_QUEUE_CAPACITY`); a subscriber that
+    /// does not keep up gets `Loss(StreamLoss::Overflow)` and no event is
+    /// dropped silently. No async runtime dependency.
+    pub fn subscribe_events(&mut self) -> Result<EventReceiver>
 }
 
 pub enum PushEvent {
@@ -1246,25 +1254,40 @@ pub enum PushEvent {
 ### TypeScript
 
 ```typescript
-import { EventEmitter } from "events";
-
 interface ConnectionEvents {
-    "input-change": (event: InputChangeEvent) => void;
-    "pattern-done": (event: PatternDoneEvent) => void;
-    "pattern-timeout": (event: PatternTimeoutEvent) => void;
+    events: [EventBlock];               // `! TS` block of input changes
+    loss: [StreamLoss];
+    "pattern-done": [{ loops: number }];
+    "pattern-timeout": [{ loops: number }];
+    failsafe: [{ cause: "wdog" | "usb" }];
+    "shift-samples": [ShiftBlock];      // `! TS` block of shift samples
+    "shift-change": [ShiftChange];
+    "clk-done": [{ function: string }];
+    "servo-done": [{ function: string }];
+    "seq-done": [SeqDone];
+    "uart-rx": [UartRx];
+    "uart-tx-done": [{ function: string }];
+    "burst-data": [BurstBlock];
+    "burst-done": [BurstDone];
+    error: [SdkError];                  // a failed subscription change
 }
 
-class Connection extends EventEmitter<ConnectionEvents> {
-    // Events are emitted automatically when push lines arrive.
-    // The device subscription follows the listener count of
-    // "input-change" (0 -> 1: subscribe on, 1 -> 0: subscribe off).
+class Connection {
+    on<K extends keyof ConnectionEvents>(event: K, listener: (...args: ConnectionEvents[K]) => void): this
+    off<K extends keyof ConnectionEvents>(event: K, listener: (...args: ConnectionEvents[K]) => void): this
+    // One callback for every event, typed as a `PushEvent` union (`type: "events" | "loss" | ...`).
+    subscribeEvents(listener: (event: PushEvent) => void): Promise<Unsubscribe>
 }
 
 // Usage:
-connection.on("input-change", (event) => {
-    console.log(`Input: 0x${event.inputs.toString(16)}`);
+connection.on("events", (block) => {
+    for (const e of block.events) console.log(`Input: 0x${e.inputs.toString(16)} at tick ${e.ticks}`);
 });
 ```
+
+The device subscription follows the number of subscribers (listeners of
+`"events"` plus `subscribeEvents()` callers): 0 to 1 sends `subscribe on`, 1 to
+0 sends `subscribe off`.
 
 ### Python
 
@@ -1280,20 +1303,12 @@ class EventSubscription:
     def close(self) -> None: ...   # the last one to close sends `subscribe off`
     # context manager: `with conn.subscribe_events() as events: ...`
 
-@dataclass
-class InputChangeEvent:
-    inputs: int
-    t_us: int
-
-@dataclass
-class PatternDoneEvent:
-    loops: int
-
-@dataclass
-class PatternTimeoutEvent:
-    loops: int
-
-PushEvent = InputChangeEvent | PatternDoneEvent | PatternTimeoutEvent
+PushEvent = (
+    EventBlock | SeqGapLoss | CorruptLoss | OverflowLoss
+    | PatternDoneEvent | PatternTimeoutEvent | FailsafeEvent
+    | ShiftBlock | ShiftChange | ClkDoneEvent | ServoDoneEvent
+    | SeqDone | UartRx | UartTxDoneEvent | BurstBlock | BurstDone
+)
 ```
 
 ### C#
@@ -1304,14 +1319,15 @@ public class Connection : IDisposable {
 }
 
 public abstract record PushEvent;
-public record InputChangeEvent(uint Inputs, ulong TUs) : PushEvent;
-public record PatternDoneEvent(ushort Loops) : PushEvent;
-public record PatternTimeoutEvent(ushort Loops) : PushEvent;
+// EventBlock, ShiftBlock, ShiftChange, SeqDone, UartRx, UartTxDoneEvent,
+// ClkDoneEvent, ServoDoneEvent, BurstBlock, BurstDone, PatternDoneEvent,
+// PatternTimeoutEvent, FailsafeEvent, and the losses
+// (SeqGapLoss, CorruptLoss, OverflowLoss : StreamLoss) are PushEvent records.
 
 // Usage:
 connection.Events
-    .OfType<InputChangeEvent>()
-    .Subscribe(e => Console.WriteLine($"Input: 0x{e.Inputs:X}"));
+    .OfType<EventBlock>()
+    .Subscribe(b => { foreach (var e in b.Events) Console.WriteLine($"Input: 0x{e.Inputs:X} at tick {e.Ticks}"); });
 ```
 
 An unrecognised event line is logged as an error and dropped in every
@@ -1342,21 +1358,18 @@ ensures that:
    `"inputs": 5` (not `"inputs": "0x05"`).
 
 5. **Boolean flags**: Standard JSON booleans.
-   `"sync_active": true`
+   `"overflow": false`
 
 ### Example JSON Output
 
-A `ts get` result (the four events are the golden transcript of timestamps
-taken while the sync clock runs and after `sync stop`; the nanosecond value is
-not part of the type):
+A `ts get` result (the two events are the golden transcript of two rising
+edges recorded before any sync; the nanosecond value is not part of the type):
 
 ```json
 {
     "events": [
-        { "inputs": 1, "raw_count": 2,   "raw_phase": 12, "sync_active": true },
-        { "inputs": 0, "raw_count": 3,   "raw_phase": 24, "sync_active": true },
-        { "inputs": 1, "raw_count": 4,   "raw_phase": 0,  "sync_active": true },
-        { "inputs": 0, "raw_count": 107, "raw_phase": 0,  "sync_active": false }
+        { "inputs": 1, "ticks": 150000, "kind": "local" },
+        { "inputs": 1, "ticks": 225000, "kind": "local" }
     ],
     "overflow": false
 }
@@ -1366,27 +1379,29 @@ The corresponding wire response:
 
 ```
 > ts get 10
-< OK count=4 overflow=0
-<   in=0x00000001 c=2 p=12 s=1
-<   in=0x00000000 c=3 p=24 s=1
-<   in=0x00000001 c=4 p=0 s=1
-<   in=0x00000000 c=107 p=0 s=0
+< OK count=2 overflow=0
+<   in=0x00000001 t=150000 k=0
+<   in=0x00000001 t=225000 k=0
 ```
 
-With `ts_res_ns = 40`, `ns()` of the first event is `2 * 1000 + 12 * 40 = 2480`.
+With `tick_hz = 150000000`, the first event is at `150000 * 1e9 / 150000000 =
+1000000` ns (1 ms).
 
-A `map get` result:
+A `map get` result (`MapView`: the digital I/O masks and the instance count):
 
 ```json
 {
-    "flags": 0,
-    "direction": 15,
-    "pull_up": 240,
-    "pull_down": 209714944,
-    "out_default": 5,
-    "out_polarity": 8,
-    "in_polarity": 256,
-    "edge": 209715184
+    "pins": {
+        "flags": 0,
+        "direction": 15,
+        "pull_up": 240,
+        "pull_down": 209714944,
+        "out_default": 5,
+        "out_polarity": 8,
+        "in_polarity": 256,
+        "edge": 209715184
+    },
+    "fn_count": 0
 }
 ```
 
@@ -1394,74 +1409,46 @@ for the wire response:
 
 ```
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
 ```
 
-## 7. Reconcile API
+## 7. Time and Event Blocks
 
-The reconcile engine is part of the SDK, not just the CLI. Any application
-can use it.
+The device does the time work, so the SDK has none to add. There is no
+count/phase pair to join, no 32-bit wrap to extend and no straddle to repair:
+every timestamp is one 64-bit tick count with its time kind
+(`TimestampEvent`, `InputEvent`), and while synchronised the device has already
+converted it to the master's time base (`TimeKind::Global`). Times of several
+devices compare directly. Converting to nanoseconds is the caller's one step,
+with `Capabilities.tick_hz` as the parameter (`protocol-reference.md`
+section 8).
 
-The Rust signatures below are normative (ported from `tcapi-cli` together
-with its test vectors); other languages mirror them with idiomatic naming
-and container types. All SDKs must produce identical results for the
-shared test vectors.
-
-The phase resolution is an **argument** (`ts_res_ns`, from
-`Capabilities.ts_res_ns`) of every function that converts phase to
-nanoseconds. No SDK defines a phase-step constant.
+What the SDK does with the event stream (`stream` module, normative for every
+language, with the golden transcripts as test vectors):
 
 ```rust
-/// Generate 3 candidate timestamps for a (count, phase) pair:
-/// [as-is, count-1, count+1].
-pub fn candidates(count: u32, phase: u8, ts_res_ns: u32) -> [i64; 3]
+/// Decode one `! TS <base64>` payload: an input block (version 1) or a shift
+/// sample block (version 2).
+pub fn decode_ts_payload(base64: &str) -> Result<TsBlock>
+pub fn decode_block(bytes: &[u8]) -> Result<Option<EventBlock>>
+pub fn decode_shift_block(bytes: &[u8]) -> Result<ShiftBlock>
 
-/// Naive (uncorrected) ns value: count * 1000 + phase * ts_res_ns.
-pub fn as_is_ns(count: u32, phase: u8, ts_res_ns: u32) -> i64
-
-/// Given K events from the same physical time, find the combination
-/// of candidates that minimizes total pairwise |diff|.
-/// Returns K reconciled timestamps in nanoseconds.
-/// K=1 and K>8 return as-is values; ties prefer as-is.
-pub fn reconcile(events: &[(u32, u8)], ts_res_ns: u32) -> Vec<i64>
-
-/// One timestamp event tagged with its origin (device x channel).
-pub struct SourceEvent {
-    pub device: String,      // UID, or "local" for single-device use
-    pub channel: String,     // pin label, e.g. "GP26 (ch23)"
-    pub inputs: u32,         // logical levels, physical GP bits
-    pub raw_count: u32,
-    pub raw_phase: u8,
-    pub sync_active: bool,
-}
-
-/// A group of events attributed to the same physical instant.
-pub struct ReconcileGroup {
-    pub approx_count: u32,
-    pub events: Vec<SourceEvent>,
-    pub reconciled_ns: Vec<i64>,
-    pub reconciled: bool,        // false when no correction was possible
-    pub warning: Option<String>, // why correction was skipped
-}
-
-/// Group events by raw_count proximity (gap >= 2 starts a new group)
-/// and reconcile within each group. Groups with mixed sync_active, or
-/// sync_active=0 across different devices, or K>8 are left as-is with
-/// a warning.
-pub fn group_events(events: &[SourceEvent], ts_res_ns: u32) -> Vec<ReconcileGroup>
-
-/// Per-source-pair diff statistics across all groups (mean, stdev,
-/// max |diff|, % within 500ns).
-pub fn pair_stats(groups: &[ReconcileGroup]) -> Vec<PairStats>
-
-/// Extend wrapping u32 raw counts to u64 (one instance per device per
-/// count source).
-pub struct CountExtender;
-impl CountExtender {
+/// Detects missing blocks from the block numbers (`seq`).
+pub struct StreamMonitor;
+impl StreamMonitor {
     pub fn new() -> Self
-    pub fn extend(&mut self, raw: u32) -> u64
+    pub fn observe(&mut self, block: &EventBlock) -> Option<StreamLoss>
+    pub fn observe_shift(&mut self, block: &ShiftBlock) -> Option<StreamLoss>
+    pub fn observe_corrupt(&mut self, base64: &str, reason: &str) -> StreamLoss
 }
 ```
+
+A block is rebuilt from its reference time (`time0`, `time_kind0`, `pins0`)
+and the per-event differences; the `lost` count and the `STALL` flag of a block
+are the device's own report (`EventBlock::lost`, `EventBlock::stall`), and a gap
+in `seq`, an undecodable line or a full subscriber queue are the host's
+(`StreamLoss::SeqGap`, `Corrupt`, `Overflow`). Losses are reported in order
+ahead of the block that revealed them and never repaired.
 
 ## 8. Conformance
 

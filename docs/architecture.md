@@ -4,8 +4,10 @@
 
 Tcapi Tools is a monorepo providing multi-language SDKs and a GUI application
 for **Tcapi-DIO**, an RP2350-based high-speed digital I/O unit. Tcapi-DIO
-offers 25 DIO channels (ch0-ch24 on GP0-GP22, GP26 and GP27) with 40 ns
-timestamp resolution, output pattern generation (200 ns tick), and
+offers 25 DIO channels (ch0-ch24 on GP0-GP22, GP26 and GP27) with 64-bit
+timestamps in device ticks (one tick is 1/150 MHz at the default clock),
+output pattern generation (200 ns tick), pin-map function instances (PWM,
+servo, clock output, shift register) and virtual SPI / I2C / UART buses, and
 multi-device clock synchronization over a single USB connection.
 
 The system speaks one protocol version, **proto=2**, defined in
@@ -94,21 +96,28 @@ responses here and routed to Layer 4. The transport layer is protocol-agnostic
 
 Maps typed API calls to text commands and parses response strings into typed
 results. For example, `connection.caps()` sends `caps\r\n`, receives
-`OK dio=25 out=0 in=25 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003`,
+`OK dio=25 out=0 in=25 tick_hz=150000000 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x000001ff evbuf=16384 warp_max=1500000000`,
 and returns a `Capabilities` struct. This layer also translates `ERR <NAME>`
 responses into typed error values. Unknown keys, unknown error names and
 out-of-range values are errors, never defaults.
 
-Two commands produce counted multi-line responses: `ts get` returns
-`OK count=N overflow=<0|1>` followed by N event lines, and `help` returns
-`OK count=N` followed by N lines. `sync count` is a single line
-(`OK clocks=<n>`). The transport handles counted reads for these cases.
+Several commands produce counted multi-line responses: `ts get` returns
+`OK count=N overflow=<0|1>` followed by N event lines, `map commit` returns
+`OK count=N` with one line per function instance, and `help`, `map usage`,
+`caps fn`, `excl get` and `shift read` follow the same form; `sync status` is a
+single line. The transport handles counted reads for these cases.
 
 ### Layer 4 -- Events
 
-Manages asynchronous push events from the device. There are exactly three:
-`! INPUT in=... t=...`, `! PATTERN_DONE loops=...` and
-`! PATTERN_TIMEOUT loops=...`. Unknown event lines are logged as errors and
+Manages asynchronous push events from the device. There are exactly twelve
+kinds: `! TS <base64>` (blocks of input changes, or of shift-register
+samples), `! BD <base64>`, `! BURST_DONE`, `! PATTERN_DONE`,
+`! PATTERN_TIMEOUT`, `! FAILSAFE`, `! SEQ_DONE`, `! SERVO_DONE`,
+`! CLK_DONE`, `! SHIFT_CHANGE`, `! UART_RX` and `! UART_TX_DONE`
+(`protocol-reference.md` section 7). The layer decodes `! TS` and `! BD`
+blocks and hands every event to the application as a typed value; a gap in
+the block numbers or a block that cannot be decoded is delivered as a loss
+notice ahead of the next block. Unknown event lines are logged as errors and
 discarded. The SDK owns the device `subscribe` state: it is switched on when
 the first subscriber attaches and off when the last one leaves. The
 implementation is language-specific:
@@ -125,18 +134,24 @@ implementation is language-specific:
 The SDK also implements host-side computations that the protocol leaves to the
 host:
 
-- **32-to-64-bit count extension**: `raw_count` is u32 and wraps after
-  ~71.6 minutes. The SDK tracks the high bits and extends to u64.
-- **Nanosecond calculation**:
-  `timestamp_ns = raw_count * 1000 + raw_phase * ts_res_ns`, where
-  `ts_res_ns` is read from `caps` (40). It is a parameter, never a constant.
-- **Reconcile (straddle correction)**: When DMA captures cross a microsecond
-  boundary, the SDK generates candidate timestamps and selects the
-  combination that minimizes pairwise differences across channels/devices.
-  It takes `ts_res_ns` as an argument.
+- **Time in ticks**: `ts get` rows and `! TS` events carry a 64-bit time in
+  device ticks and a time kind (local, global, holdover). The SDKs return the
+  tick count as is; a nanosecond value is `ticks / tick_hz * 1e9` with
+  `tick_hz` read from `caps` (a parameter, never a constant), computed by the
+  caller with integer arithmetic wide enough for the product. There is no count
+  extension and no correction step on the host: the device sends one
+  self-consistent 64-bit time and, while synchronised, already converts it to
+  the master's time base.
+- **Event block decoding and loss**: the SDK rebuilds the times and pin
+  states of a `! TS` block from its reference and differences, and detects
+  missing blocks from the block number (`seq`); see
+  `protocol-reference.md` section 8.
 - **Pattern tick conversion**: pattern hold times are ticks of 200 ns
-  (`caps.tick_ns`); a nanosecond value is converted only when it is an exact
-  multiple, otherwise it is an error.
+  (`caps.pattern_tick_hz` = 5000000); a nanosecond value is converted only
+  when it is an exact multiple, otherwise it is an error.
+- **Map draft rows**: the pin map is applied as `map stage` rows (at most 256
+  bytes each), `map check` and `map commit`; the SDK splits a draft into rows
+  and sends them in that order.
 - **TOML configuration**: `map.toml` / `pattern.toml` parsing lives in the Rust
   SDK (`tcapi-sdk` `config`) only; the CLI, the GUI backend and the VS Code
   extension (through its native layer) reuse it.
@@ -197,7 +212,9 @@ tcapi-tools/
 │   │   ├── Cargo.toml      # tcapi-sdk crate
 │   │   └── src/
 │   │       ├── lib.rs
-│   │       ├── types.rs    # All shared types (DeviceInfo, Capabilities, etc.)
+│   │       ├── types.rs    # Shared types (DeviceInfo, Capabilities, etc.)
+│   │       ├── instance.rs # Function instances (PWM, servo, clock, shift register)
+│   │       ├── bus.rs      # Virtual SPI / I2C / UART buses
 │   │       └── error.rs    # SdkError enum with typed device error codes
 │   │
 │   ├── typescript/         # TypeScript SDK (@alphaelements/tcapi-sdk)
@@ -233,7 +250,7 @@ tcapi-tools/
 │
 ├── docs/
 │   ├── architecture.md     # This document
-│   ├── protocol-reference.md   # proto=2 text protocol
+│   ├── protocol-reference.md   # proto=2 text protocol (main wire)
 │   ├── sdk-api-design.md
 │   ├── config-files.md     # map.toml (schema v3) / pattern.toml / safety.toml (schema v2)
 │   ├── fixtures/           # TOML conformance fixtures
