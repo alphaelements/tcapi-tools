@@ -23,7 +23,7 @@ pub mod discovery;
 pub mod error;
 pub mod heartbeat;
 pub mod protocol;
-pub mod reconcile;
+pub mod stream;
 pub mod transport;
 pub mod types;
 
@@ -34,15 +34,17 @@ mod testutil;
 
 pub use connection::Connection;
 pub use discovery::{discover, discover_detailed, enumerate_ports, Discovery, ProbeFailure};
-pub use error::{Result, SdkError};
+pub use error::{ErrorDetail, NakAt, Result, SdkError, StuckLines};
 pub use heartbeat::{heartbeat_period, Heartbeat};
 pub use protocol::TS_GET_MAX;
-pub use transport::{TrafficDirection, TrafficHook};
+pub use transport::{TrafficDirection, TrafficHook, EVENT_QUEUE_CAPACITY};
 pub use types::{
     ch_to_gp, check_dio_mask, gp_to_ch, hold_ticks_from_ns, pin_label, Capabilities, DeviceInfo,
-    EdgeMode, FailsafeCause, Feature, IoState, Pads, PatternMode, PatternState, PatternStatus,
-    PatternStep, PinMap, PushEvent, ResetCause, ResetInfo, SafetyConfig, SafetyState, SyncRole,
-    SyncState, TimestampEvent, TimestampResult, TsStatus, VersionInfo, DIO_CHANNELS, FEAT_EXCL,
-    FEAT_OUTRESET, FEAT_PADS, FEAT_RESET, FEAT_RSTINFO, FEAT_SYNC, FEAT_USBSAFE, FEAT_WDOG,
-    MAX_EXCLUSIVE_GROUPS, PATTERN_TICK_NS, PROTO_VERSION, VALID_DIO_MASK, WDOG_MAX_MS, WDOG_MIN_MS,
+    EdgeMode, EventBlock, FailsafeCause, Feature, InputEvent, IoState, MapView, Pads, PatternMode,
+    PatternState, PatternStatus, PatternStep, PinMap, PushEvent, ResetCause, ResetInfo,
+    SafetyConfig, SafetyState, StartDropReason, StreamLoss, SyncServo, SyncStart, SyncStatus,
+    TimeKind, TimestampEvent, TimestampResult, TsStatus, VersionInfo, DIO_CHANNELS, FEAT_EXCL,
+    FEAT_OUTRESET, FEAT_PADS, FEAT_RESET, FEAT_RSTINFO, FEAT_START_AT, FEAT_SYNC, FEAT_USBSAFE,
+    FEAT_WDOG, MAX_EXCLUSIVE_GROUPS, PATTERN_TICK_NS, PROTO_VERSION, VALID_DIO_MASK, WDOG_MAX_MS,
+    WDOG_MIN_MS,
 };

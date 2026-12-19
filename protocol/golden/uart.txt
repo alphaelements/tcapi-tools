@@ -1,0 +1,500 @@
+# proto=2
+# generated_by=hand
+# fw_commit=484f3af42834
+
+# UART controller of a function instance of kind `uart` (VBUS-006, docs/30-usb-protocol.md
+# section 13.5): `uart caps`, `uart cfg`, `uart send`, `uart rx` and the events `! UART_RX` and
+# `! UART_TX_DONE`. Written together with the firmware (vbus-fw-uart) and replayed against it.
+#
+# The instance `u0` comes from the map (`map stage` / `map commit`): TX GP9, RX GP10 (either pin may
+# be left out). `uart cfg <id> [baud=<n>] [format=8n1]` replaces the whole configuration (a key
+# left out takes its default: 115200 baud, 8N1) and starts the instance; it answers the baud rate
+# the divider really gives (`baud=`, the divider is the one closest to the request, so it may be a
+# little above or below) and the error in parts per million. A baud rate outside 300..1000000 and
+# a frame format other than 8N1 are `ERR OUT_OF_RANGE`; a key or value that is no part of the
+# grammar is `ERR BAD_PARAM`.
+# `uart send <id> tx=<hex>` queues the bytes (`queued=<n>`) and the instance sends them one frame
+# after the other; `! UART_TX_DONE fn=<id>` tells, once, that the last stop bit is out.
+# `uart rx <id> on|off` turns the push of received bytes on or off. While on, every poll that
+# finds something pushes `! UART_RX fn=<id> len=<n> [data=<hex>] lost=<n> framing=<n>
+# [err=FRAMING]`: at most 32 bytes per line, `lost` the bytes the hardware could not keep and
+# `framing` the frames whose stop bit was low (such a frame delivers no byte) since the previous
+# line, `err=FRAMING` whenever `framing` is not 0.
+#
+# The harness gives the simulator's peers with `~ uart_rx` (frames the peer sends to an RX pin,
+# good ones from `data=` or `pattern=<n>` and `bad=<n>` ones with a low stop bit), `~ uart_peer`
+# (the baud rate the peer sends at; a rate more than 5 % off the device's is not understood and
+# every frame of it is a framing error) and reads the wires with `~ expect_uart` (`sent=` the bytes
+# whose stop bit is out, `tx_idle=1` the TX pad is driven High, `rx_running=`, `baud=`,
+# `safe_states=`) (protocol/golden/README.md). A frame is received when its stop bit has been.
+# The hardware keeps the last 256 received bytes between two polls (a DMA ring drains the receiver);
+# a byte beyond that overwrites the oldest unread one, which is lost and counted.
+
+# --- uart_caps_states_the_limits ---
+# SPEC-P3-UART-001, -004, -005: the range, the one format and the sizes the controller enforces.
+> uart caps
+< OK baud_min=300 baud_max=1000000 baud_default=115200 format=8n1 send_max=256 rx_event_max=32 rx_ring=256
+> UART CAPS
+< OK baud_min=300 baud_max=1000000 baud_default=115200 format=8n1 send_max=256 rx_event_max=32 rx_ring=256
+> uart caps now
+< ERR BAD_PARAM
+
+# --- uart_cfg_answers_the_actual_baud ---
+# SPEC-P3-UART-001 AC1: the answer is the baud rate the divider really gives and its error.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=115200
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+~ expect_uart pin=9 baud=115199 tx_idle=1
+> uart cfg u0 baud=9600
+< OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=1
+> uart cfg u0
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+> uart cfg u0 baud=1000000 format=8N1
+< OK baud=1000000 error_ppm=0 format=8n1 tx=1 rx=1
+> uart cfg u0 baud=0x2580
+< OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=1
+> uart cfg u0 baud=57600
+< OK baud=57600 error_ppm=4 format=8n1 tx=1 rx=1
+
+# --- uart_cfg_baud_range_edges ---
+# SPEC-P3-UART-001 AC1/AC2: 300 and 1,000,000 are in, one either side is out; a refused request keeps
+# the setting that was running.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=300
+< OK baud=300 error_ppm=0 format=8n1 tx=1 rx=1
+> uart cfg u0 baud=299
+< ERR OUT_OF_RANGE
+> uart cfg u0 baud=0
+< ERR OUT_OF_RANGE
+> uart cfg u0 baud=1000001
+< ERR OUT_OF_RANGE
+> uart cfg u0 baud=4294967295
+< ERR OUT_OF_RANGE
+> uart cfg u0 baud=4294967296
+< ERR OUT_OF_RANGE
+~ expect_uart pin=9 baud=300
+> uart cfg u0 baud=fast
+< ERR BAD_PARAM
+> uart cfg u0 baud=-1
+< ERR BAD_PARAM
+> uart cfg u0 baud=
+< ERR BAD_PARAM
+> uart cfg u0 baud=1000000
+< OK baud=1000000 error_ppm=0 format=8n1 tx=1 rx=1
+
+# --- uart_format_is_8n1_only ---
+# SPEC-P3-UART-004: 8 data bits, no parity, one stop bit; any other format is out of range, a word that
+# is no format at all is a bad parameter.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 format=8n1
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+> uart cfg u0 format=7e1
+< ERR OUT_OF_RANGE
+> uart cfg u0 format=8n2
+< ERR OUT_OF_RANGE
+> uart cfg u0 format=8o1
+< ERR OUT_OF_RANGE
+> uart cfg u0 format=xyz
+< ERR BAD_PARAM
+> uart cfg u0 parity=none
+< ERR BAD_PARAM
+> uart cfg u0 baud=9600 baud=9600
+< ERR BAD_PARAM
+> uart cfg u9
+< ERR BAD_PARAM fn=u9
+
+# --- uart_send_queues_the_bytes_and_tells_when_they_are_out ---
+# SPEC-P3-UART-002 AC1/AC2: 8N1 frames, one after the other, and one completion notice.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=115200
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+> uart send u0 tx=48656c6c6f
+< OK queued=5
+~ expect_uart pin=9 tx_idle=0 sent=
+~ advance us=1000
+< ! UART_TX_DONE fn=u0
+~ expect_uart pin=9 tx_idle=1 sent=48656c6c6f
+> uart send u0 tx=00ff
+< OK queued=2
+~ advance us=1000
+< ! UART_TX_DONE fn=u0
+~ expect_uart pin=9 sent=00ff
+
+# --- uart_send_at_a_slow_baud_completes_late ---
+# SPEC-P3-UART-002 AC2: the notice comes when the last stop bit is out, not when the bytes were
+# queued (300 baud: a frame is 33.3 ms).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=300
+< OK baud=300 error_ppm=0 format=8n1 tx=1 rx=1
+> uart send u0 tx=4142
+< OK queued=2
+~ advance us=30000
+~ expect_uart pin=9 sent= tx_idle=0
+~ advance us=30000
+~ expect_uart pin=9 sent=41 tx_idle=0
+~ advance us=10000
+< ! UART_TX_DONE fn=u0
+~ expect_uart pin=9 sent=42 tx_idle=1
+
+# --- uart_cfg_while_a_send_is_going_out_is_busy ---
+# The machines are started again by a new configuration, which would cut a frame: refused until the
+# send is done.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=300
+< OK baud=300 error_ppm=0 format=8n1 tx=1 rx=1
+> uart send u0 tx=41
+< OK queued=1
+> uart cfg u0 baud=9600
+< ERR BUSY
+~ advance us=40000
+< ! UART_TX_DONE fn=u0
+> uart cfg u0 baud=9600
+< OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=1
+
+# --- uart_send_refusals ---
+# Nothing is put on the line for a request that is refused.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart send u0 tx=41
+< ERR NOT_RUNNING
+> uart cfg u0
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+> uart send u0 tx=
+< ERR BAD_PARAM
+> uart send u0 tx=abc
+< ERR BAD_PARAM
+> uart send u0 tx=zz
+< ERR BAD_PARAM
+> uart send u0
+< ERR BAD_PARAM
+> uart send u0 rx=1
+< ERR BAD_PARAM
+> uart send u9 tx=41
+< ERR BAD_PARAM fn=u9
+~ expect_uart pin=9 sent= tx_idle=1
+
+# --- uart_receive_pushes_the_bytes ---
+# SPEC-P3-UART-003 AC1: with receive on, what arrives is pushed without being asked for.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=115200
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+~ expect_uart pin=10 rx_running=0
+> uart rx u0 on
+< OK rx=on
+~ expect_uart pin=10 rx_running=1
+~ uart_rx pin=10 data=48656c6c6f
+~ advance us=1000
+< ! UART_RX fn=u0 len=5 data=48656c6c6f lost=0 framing=0
+~ uart_rx pin=10 data=00
+~ advance us=100
+< ! UART_RX fn=u0 len=1 data=00 lost=0 framing=0
+~ advance us=1000
+
+# --- uart_receive_is_silent_until_it_is_turned_on ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+~ uart_rx pin=10 data=41
+~ advance us=1000
+> uart rx u0 on
+< OK rx=on
+~ advance us=1000
+~ uart_rx pin=10 data=42
+~ advance us=1000
+< ! UART_RX fn=u0 len=1 data=42 lost=0 framing=0
+> uart rx u0 off
+< OK rx=off
+~ expect_uart pin=10 rx_running=0
+~ uart_rx pin=10 data=43
+~ advance us=1000
+
+# --- uart_receive_framing_error_is_told ---
+# SPEC-P3-UART-003 AC3: a frame whose stop bit is low delivers no byte; it is counted and told
+# with the data that came with it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=115200
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+> uart rx u0 on
+< OK rx=on
+~ uart_rx pin=10 data=41 bad=2
+~ advance us=1000
+< ! UART_RX fn=u0 len=1 data=41 lost=0 framing=2 err=FRAMING
+~ uart_rx pin=10 bad=1
+~ advance us=1000
+< ! UART_RX fn=u0 len=0 lost=0 framing=1 err=FRAMING
+~ uart_rx pin=10 data=42
+~ advance us=1000
+< ! UART_RX fn=u0 len=1 data=42 lost=0 framing=0
+
+# --- uart_a_peer_at_another_baud_rate_is_a_framing_error ---
+# SPEC-P3-UART-003 AC3: the receiver samples in the middle of the bits; a peer more than about 5 %
+# away from the baud rate the divider really gives is not understood and every frame of it is
+# framing. A peer 3 % off is understood.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=115200
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+> uart rx u0 on
+< OK rx=on
+~ uart_peer pin=10 baud=9600
+~ uart_rx pin=10 data=414243
+~ advance us=5000
+< ! UART_RX fn=u0 len=0 lost=0 framing=3 err=FRAMING
+~ uart_peer pin=10 baud=118600
+~ uart_rx pin=10 data=44
+~ advance us=1000
+< ! UART_RX fn=u0 len=1 data=44 lost=0 framing=0
+~ uart_peer pin=10 baud=default
+~ uart_rx pin=10 data=45
+~ advance us=1000
+< ! UART_RX fn=u0 len=1 data=45 lost=0 framing=0
+
+# --- uart_receive_burst_of_128_bytes_at_1_mbaud ---
+# DS-P3-UART-003-4: 128 bytes back to back at 1 Mbaud and one poll at the end: all arrive, in order,
+# with lost=0 (the ring holds 256).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=1000000
+< OK baud=1000000 error_ppm=0 format=8n1 tx=1 rx=1
+> uart rx u0 on
+< OK rx=on
+~ uart_rx pin=10 pattern=128
+~ advance us=2000
+< ! UART_RX fn=u0 len=32 data=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f lost=0 framing=0
+
+# --- uart_receive_overflow_is_counted ---
+# SPEC-P3-UART-003 AC2: 300 bytes arrive at 1 Mbaud before the next poll; the ring keeps the last 256
+# (the newest, the DMA overwrites the oldest) and the 44 overwritten are told with the first line.
+# Each line carries at most 32 bytes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=1000000
+< OK baud=1000000 error_ppm=0 format=8n1 tx=1 rx=1
+> uart rx u0 on
+< OK rx=on
+~ uart_rx pin=10 pattern=300
+~ advance us=4000
+< ! UART_RX fn=u0 len=32 data=2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b lost=44 framing=0
+< ! UART_RX fn=u0 len=32 data=4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaab lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=acadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacb lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=cccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaeb lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=ecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b lost=0 framing=0
+< ! UART_RX fn=u0 len=32 data=0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b lost=0 framing=0
+
+# --- uart_one_direction_only_is_an_instance ---
+# SPEC-P3-UART-005 AC2: a UART with only a TX pin sends and cannot receive, one with only an RX
+# pin receives and cannot send.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=9600
+< OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=0
+> uart rx u0 on
+< ERR BAD_PARAM
+> uart send u0 tx=41
+< OK queued=1
+~ advance us=2000
+< ! UART_TX_DONE fn=u0
+~ expect_uart pin=9 sent=41 rx_running=0
+
+# --- uart_receive_only_instance ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=9600
+< OK baud=9600 error_ppm=0 format=8n1 tx=0 rx=1
+> uart send u0 tx=41
+< ERR BAD_PARAM
+> uart rx u0 on
+< OK rx=on
+~ uart_rx pin=10 data=5a
+~ advance us=2000
+< ! UART_RX fn=u0 len=1 data=5a lost=0 framing=0
+
+# --- uart_outputs_reset_cuts_the_send_and_stops_the_push ---
+# SPEC-P3-UART-006 AC2: `outputs reset` leaves TX High (a frame in progress is cut off and its byte
+# never completes), stops the receive push and drops what was pending; the instance has to be
+# configured again.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=300
+< OK baud=300 error_ppm=0 format=8n1 tx=1 rx=1
+> uart rx u0 on
+< OK rx=on
+> uart send u0 tx=414243
+< OK queued=3
+~ advance us=40000
+> outputs reset
+< OK
+~ expect_uart pin=9 tx_idle=1 rx_running=0 safe_states=1
+~ uart_rx pin=10 data=5a
+~ advance us=200000
+~ expect_uart pin=9 sent=41
+> uart send u0 tx=41
+< ERR NOT_RUNNING
+> uart rx u0 on
+< ERR NOT_RUNNING
+> uart cfg u0 baud=9600
+< OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=1
+> uart send u0 tx=42
+< OK queued=1
+
+# --- uart_failsafe_idles_tx_high_and_stops_the_push ---
+# SPEC-P3-UART-006 AC1, VBUS-017 AC3: when the failsafe trips TX is High and the receive push stops;
+# while the latch is set every UART command but `uart caps` answers ERR FAILSAFE.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> uart cfg u0 baud=115200
+< OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1
+> uart rx u0 on
+< OK rx=on
+> wdog 100
+< OK
+~ uart_rx pin=10 data=41
+~ advance us=1000
+< ! UART_RX fn=u0 len=1 data=41 lost=0 framing=0
+~ advance us=99000
+< ! FAILSAFE cause=wdog
+~ expect_uart pin=9 tx_idle=1 rx_running=0 safe_states=1
+~ uart_rx pin=10 data=42
+~ advance us=1000
+> uart send u0 tx=41
+< ERR FAILSAFE
+> uart rx u0 on
+< ERR FAILSAFE
+> uart cfg u0
+< ERR FAILSAFE
+> uart caps
+< OK baud_min=300 baud_max=1000000 baud_default=115200 format=8n1 send_max=256 rx_event_max=32 rx_ring=256
+> failsafe clear
+< OK
+> uart send u0 tx=41
+< ERR NOT_RUNNING
+
+# --- uart_and_spi_share_a_map_and_uart_and_i2c_do_not ---
+# SPEC-P3-UART-005 AC1: the transmitter (4 words) and the receiver (9 words) are 13 words and two
+# machines; with SPI (11 words, one machine) they fill the 24 words of PIO2's slot to the word.
+# I2C (14 words) next to a UART is 27 and is refused as a resource shortage; nothing changes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map check
+< OK count=0
+> map commit
+< OK count=2
+<   fn=s0 state=added
+<   fn=u0 state=added
+
+# --- uart_and_i2c_do_not_share_a_map ---
+# SPEC-P3-UART-005 AC1 (docs/130-pio-budget.md section 12): 13 + 14 words do not fit the 24 of PIO2's
+# slot; the map is refused naming the instance that does not fit, and nothing changes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4;;[fn.u0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map check
+< ERR NO_RESOURCE count=1
+<   fn=u0 resource=engine need=2 have=1 reason=program_space
+> map commit
+< ERR NO_RESOURCE count=1
+<   fn=u0 resource=engine need=2 have=1 reason=program_space
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff

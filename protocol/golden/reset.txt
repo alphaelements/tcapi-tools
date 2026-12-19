@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=b3b07c8
+# fw_commit=484f3af42834
 
 # --- reset: acknowledges, the device then reboots and answers again ---
 > reset
@@ -15,20 +15,48 @@
 < OK pong=1
 
 # --- reset: RAM state returns to defaults ---
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > write 0xa 0xf
 < OK
 > reset
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 > state
 < OK in=0x00000000 out=0x00000000
 
 # --- reset: flash state (saved map, device number) survives ---
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > map save
 < OK
 > devnum 3
@@ -36,13 +64,27 @@
 > reset
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
 > info
 < OK uid=0000000000000000 devnum=3
 
 # --- reset: a running pattern is aborted, nothing is reported ---
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x1:5 0x0:10
 < OK total=2
 > pattern run loop 10
@@ -62,7 +104,7 @@
 > reset
 < OK
 > ts status
-< OK armed=0 pending=0 overflow=0
+< OK armed=0 pending=0 overflow=0 maxused=0
 > ts get 1
 < ERR NOT_ARMED
 
@@ -87,20 +129,21 @@
 
 # --- help: counted response, one line per command family ---
 > help
-< OK count=24
+< OK count=25
 <   version                                  Get firmware version
 <   caps                                     Get device capabilities
 <   info                                     Get device UID and number
 <   devnum <n>                               Set device number (0-254, 255=clear)
 <   ping <u32>                               Echo a number
-<   map get|set|save|default                 Pin map operations
+<   map get|save|default|stage|check|commit|usage  Pin map operations
 <   read                                     Read all inputs
 <   write <val> <mask>                       Set outputs
 <   state                                    Get inputs and outputs
 <   pattern add|run|stop|reset|status        Output pattern operations
 <   ts arm|disarm|get|status                 Timestamp operations
 <   subscribe on|off                         Input change events
-<   sync arm|master|start|stop|disarm|count  Multi-device clock sync
+<   sync arm|master|start|stop|disarm        Multi-device time sync
+<   sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time
 <   wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)
 <   safety                                   Get the safety state
 <   failsafe clear                           Release the failsafe latch
@@ -115,20 +158,21 @@
 
 # --- help: command name is case-insensitive and repeatable ---
 > HELP
-< OK count=24
+< OK count=25
 <   version                                  Get firmware version
 <   caps                                     Get device capabilities
 <   info                                     Get device UID and number
 <   devnum <n>                               Set device number (0-254, 255=clear)
 <   ping <u32>                               Echo a number
-<   map get|set|save|default                 Pin map operations
+<   map get|save|default|stage|check|commit|usage  Pin map operations
 <   read                                     Read all inputs
 <   write <val> <mask>                       Set outputs
 <   state                                    Get inputs and outputs
 <   pattern add|run|stop|reset|status        Output pattern operations
 <   ts arm|disarm|get|status                 Timestamp operations
 <   subscribe on|off                         Input change events
-<   sync arm|master|start|stop|disarm|count  Multi-device clock sync
+<   sync arm|master|start|stop|disarm        Multi-device time sync
+<   sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time
 <   wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)
 <   safety                                   Get the safety state
 <   failsafe clear                           Release the failsafe latch
@@ -141,20 +185,21 @@
 <   bootsel                                  Reboot into the USB bootloader
 <   help                                     Show this help
 > Help
-< OK count=24
+< OK count=25
 <   version                                  Get firmware version
 <   caps                                     Get device capabilities
 <   info                                     Get device UID and number
 <   devnum <n>                               Set device number (0-254, 255=clear)
 <   ping <u32>                               Echo a number
-<   map get|set|save|default                 Pin map operations
+<   map get|save|default|stage|check|commit|usage  Pin map operations
 <   read                                     Read all inputs
 <   write <val> <mask>                       Set outputs
 <   state                                    Get inputs and outputs
 <   pattern add|run|stop|reset|status        Output pattern operations
 <   ts arm|disarm|get|status                 Timestamp operations
 <   subscribe on|off                         Input change events
-<   sync arm|master|start|stop|disarm|count  Multi-device clock sync
+<   sync arm|master|start|stop|disarm        Multi-device time sync
+<   sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time
 <   wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)
 <   safety                                   Get the safety state
 <   failsafe clear                           Release the failsafe latch

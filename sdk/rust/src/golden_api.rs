@@ -6,7 +6,7 @@
 //! response, and checks that
 //!
 //! * the method put the same command on the wire (modulo spelling: case,
-//!   number base, argument order of `map set`), and
+//!   number base), and
 //! * the typed result agrees with the response (`OK` is `Ok`, `ERR NAME` is
 //!   the matching [`SdkError`]).
 //!
@@ -25,9 +25,9 @@ use crate::connection::Connection;
 use crate::error::SdkError;
 use crate::testutil::{pong_for, FakeDevice};
 use crate::transport::Transport;
-use crate::types::{EdgeMode, PatternStep, PinMap};
+use crate::types::{EdgeMode, PatternMode, PatternStep};
 
-const GOLDEN_FILES: [&str; 11] = [
+const GOLDEN_FILES: [&str; 12] = [
     "version-info",
     "map",
     "io",
@@ -39,6 +39,7 @@ const GOLDEN_FILES: [&str; 11] = [
     "boundary",
     "events",
     "safety",
+    "stream",
 ];
 
 /// One request and the response the device recorded for it.
@@ -147,8 +148,7 @@ fn num32(token: &str) -> Option<u32> {
 }
 
 /// Spelling-independent form of a command line: lower case, numbers in
-/// decimal, `map set` fields sorted without the optional `v=2`, and
-/// the ignored repeat of `pattern run once` dropped.
+/// decimal, and the ignored repeat of `pattern run once` dropped.
 fn canon(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let mut words: Vec<String> = lower
@@ -163,43 +163,7 @@ fn canon(line: &str) -> String {
     if words.starts_with(&["pattern".into(), "run".into(), "once".into()]) {
         words.truncate(3);
     }
-    if words.starts_with(&["map".into(), "set".into()]) {
-        let mut fields: Vec<String> = words.drain(2..).filter(|w| w != "v=2").collect();
-        fields.sort();
-        words.extend(fields);
-    }
     words.join(" ")
-}
-
-fn pin_map(fields: &[&str]) -> Option<PinMap> {
-    let mut map = PinMap::default();
-    let mut seen = BTreeSet::new();
-    for field in fields {
-        let (key, value) = field.split_once('=')?;
-        if key == "v" {
-            if value != "2" {
-                return None;
-            }
-            continue;
-        }
-        let v = num32(value)?;
-        match key {
-            "flags" => map.flags = u8::try_from(v).ok()?,
-            "dir" => map.direction = v,
-            "pu" => map.pull_up = v,
-            "pd" => map.pull_down = v,
-            "def" => map.out_default = v,
-            "opol" => map.out_polarity = v,
-            "ipol" => map.in_polarity = v,
-            "edge" => map.edge = v,
-            _ => return None,
-        }
-        // A repeated key cannot be expressed by a typed map.
-        if !seen.insert(key) {
-            return None;
-        }
-    }
-    (seen.len() == 8).then_some(map)
 }
 
 fn steps(args: &[&str]) -> Option<Vec<PatternStep>> {
@@ -241,7 +205,6 @@ fn dispatch(rig: &mut Rig, request: &str) -> Option<(&'static str, Call)> {
         ["map", "get"] => ("map_get", conn.map_get().map(drop)),
         ["map", "save"] => ("map_save", conn.map_save()),
         ["map", "default"] => ("map_default", conn.map_default()),
-        ["map", "set", fields @ ..] => ("map_set", conn.map_set(&pin_map(fields)?)),
         ["pattern", "add", args @ ..] if !args.is_empty() => {
             ("pattern_add", conn.pattern_add(&steps(args)?).map(drop))
         }
@@ -269,11 +232,22 @@ fn dispatch(rig: &mut Rig, request: &str) -> Option<(&'static str, Call)> {
         ["ts", "status"] => ("ts_status", conn.ts_status().map(drop)),
         ["ts", "disarm"] => ("ts_disarm", conn.ts_disarm()),
         ["sync", "arm"] => ("sync_arm", conn.sync_arm()),
-        ["sync", "master"] => ("sync_master", conn.sync_master()),
+        ["sync", "master"] => ("sync_master", conn.sync_master(None)),
+        ["sync", "master", p] => ("sync_master", conn.sync_master(Some(num32(p)?))),
         ["sync", "start"] => ("sync_start", conn.sync_start()),
         ["sync", "stop"] => ("sync_stop", conn.sync_stop()),
         ["sync", "disarm"] => ("sync_disarm", conn.sync_disarm()),
-        ["sync", "count"] => ("sync_count", conn.sync_count().map(drop)),
+        ["sync", "status"] => ("sync_status", conn.sync_status().map(drop)),
+        ["sync", "period"] => ("sync_period", conn.sync_period().map(drop)),
+        ["sync", "period", p] => ("sync_set_period", conn.sync_set_period(num32(p)?).map(drop)),
+        ["sync", "start_at", t] => (
+            "sync_start_at",
+            conn.sync_start_at(num(t)?, PatternMode::Once, 0),
+        ),
+        ["sync", "start_at", t, "loop", n] => (
+            "sync_start_at",
+            conn.sync_start_at(num(t)?, PatternMode::Loop, u16::try_from(num(n)?).ok()?),
+        ),
         ["help"] => ("help", conn.help().map(drop)),
         ["wdog", ms] => ("wdog", conn.wdog(num32(ms)?)),
         ["safety"] => ("safety", conn.safety().map(drop)),
@@ -393,7 +367,6 @@ fn typed_methods_agree_with_every_golden_exchange() {
         "write",
         "state",
         "map_get",
-        "map_set",
         "map_save",
         "map_default",
         "pattern_add",
@@ -411,7 +384,10 @@ fn typed_methods_agree_with_every_golden_exchange() {
         "sync_start",
         "sync_stop",
         "sync_disarm",
-        "sync_count",
+        "sync_status",
+        "sync_period",
+        "sync_set_period",
+        "sync_start_at",
         "help",
         "system_reset",
         "bootsel_reset",
@@ -445,10 +421,6 @@ fn canon_ignores_spelling_but_not_values() {
         canon("pattern add 1:5 2:10")
     );
     assert_eq!(canon("pattern run once 3"), canon("pattern run once"));
-    assert_eq!(
-        canon("map set v=2 flags=0 dir=1"),
-        canon("MAP SET dir=0x1 flags=0x00")
-    );
     assert_ne!(canon("write 0x1 0x1"), canon("write 0x1 0x3"));
     assert_ne!(canon("pattern run loop 3"), canon("pattern run loop 4"));
 }

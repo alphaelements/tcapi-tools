@@ -8,6 +8,8 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
+#[cfg(test)]
+use tcapi_sdk::{EventBlock, InputEvent, StreamLoss, TimeKind};
 use tcapi_sdk::{Heartbeat, PushEvent, TrafficDirection, TrafficHook};
 
 /// One line of device traffic for the frontend command log.
@@ -42,9 +44,30 @@ pub fn traffic_hook(app: AppHandle) -> TrafficHook {
 /// Map one push event to its Tauri event name and JSON payload.
 pub fn route(event: &PushEvent) -> (&'static str, Value) {
     match event {
-        PushEvent::InputChange { inputs, t_us } => (
-            "tcapi://input",
-            json!({ "inputs": inputs, "timestampUs": t_us }),
+        // One block of input changes (`subscribe on`): times are device ticks
+        // on the block's time base, inputs the logical word after each edge.
+        PushEvent::Events(block) => (
+            "tcapi://input-events",
+            json!({
+                "seq": block.seq,
+                "lost": block.lost,
+                "stall": block.stall,
+                "end": block.end,
+                "timeKind": block.kind,
+                "events": block
+                    .events
+                    .iter()
+                    .map(|e| json!({ "ticks": e.ticks, "inputs": e.inputs }))
+                    .collect::<Vec<_>>(),
+            }),
+        ),
+        // Events the host found missing (a gap in the block numbers, a block
+        // that did not decode, a full queue).
+        PushEvent::Loss(loss) => (
+            "tcapi://stream-loss",
+            // `StreamLoss` serializes to a plain JSON object; a serializer
+            // failure cannot happen for it, and `null` would show as such.
+            serde_json::to_value(loss).unwrap_or(Value::Null),
         ),
         PushEvent::PatternDone { loops } => ("tcapi://pattern-done", json!({ "loops": loops })),
         PushEvent::PatternTimeout { loops } => {
@@ -161,14 +184,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_change_routes_to_input_event() {
-        let (name, payload) = route(&PushEvent::InputChange {
-            inputs: 0x1F00,
-            t_us: 1_234_567,
-        });
-        assert_eq!(name, "tcapi://input");
-        assert_eq!(payload["inputs"], 0x1F00);
-        assert_eq!(payload["timestampUs"], 1_234_567);
+    fn event_block_routes_with_ticks_and_loss_counters() {
+        let (name, payload) = route(&PushEvent::Events(EventBlock {
+            seq: 4,
+            stall: true,
+            end: false,
+            lost: 5,
+            kind: TimeKind::Global,
+            events: vec![InputEvent {
+                ticks: 123_457,
+                inputs: 0x1F00,
+            }],
+        }));
+        assert_eq!(name, "tcapi://input-events");
+        assert_eq!(payload["seq"], 4);
+        assert_eq!(payload["lost"], 5);
+        assert_eq!(payload["stall"], true);
+        assert_eq!(payload["timeKind"], "global");
+        assert_eq!(payload["events"][0]["ticks"], 123_457);
+        assert_eq!(payload["events"][0]["inputs"], 0x1F00);
+    }
+
+    #[test]
+    fn stream_loss_routes_with_its_kind() {
+        let (name, payload) = route(&PushEvent::Loss(StreamLoss::SeqGap {
+            expected: 1,
+            got: 3,
+            missing: 2,
+        }));
+        assert_eq!(name, "tcapi://stream-loss");
+        assert_eq!(payload["kind"], "seq_gap");
+        assert_eq!(payload["missing"], 2);
     }
 
     #[test]

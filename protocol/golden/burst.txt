@@ -1,0 +1,415 @@
+# proto=2
+# generated_by=hand
+# fw_commit=484f3af42834
+
+# Bulk transfers through the on-board buffer: `bus burst` (VBUS-007, SPEC-P3-BURST-001..006,
+# docs/30-usb-protocol.md section 13.6a). Written together with the firmware (vbus-fw-burst) and
+# replayed against it.
+#
+# `bus burst rx <id> [addr=<a>|cs=<n>] len=<n> [tx=<hex>] [unstick=1]` clocks `len` bytes out of a
+# target in one frame (one CS assertion, one I2C transaction; `tx` is sent ahead of the data) and
+# answers at once. The bytes come as numbered data blocks, `! BD <base64>`: the first byte is
+# `(1 << 4) | flags` (bit 0 `STALL`: the clock was stopped since the block before, bit 1 `END`:
+# the last block), then the block number (u16 LE, from 0), the offset of the first data byte in
+# the burst (u32 LE) and 1..377 data bytes. The end is told by
+# `! BURST_DONE fn=<id> state=<done|error|aborted> dir=<rx|tx> bytes=<n> lost=<n> blocks=<n> stalls=<n>`,
+# which follows the last block.
+#
+# The device clocks the bus only for as many bytes as its buffer (8192, `caps fn` `burst_buf=`,
+# `bus burst caps` `buf=`) has room for. When the buffer is full the clock stops with the frame
+# open and goes on when blocks have left: nothing is dropped on the device. A host that does not
+# read for 1 s ends the burst (`state=error`, `err=TIMEOUT` in `bus burst stat`).
+#
+# `bus burst tx <id> [addr=<a>|cs=<n>] len=<n> [unstick=1]` opens the frame of a transmit burst;
+# `bus burst data <id> <hex>` hands its bytes over (`OK free=<n>`, or `ERR BUSY free=<n>` when
+# they do not fit now: nothing was taken, send them again). `bus burst abort <id>` stops a burst,
+# `bus burst stat <id>` reads its state and counters.
+#
+# A block the link loses after the device sent it is not something the device can report. The
+# host finds it: by the block numbers, and by the end notice when the last block is missing. The
+# harness plays that host with the firmware's reference receiver: `~ burst_drop n=<k>` loses the
+# k-th block line on the way, `~ expect_burst` asks for the verdict (protocol/golden/README.md).
+# `~ spi_target reply=pattern:<n>` makes a target a memory that sends byte `i` of its data as
+# `(i * 31) ^ (i >> 8)` after `n` command bytes, which is what `data=pattern` compares with.
+
+# --- burst_caps_states_the_limits ---
+# SPEC-P3-BURST-001 AC2: the capacity of the buffer in bytes; needs no instance.
+> bus burst caps
+< OK buf=8192 len_max=16777216 prefix_max=16 block_data=377 lines_per_poll=6 stall_timeout_us=1000000
+> BUS BURST CAPS
+< OK buf=8192 len_max=16777216 prefix_max=16 block_data=377 lines_per_poll=6 stall_timeout_us=1000000
+> bus burst caps now
+< ERR BAD_PARAM
+
+# --- burst_rx_spi_within_the_buffer_is_one_frame ---
+# SPEC-P3-BURST-001 AC1, SPEC-P3-BURST-003 AC1/AC3: the frame is opened by the command (CS
+# selected, the 4 command bytes clocked), the data comes as blocks 0, 1, 2 with their offsets, the
+# last one says END, and the end notice tells the bytes and that nothing was lost.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+~ spi_target cs=0 reply=pattern:4
+> bus burst rx s0 cs=0 len=800 tx=03000000
+< OK len=800 buf=8192
+~ expect_spi cs=0 open=0 burst_words=4
+> bus burst stat s0
+< OK state=running dir=rx len=800 bytes=0 lost=0 blocks=0 stalls=0 buffered=0
+~ advance us=1000
+< ! BD EAAAAAAAAAAfPl18m7rZ+Bc2VXSTstHwDy5NbIuqyegHJkVkg6LB4P8ePVx7mrnY9xY1VHOSsdDvDi1Ma4qpyOcGJURjgqHA3/4dPFt6mbjX9hU0U3KRsM/uDSxLaomox+YFJENigaC/3v0cO1p5mLfW9RQzUnGQr87tDCtKaYinxuUEI0JhgJ++3fwbOll4l7bV9BMyUXCPrs3sCypJaIemxeQDIkFgf5693PsaOVh3lrXU8xIxUG+OrczrCilIZ4alxOMCIUBffp282/oZOFd2lbTT8hEwT26NrMvqCShHZoWkw+IBID9efZy72vkYN1Z1lLPS8RAvTm2Mq8rpCCdGZYSjwuEBHj9cfZq72PkWN1R1krPQ8Q4vTG2Kq8jpBidEZYKjwOH+Hzxdepu42fYXNFVyk7DR7g8sTWqLqMnmByRFYoOgwd7/HD1ae5i51vcUNVJzkLHO7wwtSmuIqcbnBCVCY4Chvt/8HTpbeJm21/QVMlNwka7P7A0qS2iJ
+< ! BD EAEAeQEAAKbH5AUiQ2CBnr/c/Ro7WHmWt9T1EjNQcY6vzO0KK0hphqfE5QIjQGF+n7zd+hs4WXaXtNXyEzBRbo+szeoLKElmh6TF4gMgQV5/nL3a+xg5VneUtdLzEDFOb4ytyusIKUZnhKXC4wAhPl98nbrb+Bk2V3SVstPwES5PbI2qy+gJJkdkhaLD4AIdPF9+mbjb+hU0V3aRsNPyDSxPbomoy+oFJEdmgaDD4v0cP155mLva9RQ3VnGQs9LtDC9OaYiryuUEJ0ZhgKPC3fwfPll4m7rV9Bc2UXCTss3sDy5JaIuqxeQHJkFgg6K93P8eOVh7mrXU9xYxUHOSrczvDilIa4qlxOcGIUBjgp283/4ZOFt6lbTX9hEwU3KNrM/uCShLaoWkx+YBIENifZy/3vkYO1p1lLfW8RAzUm2Mr87pCCtKZYSnxuEAI0JdfJ++2fgbOlV0l7bR8BMyTWyPrsnoCypFZIemweADIj1cf5652PsaNVR3lrHQ8xIt
+< ! BD EgIA8gIAAExvjqnI6wolRGeGocDjAxw9Xn+Yudr7FDVWd5Cx0vMMLU5viKnK6wQlRmeAocI=
+< ! BURST_DONE fn=s0 state=done dir=rx bytes=800 lost=0 blocks=3 stalls=0
+~ expect_burst ok bytes=800 data=pattern
+~ expect_spi cs=0 open=none burst_words=804 transfers=1
+> bus burst stat s0
+< OK state=done dir=rx len=800 bytes=800 lost=0 blocks=3 stalls=0 buffered=0
+
+# --- burst_rx_spi_over_the_buffer_stops_the_clock_and_loses_nothing ---
+# SPEC-P3-BURST-002 AC1..AC3: the host does not read, so no block leaves. The clock stops after
+# exactly the capacity with CS still selected; other commands are answered meanwhile and the busy
+# bus says so. When the host reads again the clock goes on and all 9000 bytes arrive in order.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+~ spi_target cs=0 reply=pattern:4
+~ host_read 0
+> bus burst rx s0 cs=0 len=9000 tx=03000000
+< OK len=9000 buf=8192
+~ advance us=100000
+~ expect_spi cs=0 open=0 burst_words=8196
+> bus burst stat s0
+< OK state=running dir=rx len=9000 bytes=8192 lost=0 blocks=0 stalls=1 buffered=8192
+~ advance us=300000
+~ expect_spi cs=0 open=0 burst_words=8196
+> ping 1
+< OK pong=1
+> spi xfer s0 tx=00
+< ERR BUSY
+> spi cfg s0 hz=1000000
+< ERR BUSY
+> bus xfer s0 tx=00
+< ERR BUSY
+> bus seq run s0 xfer tx=00
+< ERR BUSY
+> bus burst rx s0 cs=0 len=4
+< ERR BUSY
+~ expect_spi cs=0 open=0 burst_words=8196
+~ host_read 1
+< ! BD EQAAAAAAAAAfPl18m7rZ+Bc2VXSTstHwDy5NbIuqyegHJkVkg6LB4P8ePVx7mrnY9xY1VHOSsdDvDi1Ma4qpyOcGJURjgqHA3/4dPFt6mbjX9hU0U3KRsM/uDSxLaomox+YFJENigaC/3v0cO1p5mLfW9RQzUnGQr87tDCtKaYinxuUEI0JhgJ++3fwbOll4l7bV9BMyUXCPrs3sCypJaIemxeQDIkFgf5693PsaOVh3lrXU8xIxUG+OrczrCilIZ4alxOMCIUBffp282/oZOFd2lbTT8hEwT26NrMvqCShHZoWkw+IBID9efZy72vkYN1Z1lLPS8RAvTm2Mq8rpCCdGZYSjwuEBHj9cfZq72PkWN1R1krPQ8Q4vTG2Kq8jpBidEZYKjwOH+Hzxdepu42fYXNFVyk7DR7g8sTWqLqMnmByRFYoOgwd7/HD1ae5i51vcUNVJzkLHO7wwtSmuIqcbnBCVCY4Chvt/8HTpbeJm21/QVMlNwka7P7A0qS2iJ
+< ! BD EAEAeQEAAKbH5AUiQ2CBnr/c/Ro7WHmWt9T1EjNQcY6vzO0KK0hphqfE5QIjQGF+n7zd+hs4WXaXtNXyEzBRbo+szeoLKElmh6TF4gMgQV5/nL3a+xg5VneUtdLzEDFOb4ytyusIKUZnhKXC4wAhPl98nbrb+Bk2V3SVstPwES5PbI2qy+gJJkdkhaLD4AIdPF9+mbjb+hU0V3aRsNPyDSxPbomoy+oFJEdmgaDD4v0cP155mLva9RQ3VnGQs9LtDC9OaYiryuUEJ0ZhgKPC3fwfPll4m7rV9Bc2UXCTss3sDy5JaIuqxeQHJkFgg6K93P8eOVh7mrXU9xYxUHOSrczvDilIa4qlxOcGIUBjgp283/4ZOFt6lbTX9hEwU3KNrM/uCShLaoWkx+YBIENifZy/3vkYO1p1lLfW8RAzUm2Mr87pCCtKZYSnxuEAI0JdfJ++2fgbOlV0l7bR8BMyTWyPrsnoCypFZIemweADIj1cf5652PsaNVR3lrHQ8xIt
+< ! BD EAIA8gIAAExvjqnI6wolRGeGocDjAxw9Xn+Yudr7FDVWd5Cx0vMMLU5viKnK6wQlRmeAocLj/B0+X3iZutv0FTZXcJGy0+wNLk9oiarL5AUmR2CBosPc/R4/WHmau9T1FjdQcZKzzO0OL0hpiqvE5QYnQGGCo7zd/h84WXqbtNX2FzBRcpOsze4PKElqi6TF5gcgQWKDnL3e/xg5WnuUtdb3EDFSc4ytzu8IKUprhKXG5wAhQmN8nb7f+Bk6W3SVttfwETJTbI2uz+gJKktkhabH4AEiQ1x9nr/Y+Ro7VHWWt9DxEjNMbY6vyOkKK0RlhqfA4QIjPF1+n7jZ+hs0VXaXsNHyEyxNbo+oyeoLJEVmh6DB4gQbOll4n77d/BMyUXCXttX0CypJaI+uzewDIkFgh6bF5PsaOVh/nr3c8xIxUHeWtdTrCilIb46tzOMCIUBnhqXE2/oZOF9+nbzT8hEwV3aVtMvqCShPbo2sw+IBIEdmhaS72vkYP159nLPS
+< ! BD EAMAawQAAPEQN1Z1lKvK6QgvTm2Mo8LhACdGZYSbutn4Hz5dfJOy0fAXNlV0i6rJ6A8uTWyDosHgByZFZHuaudj/Hj1cc5Kx0PcWNVRriqnI7w4tTGOCocDnBiVEW3qZuN/+HTxTcpGw1/YVNEtqiajP7g0sQ2KBoMfmBSQ7WnmYv979HDNScZC31vUUK0ppiK/O7QwjQmGAp8blBRo7WHmev9z9EjNQcZa31PUKK0hpjq/M7QIjQGGGp8Tl+hs4WX6fvN3yEzBRdpe01eoLKEluj6zN4gMgQWaHpMXa+xg5Xn+cvdLzEDFWd5S1yusIKU5vjK3C4wAhRmeEpbrb+Bk+X3ydstPwETZXdJWqy+gJLk9sjaLD4AEmR2SFmrvY+R4/XH2Ss9DxFjdUdYqryOkOL0xtgqPA4QYnRGV6m7jZ/h88XXKTsNH2FzRVaouoye4PLE1ig6DB5gckRVp7mLne/xw9UnOQsdb3FDVKa4ipzu8MLUJjgKHG5wQlOlt4
+< ! BD EAQA5AUAAJm+3/wdMlNwkbbX9BUqS2iJrs/sDSJDYIGmx+QGGThbep283/4RMFNylbTX9gkoS2qNrM/uASBDYoWkx+b5GDtafZy/3vEQM1J1lLfW6QgrSm2Mr87hACNCZYSnxtn4GzpdfJ++0fATMlV0l7bJ6AsqTWyPrsHgAyJFZIemudj7Gj1cf56x0PMSNVR3lqnI6wotTG+OocDjAiVEZ4aZuNv6HTxffpGw0/IVNFd2iajL6g0sT26BoMPiBSRHZnmYu9r9HD9ecZCz0vUUN1ZpiKvK7QwvTmGAo8LlBCdGWXibut38Hz5RcJOy1fQXNkloi6rN7A8uQWCDosXkByY5WHuavdz/HjFQc5K11PcWKUhriq3M7w4hQGOCpcTnBxg5Wnucvd7/EDFSc5S11vcIKUprjK3O7wAhQmOEpcbn+Bk6W3ydvt/wETJTdJW21+gJKktsja7P4AEiQ2SFpsfY+Ro7XH2ev9DxEjNUdZa3yOkKK0xtjq/A4QIj
+< ! BD EAUAXQcAAERlhqe42fobPF1+n7DR8hM0VXaXqMnqCyxNbo+gweIDJEVmh5i52vscPV5/kLHS8xQ1VneIqcrrDC1Ob4ChwuMEJUZneJm62/wdPl9wkbLT9BU2V2iJqsvsDS5PYIGiw+QFJkdYeZq73P0eP1BxkrPU9RY3SGmKq8ztDi9AYYKjxOUGJzhZepu83f4fMFFyk7TV9hcoSWqLrM3uDyBBYoOkxeYIFzZVdJOy0fAfPl18m7rZ+AcmRWSDosHgDy5NbIuqyej3FjVUc5Kx0P8ePVx7mrnY5wYlRGOCocDvDi1Ma4qpyNf2FTRTcpGw3/4dPFt6mbjH5gUkQ2KBoM/uDSxLaomot9b1FDNScZC/3v0cO1p5mKfG5QQjQmGAr87tDCtKaYiXttX0EzJRcJ++3fwbOll4h6bF5AMiQWCPrs3sCypJaHeWtdTzEjFQf5693PsaOVhnhqXE4wIhQG+OrczrCilIV3aVtNPyETBffp282/oZOEdmhaTD
+< ! BD EAYA1ggAAOIBIE9ujazL6gkoN1Z1lLPS8RA/Xn2cu9r5GCdGZYSjwuEAL05tjKvK6QkWN1R1krPQ8R4/XH2au9j5BidEZYKjwOEOL0xtiqvI6fYXNFVyk7DR/h88XXqbuNnmByRFYoOgwe4PLE1qi6jJ1vcUNVJzkLHe/xw9WnuYucbnBCVCY4Chzu8MLUpriKm21/QVMlNwkb7f/B06W3iZpsfkBSJDYIGuz+wNKktoiZa31PUSM1Bxnr/c/Ro7WHmGp8TlAiNAYY6vzO0KK0hpdpe01fITMFF+n7zd+hs4WWaHpMXiAyBBbo+szeoLKElWd5S10vMQMV5/nL3a+xg5RmeEpcLjACFOb4ytyusIKTZXdJWy0/ARPl98nbrb+BkmR2SFosPgAS5PbI2qy+gKFTRXdpGw0/IdPF9+mbjb+gUkR2aBoMPiDSxPbomoy+r1FDdWcZCz0v0cP155mLva5QQnRmGAo8LtDC9OaYirytX0FzZRcJOy3fwfPll4
+< ! BD EAcATwoAAJu6xeQHJkFgg6LN7A8uSWiLqrXU9xYxUHOSvdz/HjlYe5qlxOcGIUBjgq3M7w4pSGuKlbTX9hEwU3KdvN/+GThbeoWkx+YBIENijazP7gkoS2p1lLfW8RAzUn2cv975GDtaZYSnxuEAI0JtjK/O6QgrSlV0l7bR8BMyXXyfvtn4GzpFZIemweADIk1sj67J6AsqNVR3lrHQ8xI9XH+eudj7GiVEZ4ahwOMCLUxvjqnI6wsUNVZ3kLHS8xw9Xn+Yudr7BCVGZ4ChwuMMLU5viKnK6/QVNldwkbLT/B0+X3iZutvkBSZHYIGiw+wNLk9oiarL1PUWN1BxkrPc/R4/WHmau8TlBidAYYKjzO0OL0hpiqu01fYXMFFyk7zd/h84WXqbpMXmByBBYoOsze4PKElqi5S11vcQMVJznL3e/xg5WnuEpcbnACFCY4ytzu8IKUprdJW21/ARMlN8nb7f+Bk6W2SFpsfgASJDbI2uz+gJKktUdZa30PES
+< ! BD EAgAyAsAADNcfZ6/2PkaO0RlhqfA4QIjTG2Or8jpCis0VXaXsNHyEzxdfp+42fobJEVmh6DB4gMsTW6PqMnqDBMyUXCXttX0GzpZeJ++3fwDIkFgh6bF5AsqSWiPrs3s8xIxUHeWtdT7GjlYf5693OMCIUBnhqXE6wopSG+OrczT8hEwV3aVtNv6GThffp28w+IBIEdmhaTL6gkoT26NrLPS8RA3VnWUu9r5GD9efZyjwuEAJ0ZlhKvK6QgvTm2Mk7LR8Bc2VXSbutn4Hz5dfIOiweAHJkVki6rJ6A8uTWxzkrHQ9xY1VHuaudj/Hj1cY4KhwOcGJURriqnI7w4tTFNykbDX9hU0W3qZuN/+HTxDYoGgx+YFJEtqiajP7g0sM1JxkLfW9RQ7WnmYv979HCNCYYCnxuUEK0ppiK/O7Q0SM1BxlrfU9Ro7WHmev9z9AiNAYYanxOUKK0hpjq/M7fITMFF2l7TV+hs4WX6fvN3iAyBBZoekxeoLKEluj6zN
+< ! BD EAkAQQ0AANLzEDFWd5S12vsYOV5/nL3C4wAhRmeEpcrrCClOb4ytstPwETZXdJW62/gZPl98naLD4AEmR2SFqsvoCS5PbI2Ss9DxFjdUdZq72PkeP1x9gqPA4QYnRGWKq8jpDi9MbXKTsNH2FzRVepu42f4fPF1ig6DB5gckRWqLqMnuDyxNUnOQsdb3FDVae5i53v8cPUJjgKHG5wQlSmuIqc7vDC0yU3CRttf0FTpbeJm+3/wdIkNggabH5AUqS2iJrs/sDhEwU3KVtNf2GThbep283/4BIENihaTH5gkoS2qNrM/u8RAzUnWUt9b5GDtafZy/3uEAI0JlhKfG6QgrSm2Mr87R8BMyVXSXttn4GzpdfJ++weADIkVkh6bJ6AsqTWyPrrHQ8xI1VHeWudj7Gj1cf56hwOMCJURnhqnI6wotTG+OkbDT8hU0V3aZuNv6HTxffoGgw+IFJEdmiajL6g0sT25xkLPS9RQ3VnmYu9r9HD9eYYCjwuUEJ0Zp
+< ! BD EAoAug4AAIiryu0ML05RcJOy1fQXNll4m7rd/B8+QWCDosXkByZJaIuqzewPLjFQc5K11PcWOVh7mr3c/x4hQGOCpcTnBilIa4qtzO8PEDFSc5S11vcYOVp7nL3e/wAhQmOEpcbnCClKa4ytzu/wETJTdJW21/gZOlt8nb7f4AEiQ2SFpsfoCSpLbI2uz9DxEjNUdZa32PkaO1x9nr/A4QIjRGWGp8jpCitMbY6vsNHyEzRVdpe42fobPF1+n6DB4gMkRWaHqMnqCyxNbo+QsdLzFDVWd5i52vscPV5/gKHC4wQlRmeIqcrrDC1Ob3CRstP0FTZXeJm62/wdPl9ggaLD5AUmR2iJqsvsDS5PUHGSs9T1FjdYeZq73P0eP0BhgqPE5QYnSGmKq8ztDi8wUXKTtNX2FzhZepu83f4fIEFig6TF5gcoSWqLrM3uEA8uTWyLqsnoByZFZIOiweAfPl18m7rZ+Bc2VXSTstHw7w4tTGuKqcjnBiVEY4KhwP8e
+< ! BD EAsAMxAAAD1ce5q52PcWNVRzkrHQz+4NLEtqiajH5gUkQ2KBoN/+HTxbepm41/YVNFNykbCvzu0MK0ppiKfG5QQjQmGAv979HDtaeZi31vUUM1JxkI+uzewLKkloh6bF5AMiQWCfvt38GzpZeJe21fQTMlFwb46tzOsKKUhnhqXE4wIhQH+evdz7GjlYd5a11PMSMVBPbo2sy+oJKEdmhaTD4gEgX36dvNv6GThXdpW00/IRMC9ObYyryukIJ0ZlhKPC4QA/Xn2cu9r5GDdWdZSz0vERDi9MbYqryOkGJ0RlgqPA4R4/XH2au9j5FjdUdZKz0PHuDyxNaouoyeYHJEVig6DB/h88XXqbuNn2FzRVcpOw0c7vDC1Ka4ipxucEJUJjgKHe/xw9WnuYudb3FDVSc5Cxrs/sDSpLaImmx+QFIkNggb7f/B06W3iZttf0FTJTcJGOr8ztCitIaYanxOUCI0Bhnr/c/Ro7WHmWt9T1EjNQcW6PrM3qCyhJZoek
+< ! BD EAwArBEAAMXiAyBBfp+83fobOFl2l7TV8hMwUU5vjK3K6wgpRmeEpcLjACFef5y92vsYOVZ3lLXS8xAxLk9sjarL6AkmR2SFosPgAT5ffJ262/gZNld0lbLT8BINLE9uiajL6gUkR2aBoMPiHTxffpm42/oVNFd2kbDT8u0ML05piKvK5QQnRmGAo8L9HD9eeZi72vUUN1ZxkLPSzewPLkloi6rF5AcmQWCDot38Hz5ZeJu61fQXNlFwk7KtzO8OKUhriqXE5wYhQGOCvdz/HjlYe5q11PcWMVBzko2sz+4JKEtqhaTH5gEgQ2KdvN/+GThbepW01/YRMFNybYyvzukIK0plhKfG4QAjQn2cv975GDtadZS31vEQM1JNbI+uyegLKkVkh6bB4AMiXXyfvtn4GzpVdJe20fATMi1Mb46pyOsKJURnhqHA4wI9XH+eudj7GjVUd5ax0PMTDC1Ob4ipyusEJUZngKHC4xw9Xn+Yudr7FDVWd5Cx0vPsDS5P
+< ! BD EA0AJRMAAGiJqsvkBSZHYIGiw/wdPl94mbrb9BU2V3CRstPM7Q4vSGmKq8TlBidAYYKj3P0eP1h5mrvU9RY3UHGSs6zN7g8oSWqLpMXmByBBYoO83f4fOFl6m7TV9hcwUXKTjK3O7wgpSmuEpcbnACFCY5y93v8YOVp7lLXW9xAxUnNsja7P6AkqS2SFpsfgASJDfJ2+3/gZOlt0lbbX8BEyU0xtjq/I6QorRGWGp8DhAiNcfZ6/2PkaO1R1lrfQ8RIzLE1uj6jJ6gskRWaHoMHiAzxdfp+42fobNFV2l7DR8hQLKkloj67N7AMiQWCHpsXkGzpZeJ++3fwTMlFwl7bV9OsKKUhvjq3M4wIhQGeGpcT7GjlYf5693PMSMVB3lrXUy+oJKE9ujazD4gEgR2aFpNv6GThffp280/IRMFd2lbSryukIL05tjKPC4QAnRmWEu9r5GD9efZyz0vEQN1Z1lIuqyegPLk1sg6LB4AcmRWSbutn4Hz5dfJOy0fAX
+< ! BD EA4AnhQAADZVdGuKqcjvDi1MY4KhwOcGJUR7mrnY/x49XHOSsdD3FjVUS2qJqM/uDSxDYoGgx+YFJFt6mbjf/h08U3KRsNf2FTQrSmmIr87tDCNCYYCnxuUEO1p5mL/e/RwzUnGQt9b1FQorSGmOr8ztAiNAYYanxOUaO1h5nr/c/RIzUHGWt9T16gsoSW6PrM3iAyBBZoekxfobOFl+n7zd8hMwUXaXtNXK6wgpTm+MrcLjACFGZ4Sl2vsYOV5/nL3S8xAxVneUtarL6AkuT2yNosPgASZHZIW62/gZPl98nbLT8BE2V3SViqvI6Q4vTG2Co8DhBidEZZq72PkeP1x9krPQ8RY3VHVqi6jJ7g8sTWKDoMHmByRFepu42f4fPF1yk7DR9hc0VUpriKnO7wwtQmOAocbnBCVae5i53v8cPVJzkLHW9xQ1Kktoia7P7A0iQ2CBpsfkBTpbeJm+3/wdMlNwkbbX9BYJKEtqjazP7gEgQ2KFpMfmGThbep28
+< ! BD EA8AFxYAAN/+ETBTcpW01/bpCCtKbYyvzuEAI0JlhKfG+Rg7Wn2cv97xEDNSdZS31snoCypNbI+uweADIkVkh6bZ+Bs6XXyfvtHwEzJVdJe2qcjrCi1Mb46hwOMCJURnhrnY+xo9XH+esdDzEjVUd5aJqMvqDSxPboGgw+IFJEdmmbjb+h08X36RsNPyFTRXdmmIq8rtDC9OYYCjwuUEJ0Z5mLva/Rw/XnGQs9L1FDdWSWiLqs3sDy5BYIOixeQHJll4m7rd/B8+UXCTstX0FzYpSGuKrczvDiFAY4KlxOcGOVh7mr3c/x4xUHOStdT3FwgpSmuMrc7vACFCY4SlxucYOVp7nL3e/xAxUnOUtdb36AkqS2yNrs/gASJDZIWmx/gZOlt8nb7f8BEyU3SVttfI6QorTG2Or8DhAiNEZYan2PkaO1x9nr/Q8RIzVHWWt6jJ6gssTW6PoMHiAyRFZoe42fobPF1+n7DR8hM0VXaXiKnK6wwtTm+AocLjBCVG
+< ! BD EBAAkBcAAGeYudr7HD1ef5Cx0vMUNVZ3aImqy+wNLk9ggaLD5AUmR3iZutv8HT5fcJGy0/QVNldIaYqrzO0OL0BhgqPE5QYnWHmau9z9Hj9QcZKz1PUWNyhJaousze4PIEFig6TF5gc4WXqbvN3+HzBRcpO01fYYByZFZIOiweAPLk1si6rJ6Bc2VXSTstHwHz5dfJu62fjnBiVEY4KhwO8OLUxriqnI9xY1VHOSsdD/Hj1ce5q52MfmBSRDYoGgz+4NLEtqiajX9hU0U3KRsN/+HTxbepm4p8blBCNCYYCvzu0MK0ppiLfW9RQzUnGQv979HDtaeZiHpsXkAyJBYI+uzewLKklol7bV9BMyUXCfvt38GzpZeGeGpcTjAiFAb46tzOsKKUh3lrXU8xIxUH+evdz7GjlYR2aFpMPiASBPbo2sy+oJKFd2lbTT8hEwX36dvNv6GTgnRmWEo8LhAC9ObYyryukIN1Z1lLPS8RA/Xn2cu9r5GQYnRGWCo8Dh
+< ! BD EBEACRkAAA4vTG2Kq8jpFjdUdZKz0PEeP1x9mrvY+eYHJEVig6DB7g8sTWqLqMn2FzRVcpOw0f4fPF16m7jZxucEJUJjgKHO7wwtSmuIqdb3FDVSc5Cx3v8cPVp7mLmmx+QFIkNgga7P7A0qS2iJttf0FTJTcJG+3/wdOlt4mYanxOUCI0Bhjq/M7QorSGmWt9T1EjNQcZ6/3P0aO1h5ZoekxeIDIEFuj6zN6gsoSXaXtNXyEzBRfp+83fobOFlGZ4SlwuMAIU5vjK3K6wgpVneUtdLzEDFef5y92vsYOSZHZIWiw+ABLk9sjarL6Ak2V3SVstPwET5ffJ262/gaBSRHZoGgw+INLE9uiajL6hU0V3aRsNPyHTxffpm42/rlBCdGYYCjwu0ML05piKvK9RQ3VnGQs9L9HD9eeZi72sXkByZBYIOizewPLkloi6rV9Bc2UXCTst38Hz5ZeJu6pcTnBiFAY4KtzO8OKUhrirXU9xYxUHOSvdz/HjlYe5qF
+< ! BD EBIAghoAAKTH5gEgQ2KNrM/uCShLapW01/YRMFNynbzf/hk4W3plhKfG4QAjQm2Mr87pCCtKdZS31vEQM1J9nL/e+Rg7WkVkh6bB4AMiTWyPrsnoCypVdJe20fATMl18n77Z+Bs6JURnhqHA4wItTG+OqcjrCjVUd5ax0PMSPVx/nrnY+xsEJUZngKHC4wwtTm+IqcrrFDVWd5Cx0vMcPV5/mLna++QFJkdggaLD7A0uT2iJqsv0FTZXcJGy0/wdPl94mbrbxOUGJ0BhgqPM7Q4vSGmKq9T1FjdQcZKz3P0eP1h5mrukxeYHIEFig6zN7g8oSWqLtNX2FzBRcpO83f4fOFl6m4SlxucAIUJjjK3O7wgpSmuUtdb3EDFSc5y93v8YOVp7ZIWmx+ABIkNsja7P6AkqS3SVttfwETJTfJ2+3/gZOltEZYanwOECI0xtjq/I6QorVHWWt9DxEjNcfZ6/2PkaOyRFZoegweIDLE1uj6jJ6gs0VXaXsNHyEzxd
+< ! BD EBMA+xsAAH6fuNn6HAMiQWCHpsXkCypJaI+uzewTMlFwl7bV9Bs6WXifvt384wIhQGeGpcTrCilIb46tzPMSMVB3lrXU+xo5WH+evdzD4gEgR2aFpMvqCShPbo2s0/IRMFd2lbTb+hk4X36dvKPC4QAnRmWEq8rpCC9ObYyz0vEQN1Z1lLva+Rg/Xn2cg6LB4AcmRWSLqsnoDy5NbJOy0fAXNlV0m7rZ+B8+XXxjgqHA5wYlRGuKqcjvDi1Mc5Kx0PcWNVR7mrnY/x49XENigaDH5gUkS2qJqM/uDSxTcpGw1/YVNFt6mbjf/h08I0JhgKfG5QQrSmmIr87tDDNScZC31vUUO1p5mL/e/R0CI0BhhqfE5QorSGmOr8ztEjNQcZa31PUaO1h5nr/c/eIDIEFmh6TF6gsoSW6PrM3yEzBRdpe01fobOFl+n7zdwuMAIUZnhKXK6wgpTm+MrdLzEDFWd5S12vsYOV5/nL2iw+ABJkdkharL6AkuT2yNstPw
+< ! BD EBQAdB0AABE2V3SVutv4GT5ffJ2Co8DhBidEZYqryOkOL0xtkrPQ8RY3VHWau9j5Hj9cfWKDoMHmByRFaouoye4PLE1yk7DR9hc0VXqbuNn+HzxdQmOAocbnBCVKa4ipzu8MLVJzkLHW9xQ1WnuYud7/HD0iQ2CBpsfkBSpLaImuz+wNMlNwkbbX9BU6W3iZvt/8HgEgQ2KFpMfmCShLao2sz+4RMFNylbTX9hk4W3qdvN/+4QAjQmWEp8bpCCtKbYyvzvEQM1J1lLfW+Rg7Wn2cv97B4AMiRWSHpsnoCypNbI+u0fATMlV0l7bZ+Bs6XXyfvqHA4wIlRGeGqcjrCi1Mb46x0PMSNVR3lrnY+xo9XH+egaDD4gUkR2aJqMvqDSxPbpGw0/IVNFd2mbjb+h08X35hgKPC5QQnRmmIq8rtDC9OcZCz0vUUN1Z5mLva/Rw/XkFgg6LF5AcmSWiLqs3sDy5RcJOy1fQXNll4m7rd/B8+IUBjgqXE5wYpSGuK
+< ! BD EBUA7R4AAK3M7w4xUHOStdT3FjlYe5q93P8fACFCY4SlxucIKUprjK3O7xAxUnOUtdb3GDlae5y93v/gASJDZIWmx+gJKktsja7P8BEyU3SVttf4GTpbfJ2+38DhAiNEZYanyOkKK0xtjq/Q8RIzVHWWt9j5GjtcfZ6/oMHiAyRFZoeoyeoLLE1uj7DR8hM0VXaXuNn6Gzxdfp+AocLjBCVGZ4ipyusMLU5vkLHS8xQ1VneYudr7HD1ef2CBosPkBSZHaImqy+wNLk9wkbLT9BU2V3iZutv8HT5fQGGCo8TlBidIaYqrzO0OL1BxkrPU9RY3WHmau9z9Hj8gQWKDpMXmByhJaousze4PMFFyk7TV9hc4WXqbvN3+ID8efVy7mvnYNxZ1VLOS8dAvDm1Mq4rpyCcGZUSjguHA3z4dfFu6mfjXNhV0U7KR8M8uDWxLqonoxyYFZEOigeD/3j0ce1q5mPfWNRRzUrGQ784tDGtKqYjnxiUEY0KhgJ/+3Twb
+< ! BD EBYAZiAAAHpZuJf21TQTclGwj+7NLAtqSaiH5sUkA2JBoL+e/dw7GnlYt5b11DMScVCvju3MKwppSKeG5cQjAmFAX76d/Ns6GXhXtpX00zIRcE+ujezLKgloR6aF5MMiAWB/Xr2c+9o5GHdWtZTz0jEQb06tjOvKKQhnRqWE48IhAB9+Xbyb+tk4F3ZVtJPy0TAPbk2si+rJKAdmRaSD4sEhPh98Xbqb+Nk2F3RVspPw0S4PbE2qi+jJJgdkRaKD4MHePxx9WruY+dY3FHVSs5Dxzi8MbUqriOnGJwRlQqOA4f7fPB16W7iZ9tc0FXJTsJHuzywNakuoiebHJAViQ6CBnv/cPRp7WLmW99Q1EnNQsY7vzC0Ka0iphufEJQJjQKG+n/zdOht4WbaX9NUyE3BRro/szSoLaEmmh+TFIgNgQV6/nP3aOxh5VreU9dIzEHFOr4ztyisIaUanhOXCIwBhfl+8nfrbOBl2V7SV8tMwEW5PrI3qyygJZkekheLD
+< ! BD EhcA3yEAACABHn9cvZr72DkWd1S1kvPQMQ5vTK2K68gpBmdEpYLjwCI9HH9euZj72jUUd1axkPPSLQxvTqmI68olBGdGoYDjwt08H35ZuJv61TQXdlGwk/LNLA9uSaiL6sUkB2ZBoIPi/dw/HnlYu5r11DcWcVCzku3MLw5pSKuK5cQnBmFAo4Kd/N8+GXhbupX01zYRcFOyjezPLgloS6qF5McmAWBDor2c/945GHtatZT31jEQc1KtjO/OKQhrSqWE58YhAGNCXbyf/tk4G3pVtJf20TATck2sj+7JKAtqRaSH5sEgA2J9XL+e+dg7GnVUt5bx0DMSbUyvjunIKwplRKeG4cAjAh18X76Z+Ns6FXRXtpHw0zINbE+uiejLKgVkR6aB4MMjPB1+X7iZ+ts0FXZXsJHy0ywNbk+oierLJAVmR6CB4sPcPR5/WLma
+< ! BURST_DONE fn=s0 state=done dir=rx bytes=9000 lost=0 blocks=24 stalls=1
+~ expect_burst ok bytes=9000 data=pattern
+~ expect_spi cs=0 open=none burst_words=9004 transfers=1
+
+# --- burst_rx_i2c_is_one_transaction ---
+# SPEC-P3-BURST-001 AC3: an I2C instance uses the same buffer and blocks. The register pointer
+# goes out first, the data follows a repeated START, only the last byte is answered with a NAK.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0 hz=400000
+< OK hz=400000 scl_low_ns=1250 scl_high_ns=1250 setup_ns=625 hold_ns=625 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0x10:a1b2c3d4e5f60718
+> bus burst rx i0 addr=0x50 len=8 tx=10
+< OK len=8 buf=8192
+~ advance us=1000
+< ! BD EgAAAAAAAKGyw9Tl9gcY
+< ! BURST_DONE fn=i0 state=done dir=rx bytes=8 lost=0 blocks=1 stalls=0
+~ expect_burst ok bytes=8 data=a1b2c3d4e5f60718
+~ expect_i2c log=S,A50w+,W10+,S,A50r+,Ra1a,Rb2a,Rc3a,Rd4a,Re5a,Rf6a,R07a,R18n,P released=1
+
+# --- burst_tx_spi_sends_the_data_in_one_frame ---
+# SPEC-P3-BURST-004 AC1/AC2: the data is taken into the buffer and goes out in one CS frame when
+# all of it is there; the end notice tells the bytes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+> bus burst tx s0 cs=1 len=6
+< OK len=6 free=8192
+~ expect_spi cs=1 open=1 burst_words=0
+> bus burst data s0 a1b2c3
+< OK free=8189
+~ advance us=1000
+~ expect_spi cs=1 open=1 burst_words=0
+> bus burst data s0 d4e5f607
+< ERR TOO_LONG
+> bus burst data s0 d4e5f6
+< OK free=8186
+~ advance us=1000
+< ! BURST_DONE fn=s0 state=done dir=tx bytes=6 lost=0 blocks=0 stalls=0
+~ expect_spi cs=1 rx=a1b2c3d4e5f6 open=none burst_words=6 transfers=1
+> bus burst data s0 00
+< ERR NOT_RUNNING
+> bus burst stat s0
+< OK state=done dir=tx len=6 bytes=6 lost=0 blocks=0 stalls=0 buffered=0
+
+# --- burst_tx_i2c_writes_one_transaction ---
+# SPEC-P3-BURST-004: the same on I2C; the first byte is the register pointer of the target.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0 hz=400000
+< OK hz=400000 scl_low_ns=1250 scl_high_ns=1250 setup_ns=625 hold_ns=625 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+> bus burst tx i0 addr=0x50 len=4
+< OK len=4 free=8192
+> bus burst data i0 20aabbcc
+< OK free=8188
+~ advance us=1000
+< ! BURST_DONE fn=i0 state=done dir=tx bytes=4 lost=0 blocks=0 stalls=0
+~ expect_i2c log=S,A50w+,W20+,Waa+,Wbb+,Wcc+,P regs=0x50:0x20:aabbcc released=1
+
+# --- burst_rx_block_lost_in_transit_is_an_error ---
+# SPEC-P3-BURST-003 AC2: the link loses block 1 after the device sent it. The device sent
+# everything and says so; the receiver finds the gap in the block numbers and reports a loss.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+~ spi_target cs=0 reply=pattern:4
+~ burst_drop n=2
+> bus burst rx s0 cs=0 len=800 tx=03000000
+< OK len=800 buf=8192
+~ advance us=1000
+< ! BD EAAAAAAAAAAfPl18m7rZ+Bc2VXSTstHwDy5NbIuqyegHJkVkg6LB4P8ePVx7mrnY9xY1VHOSsdDvDi1Ma4qpyOcGJURjgqHA3/4dPFt6mbjX9hU0U3KRsM/uDSxLaomox+YFJENigaC/3v0cO1p5mLfW9RQzUnGQr87tDCtKaYinxuUEI0JhgJ++3fwbOll4l7bV9BMyUXCPrs3sCypJaIemxeQDIkFgf5693PsaOVh3lrXU8xIxUG+OrczrCilIZ4alxOMCIUBffp282/oZOFd2lbTT8hEwT26NrMvqCShHZoWkw+IBID9efZy72vkYN1Z1lLPS8RAvTm2Mq8rpCCdGZYSjwuEBHj9cfZq72PkWN1R1krPQ8Q4vTG2Kq8jpBidEZYKjwOH+Hzxdepu42fYXNFVyk7DR7g8sTWqLqMnmByRFYoOgwd7/HD1ae5i51vcUNVJzkLHO7wwtSmuIqcbnBCVCY4Chvt/8HTpbeJm21/QVMlNwka7P7A0qS2iJ
+< ! BD EgIA8gIAAExvjqnI6wolRGeGocDjAxw9Xn+Yudr7FDVWd5Cx0vMMLU5viKnK6wQlRmeAocI=
+< ! BURST_DONE fn=s0 state=done dir=rx bytes=800 lost=0 blocks=3 stalls=0
+~ expect_burst loss=seq_gap
+
+# --- burst_rx_last_block_lost_in_transit_is_an_error ---
+# SPEC-P3-BURST-003 AC2/AC3: no later block shows that the last one is missing; the end notice
+# does (it tells more bytes and blocks than arrived).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+~ spi_target cs=0 reply=pattern:4
+~ burst_drop n=3
+> bus burst rx s0 cs=0 len=800 tx=03000000
+< OK len=800 buf=8192
+~ advance us=1000
+< ! BD EAAAAAAAAAAfPl18m7rZ+Bc2VXSTstHwDy5NbIuqyegHJkVkg6LB4P8ePVx7mrnY9xY1VHOSsdDvDi1Ma4qpyOcGJURjgqHA3/4dPFt6mbjX9hU0U3KRsM/uDSxLaomox+YFJENigaC/3v0cO1p5mLfW9RQzUnGQr87tDCtKaYinxuUEI0JhgJ++3fwbOll4l7bV9BMyUXCPrs3sCypJaIemxeQDIkFgf5693PsaOVh3lrXU8xIxUG+OrczrCilIZ4alxOMCIUBffp282/oZOFd2lbTT8hEwT26NrMvqCShHZoWkw+IBID9efZy72vkYN1Z1lLPS8RAvTm2Mq8rpCCdGZYSjwuEBHj9cfZq72PkWN1R1krPQ8Q4vTG2Kq8jpBidEZYKjwOH+Hzxdepu42fYXNFVyk7DR7g8sTWqLqMnmByRFYoOgwd7/HD1ae5i51vcUNVJzkLHO7wwtSmuIqcbnBCVCY4Chvt/8HTpbeJm21/QVMlNwka7P7A0qS2iJ
+< ! BD EAEAeQEAAKbH5AUiQ2CBnr/c/Ro7WHmWt9T1EjNQcY6vzO0KK0hphqfE5QIjQGF+n7zd+hs4WXaXtNXyEzBRbo+szeoLKElmh6TF4gMgQV5/nL3a+xg5VneUtdLzEDFOb4ytyusIKUZnhKXC4wAhPl98nbrb+Bk2V3SVstPwES5PbI2qy+gJJkdkhaLD4AIdPF9+mbjb+hU0V3aRsNPyDSxPbomoy+oFJEdmgaDD4v0cP155mLva9RQ3VnGQs9LtDC9OaYiryuUEJ0ZhgKPC3fwfPll4m7rV9Bc2UXCTss3sDy5JaIuqxeQHJkFgg6K93P8eOVh7mrXU9xYxUHOSrczvDilIa4qlxOcGIUBjgp283/4ZOFt6lbTX9hEwU3KNrM/uCShLaoWkx+YBIENifZy/3vkYO1p1lLfW8RAzUm2Mr87pCCtKZYSnxuEAI0JdfJ++2fgbOlV0l7bR8BMyTWyPrsnoCypFZIemweADIj1cf5652PsaNVR3lrHQ8xIt
+< ! BURST_DONE fn=s0 state=done dir=rx bytes=800 lost=0 blocks=3 stalls=0
+~ expect_burst loss=incomplete
+
+# --- burst_rx_host_that_never_reads_times_out ---
+# SPEC-P3-BURST-002/-005: the clock stays stopped while the host does not read. After 1 s without
+# progress the burst ends: the frame is closed and the bytes that were clocked in and could not
+# be delivered are counted as lost.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+~ spi_target cs=0 reply=pattern:4
+~ host_read 0
+> bus burst rx s0 cs=0 len=9000 tx=03000000
+< OK len=9000 buf=8192
+~ advance us=999000
+~ expect_spi cs=0 open=0 burst_words=8196
+~ advance us=1000
+< ! BURST_DONE fn=s0 state=error dir=rx bytes=8192 lost=8192 blocks=0 stalls=1
+~ expect_spi cs=0 open=none burst_words=8196
+~ expect_burst loss=not_done
+> bus burst stat s0
+< OK state=error dir=rx len=9000 bytes=8192 lost=8192 blocks=0 stalls=1 buffered=0 err=TIMEOUT
+~ host_read 1
+> spi xfer s0 tx=9f rx=1
+< OK len=1 data=00
+
+# --- burst_abort_ends_the_frame ---
+# `bus burst abort` stops the burst and releases CS at once; the end is told once.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+~ spi_target cs=0 reply=pattern:4
+> bus burst abort s0
+< ERR NOT_RUNNING
+~ host_read 0
+> bus burst rx s0 cs=0 len=9000 tx=03000000
+< OK len=9000 buf=8192
+~ advance us=1000
+> bus burst abort s0
+< OK bytes=8192
+~ expect_spi cs=0 open=none
+~ advance us=1000
+< ! BURST_DONE fn=s0 state=aborted dir=rx bytes=8192 lost=8192 blocks=0 stalls=1
+> bus burst abort s0
+< ERR NOT_RUNNING
+> bus burst stat s0
+< OK state=aborted dir=rx len=9000 bytes=8192 lost=8192 blocks=0 stalls=1 buffered=0 cause=host
+~ host_read 1
+> spi xfer s0 tx=9f rx=1
+< OK len=1 data=00
+
+# --- burst_outputs_reset_aborts_and_frees_the_bus ---
+# SPEC-P3-BURST-006 AC2: `outputs reset` puts every instance in its safe state: the burst is
+# stopped, CS is released, and no block follows.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+~ spi_target cs=0 reply=pattern:4
+~ host_read 0
+> bus burst rx s0 cs=0 len=9000 tx=03000000
+< OK len=9000 buf=8192
+~ advance us=1000
+~ expect_spi cs=0 open=0
+> outputs reset
+< OK
+~ expect_spi cs=0 open=none burst_words=8196
+~ advance us=1000
+< ! BURST_DONE fn=s0 state=aborted dir=rx bytes=8192 lost=8192 blocks=0 stalls=1
+~ expect_spi cs=0 open=none burst_words=8196
+> bus burst stat s0
+< OK state=aborted dir=rx len=9000 bytes=8192 lost=8192 blocks=0 stalls=1 buffered=0 cause=safe
+
+# --- burst_failsafe_aborts_and_refuses_a_new_burst ---
+# SPEC-P3-BURST-006 AC1: the watchdog trips with a burst waiting for the host. The failsafe is
+# told first, then the end of the burst; the bus is let go, and a new burst is refused while the
+# latch is set.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0 hz=400000
+< OK hz=400000 scl_low_ns=1250 scl_high_ns=1250 setup_ns=625 hold_ns=625 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> wdog 100
+< OK
+~ host_read 0
+> bus burst rx i0 addr=0x50 len=9000
+< OK len=9000 buf=8192
+~ advance us=50000
+~ expect_i2c released=0
+~ advance us=50000
+< ! FAILSAFE cause=wdog
+< ! BURST_DONE fn=i0 state=aborted dir=rx bytes=8192 lost=8192 blocks=0 stalls=1
+~ expect_i2c released=1
+> bus burst rx i0 addr=0x50 len=8
+< ERR FAILSAFE
+> bus burst tx i0 addr=0x50 len=8
+< ERR FAILSAFE
+> bus burst stat i0
+< OK state=aborted dir=rx len=9000 bytes=8192 lost=8192 blocks=0 stalls=1 buffered=0 cause=safe
+
+# --- burst_refusals ---
+# What a burst is refused for, before anything is clocked.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> bus burst rx s0 cs=0 len=4
+< ERR NOT_RUNNING
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+> bus burst rx ghost len=4
+< ERR BAD_PARAM fn=ghost
+> bus burst rx s0 cs=0 len=0
+< ERR BAD_PARAM
+> bus burst rx s0 cs=7 len=4
+< ERR BAD_PARAM
+> bus burst rx s0 cs=0 len=16777217
+< ERR TOO_LONG
+> bus burst rx s0 cs=0 len=4 tx=0102030405060708090a0b0c0d0e0f1011
+< ERR TOO_LONG
+> bus burst rx s0 cs=0 len=4 unstick=1
+< ERR BAD_PARAM
+> bus burst rx s0 cs=0
+< ERR BAD_PARAM
+> bus burst tx s0 cs=0 len=4 tx=01
+< ERR BAD_PARAM
+> bus burst data s0 00
+< ERR NOT_RUNNING
+> bus burst stat s0
+< ERR NOT_RUNNING
+> bus burst nope s0
+< ERR UNKNOWN_CMD
+> bus burst
+< ERR BAD_PARAM
+~ expect_spi cs=0 open=none burst_words=0
+> spi cfg s0 hz=18750000 bits=16
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+> bus burst rx s0 cs=0 len=5
+< ERR BAD_PARAM
+~ expect_spi cs=0 open=none burst_words=0

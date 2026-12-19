@@ -1,0 +1,551 @@
+# proto=2
+# generated_by=hand
+# fw_commit=484f3af42834
+
+# Clock output function instances of kind `clk` and `clk_count` (PFN-008, docs/30-usb-protocol.md
+# section 16.1): `clk set/start/stop/state`. Written together with the firmware (pfn-fw-clock) and
+# replayed against it (README "Revision log", revision 12); the built-in `clk_gpout` kind has no
+# driver in the firmware and answers ERR NO_RESOURCE.
+#
+# The instances come from the map (`map stage` / `map commit`). The clock output is a PIO program
+# of 7 words on one state machine (docs/40-pio-design.md section 2): the high time is x_high + 2 and the
+# low time x_low + 3 ticks, so the shortest period is 5 cycles (30 MHz at 150 MHz). One tick is one
+# clk_sys cycle at divider 1.0. `clk set <id> [freq_hz=<f>] [duty_pct=<d>] [mode=nearest|fractional]`
+# changes what it names (a key left out keeps its value), starts nothing, and answers
+# `requested=<f> actual=<f> error_ppm=<p> jitter_cycles=<n>`: the frequency asked for and the one
+# made, their difference in ppm (2 decimals), and how many cycles a period or an edge may be off
+# its ideal length (0 for a whole number of cycles, 1 for a fractional divider). A request outside
+# 0.5 Hz .. clk_sys / 5, a duty of 0 % or 100 %, and a duty that would leave the high time under
+# 2 cycles or the low time under 3 are ERR BAD_PARAM: nothing is rounded into range and nothing
+# changes. The high time is the nearest whole number of ticks to the duty, a tie going down.
+# `clk start <id>[,<id>...] [pulses=<n>] [phase_deg=<d>[,<d>...]]` begins every named output in
+# the same cycle (one write of the PIO control register); the first edge of an output comes
+# 3 cycles after the start plus its phase offset. A `kind=clk_count` instance needs `pulses=`
+# (1 .. 4294967295), a `kind=clk` instance refuses it. `clk stop` never cuts a pulse and does not
+# wait: the answer is OK at once, `clk state` says `running=0` from then on, and the pin is Low
+# after the pulse in progress ends. A counted run ends by itself with `! CLK_DONE fn=<id>`
+# (once; a stop or a safe state does not send it).
+#
+# The harness reads the pin of the simulator's clock model with `~ expect_clk` (frequency
+# counter and scope) and `~ expect_clk_aligned` (protocol/golden/README.md). Time moves with
+# `~ advance`; a command takes no time.
+
+# --- clk_set_integer_divisor_has_no_error_and_no_jitter ---
+# SPEC-P3-CLK-001 AC1/AC4: 20 kHz is 7500 cycles of 150 MHz; nothing is put out before `clk start`.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=20000 duty_pct=50
+< OK requested=20000 actual=20000 error_ppm=0 jitter_cycles=0
+~ expect_clk pin=4 level=low running=0
+> clk state clk0
+< OK running=0 actual=20000
+> clk start clk0
+< OK
+~ expect_clk pin=4 level=clock running=1 freq_hz=20000 period_cycles=7500 high_cycles=3750 first_edge_cycles=3
+> clk state clk0
+< OK running=1 actual=20000
+
+# --- clk_set_nearest_rounds_to_the_closest_whole_divisor ---
+# SPEC-P3-CLK-002 AC1/AC3: 32.768 kHz is 4577.64 cycles; the closest whole period is 4578, 79.35 ppm
+# low. A request without `mode=` is `nearest`.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=32768 duty_pct=50 mode=nearest
+< OK requested=32768 actual=32765.4 error_ppm=-79.35 jitter_cycles=0
+> clk set clk0 freq_hz=32768
+< OK requested=32768 actual=32765.4 error_ppm=-79.35 jitter_cycles=0
+> clk start clk0
+< OK
+~ expect_clk pin=4 level=clock freq_hz=32765.4 period_cycles=4578 high_cycles=2289
+
+# --- clk_set_fractional_gets_closer_and_reports_jitter ---
+# SPEC-P3-CLK-002 AC2/AC4: a fractional divider approximates the average; the edges stay within a
+# cycle of their ideal place (jitter_cycles=1). 32.768 kHz is 4577 + 163/256 cycles: a program of
+# 125 ticks at divider 9375/256 makes it exactly (the plan is below the 0.01 ppm shown). 12 MHz is
+# 12.5 cycles: nearest is 13 cycles, 3.85 % low; 10 ticks at divider 1.25 make it exactly.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=32768 duty_pct=50 mode=fractional
+< OK requested=32768 actual=32768 error_ppm=0 jitter_cycles=1
+> clk set clk0 freq_hz=12000000 duty_pct=50 mode=nearest
+< OK requested=12000000 actual=11538461.538 error_ppm=-38461.54 jitter_cycles=0
+> clk set clk0 freq_hz=12000000 duty_pct=50 mode=fractional
+< OK requested=12000000 actual=12000000 error_ppm=0 jitter_cycles=1
+
+# --- clk_set_range_ends_are_accepted_and_outside_is_refused ---
+# SPEC-P3-CLK-001 AC2/AC3: 0.5 Hz and clk_sys / 5 = 30 MHz; one step outside is ERR BAD_PARAM, the
+# answer of the last good request stays.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=0.5 duty_pct=50
+< OK requested=0.5 actual=0.5 error_ppm=0 jitter_cycles=0
+> clk set clk0 freq_hz=30000000 duty_pct=50
+< OK requested=30000000 actual=30000000 error_ppm=0 jitter_cycles=0
+> clk set clk0 freq_hz=30000001 duty_pct=50
+< ERR BAD_PARAM
+> clk set clk0 freq_hz=0.499
+< ERR BAD_PARAM
+> clk set clk0 freq_hz=0
+< ERR BAD_PARAM
+> clk state clk0
+< OK running=0 actual=30000000
+> clk start clk0
+< OK
+~ expect_clk pin=4 level=clock freq_hz=30000000 period_cycles=5 high_cycles=2
+
+# --- clk_set_duty_is_the_nearest_whole_number_of_cycles ---
+# SPEC-P3-CLK-003: 1 MHz is 150 cycles; 25 % is 37.5 and the tie goes down (37 high, 113 low). A
+# duty of 0 or 100 %, or one that leaves less than 2 high or 3 low cycles, is refused.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=1000000 duty_pct=25
+< OK requested=1000000 actual=1000000 error_ppm=0 jitter_cycles=0
+> clk start clk0
+< OK
+~ expect_clk pin=4 level=clock period_cycles=150 high_cycles=37
+> clk set clk0 duty_pct=0
+< ERR BAD_PARAM
+> clk set clk0 duty_pct=100
+< ERR BAD_PARAM
+> clk set clk0 freq_hz=30000000 duty_pct=80
+< ERR BAD_PARAM
+> clk set clk0 duty_pct=100.5
+< ERR BAD_PARAM
+
+# --- clk_set_refuses_what_is_not_a_request ---
+# SPEC-P3-CLK-011 AC3/AC4: an unknown or foreign instance is named, a malformed line is refused,
+# and nothing changes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.pwm0];kind=pwm;pin=GP10;;[fn.gp0];kind=clk_gpout;pin=GP13
+< OK
+> map commit
+< OK count=3
+<   fn=clk0 state=added
+<   fn=pwm0 state=added
+<   fn=gp0 state=added
+> clk set ghost freq_hz=1000
+< ERR BAD_PARAM fn=ghost
+> clk set pwm0 freq_hz=1000
+< ERR BAD_PARAM fn=pwm0
+> clk set gp0 freq_hz=48000000
+< ERR NO_RESOURCE
+> clk set clk0
+< ERR BAD_PARAM
+> clk set clk0 freq_hz=abc
+< ERR BAD_PARAM
+> clk set clk0 bogus=1
+< ERR BAD_PARAM
+> clk set clk0 mode=exact
+< ERR BAD_PARAM
+> clk set
+< ERR BAD_PARAM
+> clk
+< ERR UNKNOWN_CMD
+> clk state clk0 clk1
+< ERR BAD_PARAM
+> clk state clk0
+< OK running=0 actual=1000
+
+# --- clk_start_counted_makes_exactly_its_pulses_and_reports_done_once ---
+# SPEC-P3-CLK-004 AC1-AC3: 10 MHz is 15 cycles; 1,000,000 pulses take 100 ms. The pin is Low
+# after the last pulse, `! CLK_DONE fn=cnt0` comes once, and the instance is no longer running.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.cnt0];kind=clk_count;pin=GP8
+< OK
+> map commit
+< OK count=1
+<   fn=cnt0 state=added
+> clk set cnt0 freq_hz=10000000 duty_pct=50
+< OK requested=10000000 actual=10000000 error_ppm=0 jitter_cycles=0
+> clk start cnt0 pulses=1000000
+< OK
+~ advance us=50000
+> clk state cnt0
+< OK running=1 actual=10000000
+~ expect_clk pin=8 level=clock running=1 parked=0
+~ advance us=50100
+< ! CLK_DONE fn=cnt0
+~ expect_clk pin=8 level=low running=0 pulses=1000000
+> clk state cnt0
+< OK running=0 actual=10000000
+~ advance us=1000000
+
+# --- clk_start_counted_boundary_counts ---
+# SPEC-P3-CLK-004 AC1: one pulse and one thousand pulses.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.cnt0];kind=clk_count;pin=GP8
+< OK
+> map commit
+< OK count=1
+<   fn=cnt0 state=added
+> clk set cnt0 freq_hz=1000000
+< OK requested=1000000 actual=1000000 error_ppm=0 jitter_cycles=0
+> clk start cnt0 pulses=1
+< OK
+~ advance us=2
+< ! CLK_DONE fn=cnt0
+~ expect_clk pin=8 level=low pulses=1
+> clk start cnt0 pulses=1000
+< OK
+~ advance us=1001
+< ! CLK_DONE fn=cnt0
+~ expect_clk pin=8 level=low pulses=1000
+> clk state cnt0
+< OK running=0 actual=1000000
+
+# --- clk_start_pulse_count_is_checked ---
+# SPEC-P3-CLK-004 AC5: a counted instance needs a count between 1 and 4294967295; a continuous
+# instance refuses one. Nothing starts.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.cnt0];kind=clk_count;pin=GP8
+< OK
+> map commit
+< OK count=2
+<   fn=clk0 state=added
+<   fn=cnt0 state=added
+> clk start cnt0
+< ERR BAD_PARAM
+> clk start cnt0 pulses=0
+< ERR BAD_PARAM
+> clk start cnt0 pulses=4294967296
+< ERR BAD_PARAM
+> clk start cnt0 pulses=-1
+< ERR BAD_PARAM
+> clk start clk0 pulses=5
+< ERR BAD_PARAM
+~ expect_clk pin=8 level=low running=0
+~ expect_clk pin=4 level=low running=0
+> clk start cnt0 pulses=4294967295
+< OK
+~ expect_clk pin=8 level=clock running=1
+
+# --- clk_start_counted_run_longer_than_2_pow_32_cycles ---
+# SPEC-P3-CLK-005: 40 pulses at 1 Hz take 40 s = 6e9 cycles of 150 MHz, more than a 32-bit cycle
+# counter holds (4.29e9, 28.6 s). Nothing is cut or reported early; the run ends after its last
+# period, with exactly 40 pulses and one `! CLK_DONE`.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.cnt0];kind=clk_count;pin=GP8
+< OK
+> map commit
+< OK count=1
+<   fn=cnt0 state=added
+> clk set cnt0 freq_hz=1 duty_pct=50
+< OK requested=1 actual=1 error_ppm=0 jitter_cycles=0
+> clk start cnt0 pulses=40
+< OK
+~ advance us=28000000
+~ expect_clk pin=8 level=clock pulses=28 running=1
+~ advance us=1000000
+~ expect_clk pin=8 level=clock pulses=29 running=1 parked=0
+> clk state cnt0
+< OK running=1 actual=1
+~ advance us=10999000
+~ expect_clk pin=8 level=clock pulses=40 parked=0
+~ advance us=2000
+< ! CLK_DONE fn=cnt0
+~ expect_clk pin=8 level=low pulses=40 running=0
+~ advance us=100000000
+
+# --- clk_continuous_runs_until_stopped_and_reports_no_done ---
+# SPEC-P3-CLK-004 AC4, SPEC-P3-CLK-006: a `kind=clk` instance with no count runs on; `clk stop`
+# answers at once, state says running=0, and the pulse in progress is finished: 1 kHz is a 1 ms
+# period; stopped at 2.2 ms the third pulse (begun at 2 ms) ends at 3 ms and there is no fourth.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=1000 duty_pct=50
+< OK requested=1000 actual=1000 error_ppm=0 jitter_cycles=0
+> clk start clk0
+< OK
+~ advance us=2200
+~ expect_clk pin=4 level=clock pulses=3
+> clk stop clk0
+< OK
+> clk state clk0
+< OK running=0 actual=1000
+~ expect_clk pin=4 level=clock parked=0 pulses=3
+> clk start clk0
+< ERR BUSY
+~ advance us=900
+~ expect_clk pin=4 level=low running=0 pulses=3
+~ advance us=1000
+~ expect_clk pin=4 level=low running=0 pulses=3
+> clk stop clk0
+< OK
+> clk start clk0
+< OK
+~ expect_clk pin=4 level=clock running=1
+
+# --- clk_stop_of_a_period_longer_than_2_pow_32_cycles ---
+# SPEC-P3-CLK-006 AC2: at 0.5 Hz the period is 300,000,000 cycles; a stop in the middle of the
+# first pulse waits for its end (2 s) and cuts nothing.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=0.5 duty_pct=50
+< OK requested=0.5 actual=0.5 error_ppm=0 jitter_cycles=0
+> clk start clk0
+< OK
+~ advance us=1000000
+> clk stop clk0
+< OK
+~ advance us=900000
+~ expect_clk pin=4 level=clock parked=0 pulses=1
+~ advance us=200000
+~ expect_clk pin=4 level=low running=0 pulses=1
+
+# --- clk_stop_of_a_stopped_or_never_started_instance_is_fine ---
+# SPEC-P3-CLK-006 AC5.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.clk1];kind=clk;pin=GP6
+< OK
+> map commit
+< OK count=2
+<   fn=clk0 state=added
+<   fn=clk1 state=added
+> clk stop clk0
+< OK
+> clk stop clk0,clk1
+< OK
+> clk stop ghost
+< ERR BAD_PARAM fn=ghost
+> clk stop clk0,clk0
+< ERR BAD_PARAM
+> clk state clk0
+< OK running=0 actual=1000
+
+# --- clk_start_group_begins_in_one_cycle_with_the_phase_offsets ---
+# SPEC-P3-CLK-007 AC1/AC4, SPEC-P3-CLK-008: one write enables both machines. 20 kHz is 7500
+# cycles; 90 degrees is 1875 cycles, so the first edge of the second output comes 3 + 1875
+# cycles after the start.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.clk1];kind=clk;pin=GP6
+< OK
+> map commit
+< OK count=2
+<   fn=clk0 state=added
+<   fn=clk1 state=added
+> clk set clk0 freq_hz=20000 duty_pct=50
+< OK requested=20000 actual=20000 error_ppm=0 jitter_cycles=0
+> clk set clk1 freq_hz=20000 duty_pct=50
+< OK requested=20000 actual=20000 error_ppm=0 jitter_cycles=0
+> clk start clk0,clk1 phase_deg=0,90
+< OK
+~ expect_clk_aligned pins=4,6
+~ expect_clk pin=4 level=clock first_edge_cycles=3
+~ expect_clk pin=6 level=clock first_edge_cycles=1878
+> clk state clk0
+< OK running=1 actual=20000
+> clk state clk1
+< OK running=1 actual=20000
+
+# --- clk_start_group_without_phase_uses_phase_zero ---
+# SPEC-P3-CLK-007 AC2.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.clk1];kind=clk;pin=GP6
+< OK
+> map commit
+< OK count=2
+<   fn=clk0 state=added
+<   fn=clk1 state=added
+> clk start clk0,clk1
+< OK
+~ expect_clk_aligned pins=4,6
+~ expect_clk pin=4 first_edge_cycles=3
+~ expect_clk pin=6 first_edge_cycles=3
+
+# --- clk_start_group_is_all_or_nothing ---
+# SPEC-P3-CLK-007 AC3, SPEC-P3-CLK-008 AC2/AC3: a member that does not exist, is not a clock
+# output, or a phase list of the wrong length or range starts nothing; a member that already
+# runs makes the whole group BUSY and leaves the others stopped.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.clk1];kind=clk;pin=GP6;;[fn.pwm0];kind=pwm;pin=GP10
+< OK
+> map commit
+< OK count=3
+<   fn=clk0 state=added
+<   fn=clk1 state=added
+<   fn=pwm0 state=added
+> clk start clk0,ghost
+< ERR BAD_PARAM fn=ghost
+> clk start clk0,pwm0
+< ERR BAD_PARAM fn=pwm0
+> clk start clk0,clk1 phase_deg=90
+< ERR BAD_PARAM
+> clk start clk0,clk1 phase_deg=0,360
+< ERR BAD_PARAM
+> clk start clk0,clk1 phase_deg=0,-1
+< ERR BAD_PARAM
+> clk start clk0,clk0
+< ERR BAD_PARAM
+> clk state clk0
+< OK running=0 actual=1000
+~ expect_clk pin=4 level=low running=0
+> clk start clk1
+< OK
+> clk start clk0,clk1
+< ERR BUSY
+> clk state clk0
+< OK running=0 actual=1000
+
+# --- clk_set_while_running_changes_at_the_next_period_boundary ---
+# SPEC-P3-CLK-011 AC5: 1 kHz to 2 kHz at 2.5 ms: the 1 ms period in progress ends at 3 ms and the
+# new 500 us period begins there, no shortened pulse.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=clk0 state=added
+> clk set clk0 freq_hz=1000 duty_pct=50
+< OK requested=1000 actual=1000 error_ppm=0 jitter_cycles=0
+> clk start clk0
+< OK
+~ advance us=2500
+> clk set clk0 freq_hz=2000
+< OK requested=2000 actual=2000 error_ppm=0 jitter_cycles=0
+~ expect_clk pin=4 level=clock freq_hz=1000 pulses=3
+~ advance us=1100
+~ expect_clk pin=4 level=clock freq_hz=2000 period_cycles=75000 pulses=5
+
+# --- clk_set_is_busy_for_a_counted_run ---
+# SPEC-P3-CLK-011: the count of a counted run is not changed under way.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.cnt0];kind=clk_count;pin=GP8
+< OK
+> map commit
+< OK count=1
+<   fn=cnt0 state=added
+> clk start cnt0 pulses=1000
+< OK
+> clk set cnt0 freq_hz=5000
+< ERR BUSY
+> clk start cnt0 pulses=5
+< ERR BUSY
+
+# --- clk_outputs_reset_cuts_the_output_and_sends_no_done ---
+# SPEC-P3-CLK-010 AC1/AC6: the safe state is immediate (the pulse is cut) and silent.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.cnt0];kind=clk_count;pin=GP8
+< OK
+> map commit
+< OK count=2
+<   fn=clk0 state=added
+<   fn=cnt0 state=added
+> clk start clk0
+< OK
+> clk start cnt0 pulses=10
+< OK
+~ advance us=2500
+> outputs reset
+< OK
+~ expect_clk pin=4 level=low running=0
+~ expect_clk pin=8 level=low running=0
+> clk state clk0
+< OK running=0 actual=1000
+> clk state cnt0
+< OK running=0 actual=1000
+~ advance us=10000
+> outputs reset
+< OK
+
+# --- clk_failsafe_stops_the_output_and_refuses_new_ones ---
+# SPEC-P3-CLK-010 AC5, SPEC-P3-CLK-007 AC5: when the watchdog trips the pin goes Low before the
+# event is sent, and while the latch is set a command that would put a pulse out or change one is
+# ERR FAILSAFE (stop and state stay).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;;[fn.clk1];kind=clk;pin=GP6
+< OK
+> map commit
+< OK count=2
+<   fn=clk0 state=added
+<   fn=clk1 state=added
+> clk start clk0
+< OK
+> wdog 100
+< OK
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+~ expect_clk pin=4 level=low running=0
+> clk start clk0,clk1
+< ERR FAILSAFE
+> clk set clk0 freq_hz=2000
+< ERR FAILSAFE
+> clk state clk0
+< OK running=0 actual=1000
+> clk stop clk0
+< OK
+> failsafe clear
+< OK
+> clk start clk0
+< OK
+~ expect_clk pin=4 level=clock running=1
+
+# --- clk_nothing_runs_after_a_restart_unless_the_map_says_autostart ---
+# SPEC-P3-CLK-010 AC4 / docs/20-pin-map.md section 11.1: a saved map restores the instance, not its
+# output. An instance with `autostart=true` starts at the boot at the frequency of the map's
+# period (here 1 MHz, 1000 ns).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.clk0];kind=clk;pin=GP4;period_ns=1000;;[fn.clk1];kind=clk;pin=GP6;period_ns=1000;autostart=true
+< OK
+> map commit
+< OK count=2
+<   fn=clk0 state=added
+<   fn=clk1 state=added
+> map save
+< OK
+~ reboot cause=soft
+~ advance us=1000
+~ expect_clk pin=6 level=clock running=1 freq_hz=1000000 period_cycles=150
+> clk state clk1
+< OK running=1 actual=1000000
+> clk state clk0
+< OK running=0 actual=1000000
+~ expect_clk pin=4 level=low running=0

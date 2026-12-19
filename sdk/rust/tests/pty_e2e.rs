@@ -9,7 +9,7 @@
 //! events recorded after it.
 //!
 //! The replay is strict. The next command the SDK puts on the wire must equal
-//! (modulo spelling: case, number base, `map set` field order) the next
+//! (modulo spelling: case, number base) the next
 //! request of the case; anything else is answered with `ERR UNKNOWN_CMD` and
 //! fails the test when the device is finished. The only exception is the
 //! `version` handshake `Connection` performs when it opens the port, which is
@@ -30,8 +30,9 @@ use std::time::Duration;
 
 use serialport::{SerialPort, TTYPort};
 use tcapi_sdk::{
-    Connection, EdgeMode, PatternMode, PatternState, PatternStep, PinMap, PushEvent, ResetCause,
-    SdkError, TS_GET_MAX, VALID_DIO_MASK,
+    Connection, EdgeMode, EventBlock, InputEvent, PatternMode, PatternState, PatternStep, PinMap,
+    PushEvent, ResetCause, SdkError, SyncServo, SyncStart, TimeKind, TimestampEvent, TS_GET_MAX,
+    VALID_DIO_MASK,
 };
 
 // ------------------------------------------------------------ golden loading
@@ -158,7 +159,7 @@ fn handshake_reply() -> Vec<String> {
 // ------------------------------------------------------------------- replay
 
 /// Spelling-independent form of a command line: lower case, numbers in
-/// decimal, `map set` fields sorted without the optional `v=2`.
+/// decimal.
 fn canon(line: &str) -> String {
     fn number(token: &str) -> Option<u64> {
         match token
@@ -170,7 +171,7 @@ fn canon(line: &str) -> String {
         }
     }
     let lower = line.to_ascii_lowercase();
-    let mut words: Vec<String> = lower
+    let words: Vec<String> = lower
         .split_whitespace()
         .map(|word| {
             word.split(['=', ':'])
@@ -179,11 +180,6 @@ fn canon(line: &str) -> String {
                 .join(if word.contains('=') { "=" } else { ":" })
         })
         .collect();
-    if words.starts_with(&["map".into(), "set".into()]) {
-        let mut fields: Vec<String> = words.drain(2..).filter(|w| w != "v=2").collect();
-        fields.sort();
-        words.extend(fields);
-    }
     words.join(" ")
 }
 
@@ -383,6 +379,16 @@ fn run_case(file: &'static str, title: &str, scenario: impl FnOnce(&mut Connecti
     dev.assert_complete();
 }
 
+/// Like [`run_case`] for a scenario that replays only the beginning of the
+/// golden case: every command it sends must be the case's next request, but
+/// the case may go on after the last one.
+fn run_case_prefix(file: &'static str, title: &str, scenario: impl FnOnce(&mut Connection)) {
+    let case = case(file, title);
+    let (mut conn, dev) = open_replay(Some(&case));
+    scenario(&mut conn);
+    dev.assert_no_unexpected();
+}
+
 /// Like [`run_case`] for a scenario that consumes the connection (`reset`,
 /// `bootsel`). The golden case continues after the reset, so only
 /// unexpected commands are checked.
@@ -456,14 +462,22 @@ fn version_matches_golden() {
 fn caps_matches_golden() {
     run_case("version-info", "caps (example", |conn| {
         let caps = conn.caps().unwrap();
+        assert_eq!((caps.dio, caps.out, caps.r#in), (25, 0, 25));
         assert_eq!(
-            (caps.dio, caps.out, caps.r#in, caps.ts_res_ns, caps.tick_ns),
-            (25, 0, 25, 40, 200)
+            (caps.tick_hz, caps.pattern_tick_hz),
+            (150_000_000, 5_000_000)
         );
-        assert_eq!((caps.pattern_max, caps.ring), (256, 256));
+        assert_eq!(
+            (caps.pattern_max, caps.ring, caps.evbuf),
+            (256, 16384, 16384)
+        );
+        assert_eq!(
+            (caps.sync_period_min, caps.sync_period_max, caps.warp_max),
+            (1000, 1_500_000_000, 1_500_000_000)
+        );
         // The transcript carries the feature mask of its firmware revision: pin
-        // neither the value nor its history, only the defined bits (0..=7).
-        assert_eq!(caps.features & !0xff, 0, "undefined feat bits");
+        // neither the value nor its history, only the defined bits (0..=8).
+        assert_eq!(caps.features & !0x1ff, 0, "undefined feat bits");
         assert!(caps.has_sync() && caps.has_reset());
     });
 }
@@ -508,10 +522,14 @@ fn ping_echoes_the_u32() {
 
 #[test]
 fn map_set_then_get_echoes_the_map() {
-    run_case("map", "map set: full map, then get echoes it", |conn| {
-        conn.map_set(&map_full()).unwrap();
-        assert_eq!(conn.map_get().unwrap(), map_full());
-    });
+    run_case(
+        "map",
+        "map stage+commit: full map, then get echoes it",
+        |conn| {
+            conn.map_set(&map_full()).unwrap();
+            assert_eq!(conn.map_get().unwrap().pins, map_full());
+        },
+    );
 }
 
 #[test]
@@ -522,7 +540,7 @@ fn map_default_and_save_on_the_default_map() {
         |conn| {
             conn.map_default().unwrap();
             conn.map_save().unwrap();
-            assert_eq!(conn.map_get().unwrap(), PinMap::default());
+            assert_eq!(conn.map_get().unwrap().pins, PinMap::default());
         },
     );
 }
@@ -531,7 +549,7 @@ fn map_default_and_save_on_the_default_map() {
 fn map_set_refused_while_a_pattern_is_running() {
     run_case(
         "map",
-        "map set and map default are refused while a pattern is running",
+        "map stage+commit and map default are refused while a pattern is running",
         |conn| {
             conn.map_set(&map_out2()).unwrap();
             conn.pattern_add(&[step(0x1, 100), step(0x0, 100)]).unwrap();
@@ -542,11 +560,11 @@ fn map_set_refused_while_a_pattern_is_running() {
             ));
             assert!(matches!(conn.map_default().unwrap_err(), SdkError::Busy));
             // `map get` is still served while the pattern runs.
-            assert_eq!(conn.map_get().unwrap(), map_out2());
+            assert_eq!(conn.map_get().unwrap().pins, map_out2());
             // After `pattern stop` the map can be replaced again.
             conn.pattern_stop().unwrap();
             conn.map_set(&map_full()).unwrap();
-            assert_eq!(conn.map_get().unwrap(), map_full());
+            assert_eq!(conn.map_get().unwrap().pins, map_full());
         },
     );
 }
@@ -712,7 +730,7 @@ fn ts_arm_status_get_disarm() {
             conn.ts_arm(0x1, EdgeMode::Rising).unwrap();
             let status = conn.ts_status().unwrap();
             assert!(status.armed && !status.overflow);
-            assert_eq!(status.pending, 0);
+            assert_eq!((status.pending, status.maxused), (0, 0));
             let result = conn.ts_get(5).unwrap();
             assert!(result.events.is_empty() && !result.overflow);
             conn.ts_disarm().unwrap();
@@ -728,16 +746,19 @@ fn ts_get_returns_the_recorded_events() {
         "ts rising: only logical rising edges are recorded",
         |conn| {
             conn.ts_arm(0x1, EdgeMode::Rising).unwrap();
-            assert_eq!(conn.ts_status().unwrap().pending, 2);
+            let status = conn.ts_status().unwrap();
+            assert_eq!((status.pending, status.maxused), (2, 2));
             let result = conn.ts_get(10).unwrap();
             let seen: Vec<_> = result
                 .events
                 .iter()
-                .map(|e| (e.inputs, e.raw_count, e.raw_phase, e.sync_active))
+                .map(|e| (e.inputs, e.ticks, e.kind))
                 .collect();
-            assert_eq!(seen, [(1, 1000, 0, false), (1, 1500, 0, false)]);
-            // Free running: ns is the microsecond count alone (R-TS1).
-            assert_eq!(result.events[1].ns(40), 1_500_000);
+            // 150 ticks per microsecond: 1000 us and 1500 us, free running.
+            assert_eq!(
+                seen,
+                [(1, 150_000, TimeKind::Local), (1, 225_000, TimeKind::Local)]
+            );
             assert_eq!(conn.ts_status().unwrap().pending, 0);
         },
     );
@@ -762,22 +783,30 @@ fn ts_get_drains_in_batches() {
 
 #[test]
 fn ts_get_overflow_flag_propagates() {
-    run_case("timestamp", "ts ring overflow: the oldest events", |conn| {
-        conn.ts_arm(0x1, EdgeMode::Both).unwrap();
-        let status = conn.ts_status().unwrap();
-        assert_eq!((status.pending, status.overflow), (256, true));
+    run_case(
+        "timestamp",
+        "ts ring overflow: newest events are dropped",
+        |conn| {
+            conn.ts_arm(0x1, EdgeMode::Both).unwrap();
+            let status = conn.ts_status().unwrap();
+            // The ring holds 16384 events; the newest are dropped.
+            assert_eq!(
+                (status.pending, status.overflow, status.maxused),
+                (16384, true, 16384)
+            );
 
-        let first = conn.ts_get(5).unwrap();
-        assert!(first.overflow, "overflow is reported on the first get");
-        assert_eq!(first.events.len(), 5);
-        assert_eq!(first.events[0].raw_count, 20);
+            let first = conn.ts_get(5).unwrap();
+            assert!(first.overflow, "overflow is reported on the first get");
+            assert_eq!(first.events.len(), 5);
+            assert_eq!(first.events[0].ticks, 1500);
 
-        let status = conn.ts_status().unwrap();
-        assert_eq!((status.pending, status.overflow), (251, false));
-        let second = conn.ts_get(2).unwrap();
-        assert!(!second.overflow, "overflow is reported once");
-        assert_eq!(second.events[0].raw_count, 70);
-    });
+            let status = conn.ts_status().unwrap();
+            assert_eq!((status.pending, status.overflow), (16379, false));
+            let second = conn.ts_get(2).unwrap();
+            assert!(!second.overflow, "overflow is reported once");
+            assert_eq!(second.events[0].ticks, 9000);
+        },
+    );
 }
 
 #[test]
@@ -793,7 +822,7 @@ fn ts_get_before_arm_is_not_armed() {
 
 #[test]
 fn ts_get_max_outside_the_accepted_range_is_refused_locally() {
-    // `ts get 0` / `ts get 86` never reach the wire: the SDK's own range
+    // `ts get 0` / `ts get 64` never reach the wire: the SDK's own range
     // check answers (the device would say BAD_PARAM, see the golden case).
     let (mut conn, dev) = open_replay(None);
     assert!(matches!(
@@ -826,85 +855,152 @@ fn ts_arm_twice_is_busy() {
 }
 
 #[test]
-fn ts_under_sync_feeds_the_reconcile_pipeline() {
-    run_case("timestamp", "ts under sync: s=1", |conn| {
-        conn.sync_master().unwrap();
-        conn.sync_start().unwrap();
-        conn.ts_arm(0x1, EdgeMode::Both).unwrap();
-        conn.sync_stop().unwrap();
-        let result = conn.ts_get(10).unwrap();
-        let seen: Vec<_> = result
-            .events
-            .iter()
-            .map(|e| (e.inputs, e.raw_count, e.raw_phase, e.sync_active))
-            .collect();
-        assert_eq!(
-            seen,
-            [
-                (1, 2, 12, true),
-                (0, 3, 24, true),
-                (1, 4, 0, true),
-                (0, 107, 0, false),
-            ]
-        );
-        // R-TS1: with sync active ns = count * 1000 + phase * ts_res_ns.
-        assert_eq!(result.events[0].ns(40), 2_480);
-        assert_eq!(result.events[1].ns(40), 3_960);
-        assert_eq!(result.events[3].ns(40), 107_000);
-
-        // ts_get -> SourceEvent -> group_events, end to end.
-        let source: Vec<tcapi_sdk::reconcile::SourceEvent> = result
-            .events
-            .iter()
-            .map(|ev| tcapi_sdk::reconcile::SourceEvent {
-                device: "local".to_string(),
-                channel: format!("GP{}", ev.inputs.trailing_zeros().min(31)),
-                inputs: format!("0x{:08X}", ev.inputs),
-                raw_count: ev.raw_count,
-                raw_phase: ev.raw_phase,
-                sync_active: ev.sync_active,
-            })
-            .collect();
-        let groups = tcapi_sdk::reconcile::group_events(&source, 40);
-        // Counts 2 and 3 share a group (within +-1); 4 and 107 stand alone.
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].events.len(), 2);
-        assert!(groups[0].reconciled);
-        let as_is_spread = 3_960 - 2_480;
-        let spread = (groups[0].reconciled_ns[0] - groups[0].reconciled_ns[1]).abs();
-        assert!(spread <= as_is_spread, "reconcile must not widen the pair");
-        assert!(!groups[1].reconciled && !groups[2].reconciled);
-    });
+fn ts_get_reports_the_time_base_of_each_event() {
+    // Free running (k=0), locked to the master (k=1) and holding over (k=2):
+    // the device converts on read, the SDK passes the ticks and the kind on.
+    run_case(
+        "sync",
+        "events carry the local time, k=0, before the servo locks",
+        |conn| {
+            conn.sync_arm().unwrap();
+            conn.ts_arm(0x1, EdgeMode::Rising).unwrap();
+            let r = conn.ts_get(10).unwrap();
+            assert_eq!(
+                r.events,
+                [TimestampEvent {
+                    inputs: 1,
+                    ticks: 150_000,
+                    kind: TimeKind::Local
+                }]
+            );
+        },
+    );
+    run_case(
+        "sync",
+        "events carry global time, k=1, once the servo is locked",
+        |conn| {
+            conn.sync_arm().unwrap();
+            conn.ts_arm(0x1, EdgeMode::Rising).unwrap();
+            let r = conn.ts_get(10).unwrap();
+            assert_eq!(
+                (r.events[0].ticks, r.events[0].kind),
+                (9_000_000, TimeKind::Global)
+            );
+        },
+    );
+    run_case(
+        "sync",
+        "a device 100 ppm fast converts its local ticks to the master's time base on read",
+        |conn| {
+            conn.sync_arm().unwrap();
+            conn.ts_arm(0x1, EdgeMode::Rising).unwrap();
+            let r = conn.ts_get(10).unwrap();
+            assert_eq!(
+                (r.events[0].ticks, r.events[0].kind),
+                (9_000_000, TimeKind::Global)
+            );
+        },
+    );
+    run_case(
+        "sync",
+        "an event read while the servo holds over is k=2",
+        |conn| {
+            conn.sync_arm().unwrap();
+            conn.ts_arm(0x1, EdgeMode::Both).unwrap();
+            assert_eq!(conn.sync_status().unwrap().state, SyncServo::Holdover);
+            let r = conn.ts_get(10).unwrap();
+            assert_eq!(
+                (r.events[0].ticks, r.events[0].kind),
+                (9_000_000, TimeKind::Holdover)
+            );
+            assert!(conn.ts_status().unwrap().armed);
+        },
+    );
 }
 
 // ---------------------------------------------------------- scenarios: sync
 
 #[test]
-fn sync_master_start_count_stop() {
-    run_case("sync", "sync master -> start -> count -> stop", |conn| {
-        conn.sync_master().unwrap();
-        conn.sync_start().unwrap();
-        // `sync count` is a single `OK clocks=N` line: no counted read.
-        let counts: Vec<u64> = (0..4).map(|_| conn.sync_count().unwrap()).collect();
-        assert_eq!(counts, [0, 1000, 1000, 1001]);
-        conn.sync_stop().unwrap();
-        assert!(matches!(
-            conn.sync_count().unwrap_err(),
-            SdkError::SyncState
-        ));
-    });
+fn sync_master_start_status_stop() {
+    run_case(
+        "sync",
+        "sync master -> start -> the master hears its own pulses and locks on them",
+        |conn| {
+            conn.sync_master(Some(150_000)).unwrap();
+            conn.sync_start().unwrap();
+            let states: Vec<_> = (0..3)
+                .map(|_| {
+                    let st = conn.sync_status().unwrap();
+                    (st.state, st.seen_tick, st.period_tick, st.start)
+                })
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    (SyncServo::Acquiring, 0, 150_000, SyncStart::Idle),
+                    (SyncServo::Acquiring, 150_000, 150_000, SyncStart::Idle),
+                    (SyncServo::Locked, 150_000, 150_000, SyncStart::Idle),
+                ]
+            );
+        },
+    );
+}
+
+#[test]
+fn sync_period_reads_and_sets_with_the_state_rules() {
+    run_case_prefix(
+        "sync",
+        "sync period: reads the period, sets it while unsynced",
+        |conn| {
+            assert_eq!(conn.sync_period().unwrap(), 150_000);
+            assert_eq!(conn.sync_set_period(15_000).unwrap(), 15_000);
+            assert_eq!(conn.sync_period().unwrap(), 15_000);
+            // The range is the device's: it answers, the SDK does not guess.
+            assert!(matches!(
+                conn.sync_set_period(999).unwrap_err(),
+                SdkError::BadParam
+            ));
+        },
+    );
+}
+
+#[test]
+fn sync_start_at_errors_are_typed() {
+    run_case_prefix(
+        "sync",
+        "sync start_at is refused while the servo is not locked",
+        |conn| {
+            assert!(matches!(
+                conn.sync_start_at(1_000_000, PatternMode::Once, 0)
+                    .unwrap_err(),
+                SdkError::SyncState
+            ));
+        },
+    );
+    run_case_prefix(
+        "sync",
+        "sync start_at: a time that has passed, or is closer than 1 ms, is ERR SYNC_START_PAST",
+        |conn| {
+            conn.sync_master(Some(150_000)).unwrap();
+            conn.sync_start().unwrap();
+            assert!(matches!(
+                conn.sync_start_at(1, PatternMode::Once, 0).unwrap_err(),
+                SdkError::SyncStartPast
+            ));
+        },
+    );
 }
 
 #[test]
 fn sync_state_errors_are_typed() {
     run_case(
         "sync",
-        "sync arm: slave-armed state, every other transition is refused",
+        "sync arm: acquiring state, every other transition is refused",
         |conn| {
             conn.sync_arm().unwrap();
             assert!(matches!(conn.sync_arm().unwrap_err(), SdkError::SyncState));
             assert!(matches!(
-                conn.sync_master().unwrap_err(),
+                conn.sync_master(Some(150_000)).unwrap_err(),
                 SdkError::SyncState
             ));
             assert!(matches!(
@@ -913,63 +1009,175 @@ fn sync_state_errors_are_typed() {
             ));
             assert!(matches!(conn.sync_stop().unwrap_err(), SdkError::SyncState));
             assert!(matches!(
-                conn.sync_count().unwrap_err(),
+                conn.sync_start_at(1, PatternMode::Once, 0).unwrap_err(),
                 SdkError::SyncState
             ));
+            assert!(matches!(
+                conn.sync_set_period(15_000).unwrap_err(),
+                SdkError::SyncState
+            ));
+            assert_eq!(conn.sync_status().unwrap().state, SyncServo::Acquiring);
         },
     );
-    run_case("sync", "sync disarm is always OK, also when idle", |conn| {
+    run_case_prefix("sync", "sync disarm leaves the acquiring state", |conn| {
+        conn.sync_arm().unwrap();
         conn.sync_disarm().unwrap();
-        conn.sync_disarm().unwrap();
+        assert_eq!(conn.sync_status().unwrap().state, SyncServo::Unsynced);
     });
+    run_case(
+        "sync",
+        "sync disarm is always OK, also when unsynced",
+        |conn| {
+            conn.sync_disarm().unwrap();
+            conn.sync_disarm().unwrap();
+        },
+    );
 }
 
 // --------------------------------------------------------- scenarios: events
 
+/// One event block of the transcript: a rise of pin `pin` at `ticks`.
+fn rise(seq: u16, ticks: u64, inputs: u32) -> EventBlock {
+    EventBlock {
+        seq,
+        stall: false,
+        end: false,
+        lost: 0,
+        kind: TimeKind::Local,
+        events: vec![InputEvent { ticks, inputs }],
+    }
+}
+
 #[test]
-fn input_events_are_pushed_after_subscribe() {
-    run_case("events", "INPUT: every change on an edge pin", |conn| {
+fn input_events_are_pushed_as_ts_blocks_after_subscribe() {
+    run_case("stream", "stream_event_leaves_with_the_timer", |conn| {
         let events = conn.subscribe_events().unwrap();
-        let timeout = Duration::from_secs(1);
+        // 5 us after the subscription: 750 ticks of the 150 MHz time base.
         assert_eq!(
-            events.recv_timeout(timeout).unwrap(),
-            PushEvent::InputChange { inputs: 1, t_us: 5 }
-        );
-        assert_eq!(
-            events.recv_timeout(timeout).unwrap(),
-            PushEvent::InputChange { inputs: 0, t_us: 8 }
+            events.recv_timeout(Duration::from_secs(1)).unwrap(),
+            PushEvent::Events(rise(0, 750, 1))
         );
     });
 }
 
 #[test]
-fn pattern_done_and_input_events_arrive_in_order() {
+fn several_changes_in_one_block_keep_their_times_and_pins() {
     run_case(
-        "events",
-        "PATTERN_DONE and INPUT interleave in time order",
+        "stream",
+        "stream_events_within_the_timer_share_a_block",
         |conn| {
-            conn.map_set(&map_out2()).unwrap();
             let events = conn.subscribe_events().unwrap();
-            conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
-            conn.pattern_run_once().unwrap();
-
-            let timeout = Duration::from_secs(1);
-            let seen: Vec<PushEvent> = (0..3)
-                .map(|_| events.recv_timeout(timeout).unwrap())
-                .collect();
-            assert_eq!(
-                seen,
-                [
-                    PushEvent::InputChange {
-                        inputs: 0x10,
-                        t_us: 2
-                    },
-                    PushEvent::PatternDone { loops: 1 },
-                    PushEvent::InputChange { inputs: 0, t_us: 4 },
-                ]
-            );
+            let PushEvent::Events(block) = events.recv_timeout(Duration::from_secs(1)).unwrap()
+            else {
+                panic!("not a block");
+            };
+            let got: Vec<(u64, u32)> = block.events.iter().map(|e| (e.ticks, e.inputs)).collect();
+            // Pin 0 up, down, then pins 0 and 1 together (a full snapshot).
+            assert_eq!(got, [(750, 1), (1200, 0), (1350, 3)]);
         },
     );
+}
+
+#[test]
+fn a_loss_the_device_counted_travels_in_the_next_block() {
+    run_case(
+        "stream",
+        "stream_loss_is_counted_and_later_data_restores",
+        |conn| {
+            let events = conn.subscribe_events().unwrap();
+            let timeout = Duration::from_secs(1);
+            assert_eq!(
+                events.recv_timeout(timeout).unwrap(),
+                PushEvent::Events(rise(0, 750, 1))
+            );
+            // 7 events torn by the DMA ring: reported in the block's `lost`,
+            // and the block numbers are continuous, so the host adds nothing.
+            let PushEvent::Events(second) = events.recv_timeout(timeout).unwrap() else {
+                panic!("not a block");
+            };
+            assert_eq!((second.seq, second.lost, second.stall), (1, 7, false));
+            assert_eq!(second.events[0].inputs, 0);
+            assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+        },
+    );
+    run_case(
+        "stream",
+        "stream_stall_is_flagged_without_a_count",
+        |conn| {
+            let events = conn.subscribe_events().unwrap();
+            let timeout = Duration::from_secs(1);
+            events.recv_timeout(timeout).unwrap();
+            let PushEvent::Events(second) = events.recv_timeout(timeout).unwrap() else {
+                panic!("not a block");
+            };
+            assert!(second.stall);
+            assert_eq!(second.lost, 0);
+        },
+    );
+}
+
+#[test]
+fn commands_are_answered_while_the_stream_runs() {
+    // AC9: the receiving thread is apart from the response path. While
+    // `subscribe on` is in effect the timestamp commands answer BUSY and
+    // `ts status` still works, and the blocks keep coming.
+    run_case_prefix(
+        "stream",
+        "stream_ts_commands_are_busy_while_streaming",
+        |conn| {
+            let _events = conn.subscribe_events().unwrap();
+            assert!(matches!(
+                conn.ts_arm(0x1, EdgeMode::Both).unwrap_err(),
+                SdkError::Busy
+            ));
+            assert!(matches!(conn.ts_disarm().unwrap_err(), SdkError::Busy));
+            assert!(matches!(conn.ts_get(5).unwrap_err(), SdkError::Busy));
+            let status = conn.ts_status().unwrap();
+            assert!(status.armed);
+            assert_eq!((status.pending, status.maxused), (0, 0));
+        },
+    );
+}
+
+#[test]
+fn a_subscribe_refused_while_ts_is_armed_leaves_no_subscriber() {
+    run_case_prefix(
+        "stream",
+        "stream_subscribe_while_ts_is_armed_is_busy",
+        |conn| {
+            conn.ts_arm(0x1, EdgeMode::Both).unwrap();
+            assert!(matches!(
+                conn.subscribe_events().unwrap_err(),
+                SdkError::Busy
+            ));
+            conn.ts_disarm().unwrap();
+            let _events = conn.subscribe_events().unwrap();
+        },
+    );
+}
+
+#[test]
+fn pattern_done_and_input_blocks_arrive_in_order() {
+    run_case("stream", "stream_does_not_hold_back_other_events", |conn| {
+        conn.map_set(&map_out2()).unwrap();
+        let events = conn.subscribe_events().unwrap();
+        conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
+        conn.pattern_run_once().unwrap();
+
+        let timeout = Duration::from_secs(1);
+        let seen: Vec<PushEvent> = (0..2)
+            .map(|_| events.recv_timeout(timeout).unwrap())
+            .collect();
+        // The completion is pushed at its own time; the block follows
+        // with the timer (pin 4 rose 300 ticks after the start).
+        assert_eq!(
+            seen,
+            [
+                PushEvent::PatternDone { loops: 1 },
+                PushEvent::Events(rise(0, 300, 0x10)),
+            ]
+        );
+    });
 }
 
 #[test]
@@ -1023,13 +1231,19 @@ fn help_is_a_counted_response() {
 
 // -------------------------------------------------------- scenarios: safety
 
+/// The digital I/O map a `map get` line (without `v=` and `fn_count=`) says.
+fn parse_pins(fields: &str) -> PinMap {
+    tcapi_sdk::protocol::parse_map(&format!("v=3 fn_count=0 {fields}"))
+        .unwrap()
+        .pins
+}
+
 /// MAP A of `protocol/golden/safety.txt`: GP0-GP3 outputs, default 0.
 fn safety_map_a() -> PinMap {
-    PinMap::parse_get(
-        "v=2 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 \
+    parse_pins(
+        "flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 \
          opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0",
     )
-    .unwrap()
 }
 
 #[test]
@@ -1071,13 +1285,10 @@ fn exclusive_violations_are_typed_with_group_and_mask() {
 #[test]
 fn exclusive_groups_round_trip_through_excl_get() {
     run_case("safety", "safety_excl_set_get_roundtrip", |conn| {
-        conn.map_set(
-            &PinMap::parse_get(
-                "v=2 flags=0x00 dir=0x0000ffff pu=0x00000000 pd=0x0c7f0000 def=0x00000000 \
+        conn.map_set(&parse_pins(
+            "flags=0x00 dir=0x0000ffff pu=0x00000000 pd=0x0c7f0000 def=0x00000000 \
              opol=0x00000000 ipol=0x00000000 edge=0x0c7f0000",
-            )
-            .unwrap(),
-        )
+        ))
         .unwrap();
         assert!(conn.excl_get().unwrap().is_empty());
         conn.excl_set(&[0xc]).unwrap();
@@ -1160,13 +1371,10 @@ fn rstinfo_and_pads_match_the_golden_transcripts() {
         assert_eq!(conn.raw("RSTINFO 1").unwrap(), ["ERR BAD_PARAM"]);
     });
     run_case("safety", "safety_pads_reports_out_and_pad", |conn| {
-        conn.map_set(
-            &PinMap::parse_get(
-                "v=2 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 \
+        conn.map_set(&parse_pins(
+            "flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 \
                  opol=0x00000001 ipol=0x00000000 edge=0x0c7ffff0",
-            )
-            .unwrap(),
-        )
+        ))
         .unwrap();
         let pads = conn.pads().unwrap();
         assert_eq!((pads.out, pads.pad), (0, 0));
@@ -1183,7 +1391,7 @@ fn rstinfo_and_pads_match_the_golden_transcripts() {
 fn busy_errors_are_typed() {
     run_case(
         "errors",
-        "ERR BUSY: pattern add and map set while running",
+        "ERR BUSY: pattern add and map stage+commit while running",
         |conn| {
             conn.map_set(&map_b()).unwrap();
             conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
@@ -1225,7 +1433,7 @@ fn no_resource_errors_are_typed() {
     run_case("errors", "ERR NO_RESOURCE", |conn| {
         assert!(matches!(
             conn.write(0x1, 0x1).unwrap_err(),
-            SdkError::NoResource
+            SdkError::NoResource { .. }
         ));
         let all_out = PinMap {
             direction: VALID_DIO_MASK,
@@ -1234,14 +1442,17 @@ fn no_resource_errors_are_typed() {
             ..PinMap::default()
         };
         conn.map_set(&all_out).unwrap();
-        assert!(matches!(conn.read().unwrap_err(), SdkError::NoResource));
+        assert!(matches!(
+            conn.read().unwrap_err(),
+            SdkError::NoResource { .. }
+        ));
         assert!(matches!(
             conn.ts_arm(0x1, EdgeMode::Both).unwrap_err(),
-            SdkError::NoResource
+            SdkError::NoResource { .. }
         ));
         assert!(matches!(
             conn.subscribe_events().unwrap_err(),
-            SdkError::NoResource
+            SdkError::NoResource { .. }
         ));
     });
 }

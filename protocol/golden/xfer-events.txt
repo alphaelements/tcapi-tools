@@ -1,0 +1,121 @@
+# proto=2
+# generated_by=hand
+# fw_commit=484f3af42834
+#
+# Codec vectors for the event block of docs/30-usb-protocol.md section 14.2
+# (`xfer-spec`). Unlike the other files here, this is not a request/response
+# replay transcript: `subscribe on` does not yet emit `! TS` blocks (the
+# delivery, `xfer-fw-stream`, is not implemented), so there is no firmware
+# session to record. Each case instead pairs the decoded event list (what a
+# reference decoder must recover) with the exact block bytes and the `! TS`
+# line the device would send (base64 of those bytes). The block codec
+# (`src/xfer/`, `xfer-fw-codec`) reproduces every case byte for byte and
+# decodes it back (`xfer::tests::test_golden_*`). Still not in
+# `check_golden.py`'s FILES/FORMS/EVENTS lists nor replayed by the sim: that
+# happens when `subscribe on` emits blocks (see protocol/golden/README.md,
+# "Revision log", revision 7).
+#
+# Format: one case per block below, separated by a blank line.
+#
+#   # --- <name> ---
+#   # decoded: flags=<bits> seq=<n> lost=<n> time0=<n> time_kind0=<0|1|2> pins0=0x%08x
+#   # decoded: event dt=<n> pins=0x%08x   (one line per event, in order; absent if count=0)
+#   bytes: <hex, no spaces, no CRC (X-D7: sequence-number-only loss detection)>
+#   line: ! TS <base64>
+
+# --- empty: no events, no loss, local time_kind, header-only block ---
+# the minimum block: 9 bytes (head 1 + seq 2 + count 2 + lost 1 + time0 1 + time_kind0 1 + pins0 1)
+# decoded: flags=0 seq=0 lost=0 time0=0 time_kind0=0 pins0=0x00000000
+bytes: 100000000000000000
+line: ! TS EAAAAAAAAAAA
+
+# --- one_event_rise: single pin rising edge, one-byte dt ---
+# decoded: flags=0 seq=1 lost=0 time0=1000 time_kind0=0 pins0=0x00000000
+# decoded: event dt=500 pins=0x00000001
+bytes: 100100010000e8070000f40301
+line: ! TS EAEAAQAA6AcAAPQDAQ==
+
+# --- one_event_fall: single pin falling edge after a nonzero pins0 ---
+# decoded: flags=0 seq=2 lost=0 time0=2000 time_kind0=0 pins0=0x00000001
+# decoded: event dt=500 pins=0x00000000
+bytes: 100200010000d00f0001f40300
+line: ! TS EAIAAQAA0A8AAfQDAA==
+
+# --- multi_pin_same_time: two pins change together (SPEC-XFER-ENC-002 AC2, escape path) ---
+# diff = pins0 ^ pins = 0x3 is not a single bit, so the event carries the full new snapshot
+# (change byte 0x80) instead of the one-bit form
+# decoded: flags=0 seq=3 lost=0 time0=0 time_kind0=1 pins0=0x00000000
+# decoded: event dt=10 pins=0x00000003
+bytes: 1003000100000001000a8003
+line: ! TS EAMAAQAAAAEACoAD
+
+# --- loss_then_event: a counted gap (lost=5) precedes the first event after it ---
+# decoded: flags=0 seq=4 lost=5 time0=123456 time_kind0=1 pins0=0x00000000
+# decoded: event dt=1 pins=0x00000001
+bytes: 100400010005c0c40701000101
+line: ! TS EAQAAQAFwMQHAQABAQ==
+
+# --- large_dt: dt just under the 1-second rollover threshold (149,999,999 ticks at tick_hz=150e6) ---
+# a dt of 1 second or more forces a new reference block instead (section 14.3); this vector is the
+# largest dt that still fits in one event of the same block
+# decoded: flags=0 seq=5 lost=0 time0=0 time_kind0=2 pins0=0x00000000
+# decoded: event dt=149999999 pins=0x00000001
+bytes: 100500010000000200ffa2c34701
+line: ! TS EAUAAQAAAAIA/6LDRwE=
+
+# --- seq_wrap: the 16-bit sequence number at its maximum value, about to wrap to 0 ---
+# decoded: flags=0 seq=65535 lost=0 time0=0 time_kind0=0 pins0=0x00000000
+# decoded: event dt=1 pins=0x00000001
+bytes: 10ffff0100000000000101
+line: ! TS EP//AQAAAAAAAQE=
+
+# --- end_flag: the last block of a stream (subscribe off), FLAG_END set, a counted loss still attached ---
+# decoded: flags=2 seq=6 lost=2 time0=50 time_kind0=0 pins0=0x00000000
+# decoded: event dt=5 pins=0x00000001
+bytes: 1206000100023200000501
+line: ! TS EgYAAQACMgAABQE=
+
+# --- stall_flag: FLAG_STALL set (PIO FIFO overrun, unknown count), lost=0 for the counted path ---
+# STALL and lost are independent: STALL marks an unknown-count loss, lost=0 means no *counted* loss
+# accompanies it in this block
+# decoded: flags=1 seq=7 lost=0 time0=10 time_kind0=0 pins0=0x00000000
+# decoded: event dt=3 pins=0x00000001
+bytes: 1107000100000a00000301
+line: ! TS EQcAAQAACgAAAwE=
+
+# --- dt_leb_boundaries: every LEB128 length boundary of dt (section 14.3): 0, 127 | 128, 16383 | 16384, 2097151 | 2097152, 268435455 | 268435456, 2^32-1 ---
+# decoded: flags=0 seq=8 lost=0 time0=0 time_kind0=0 pins0=0x00000000
+# decoded: event dt=0 pins=0x00000001
+# decoded: event dt=127 pins=0x00000000
+# decoded: event dt=128 pins=0x00000001
+# decoded: event dt=16383 pins=0x00000000
+# decoded: event dt=16384 pins=0x00000001
+# decoded: event dt=2097151 pins=0x00000000
+# decoded: event dt=2097152 pins=0x00000001
+# decoded: event dt=268435455 pins=0x00000000
+# decoded: event dt=268435456 pins=0x00000001
+# decoded: event dt=4294967295 pins=0x00000000
+bytes: 1008000a000000000000017f00800101ff7f0080800101ffff7f008080800101ffffff7f00808080800101ffffffff0f00
+line: ! TS EAgACgAAAAAAAAF/AIABAf9/AICAAQH//38AgICAAQH///9/AICAgIABAf////8PAA==
+
+# --- pin_extremes_and_snapshots: pin 31 (change byte 0x3F), all pins at once, back to zero, an unchanged state (all via the 0x80 escape except the first) ---
+# decoded: flags=0 seq=9 lost=0 time0=40 time_kind0=1 pins0=0x00000000
+# decoded: event dt=1 pins=0x80000000
+# decoded: event dt=1 pins=0xffffffff
+# decoded: event dt=1 pins=0x00000000
+# decoded: event dt=1 pins=0x00000000
+# decoded: event dt=2 pins=0x80000001
+# decoded: event dt=3 pins=0x7fffffff
+bytes: 100900060000280100013f0180ffffffff0f018000018000028081808080080380ffffffff07
+line: ! TS EAkABgAAKAEAAT8BgP////8PAYAAAYAAAoCBgICACAOA/////wc=
+
+# --- time_64bit_and_big_lost: 64-bit time0 (ten-byte LEB128) and a two-byte lost count, holdover time_kind ---
+# decoded: flags=0 seq=10 lost=300 time0=18446744073709551360 time_kind0=2 pins0=0x0c7fffff
+# decoded: event dt=255 pins=0x0c7ffffe
+bytes: 100a000100ac0280feffffffffffffff0102ffffff63ff0100
+line: ! TS EAoAAQCsAoD+/////////wEC////Y/8BAA==
+
+# --- loss_only_end: count=0 block at the end of a stream: loss and STALL reported with no event, END set ---
+# decoded: flags=3 seq=11 lost=1000 time0=987654321 time_kind0=1 pins0=0x00000005
+bytes: 130b000000e807b1d1f9d6030105
+line: ! TS EwsAAADoB7HR+dYDAQU=

@@ -3,7 +3,7 @@
 
 use assert_matches::assert_matches;
 use tcapi_sdk::{
-    ch_to_gp, gp_to_ch, hold_ticks_from_ns, pin_label, PatternStep, PinMap, SdkError,
+    ch_to_gp, gp_to_ch, hold_ticks_from_ns, pin_label, PatternStep, PinMap, SdkError, TimeKind,
     TimestampEvent, DIO_CHANNELS, PATTERN_TICK_NS, VALID_DIO_MASK,
 };
 
@@ -252,30 +252,92 @@ fn validate_rejects_edge_outside_input_pins() {
     );
 }
 
-// --- map text round trip (R-M3) ---
+// --- map staging (map set no longer exists; docs/20-pin-map.md section 8.2) ---
 
-#[test]
-fn to_set_args_is_the_map_get_payload_and_round_trips() {
-    let line = "v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 \
-                def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0";
-    let map = PinMap::parse_get(line).unwrap();
-    assert_eq!(map.direction, 0x0f);
-    assert_eq!(map.pull_up, 0xf0);
-    assert_eq!(map.pull_down, 0x0c7f_ff00);
-    assert_eq!(map.out_default, 5);
-    assert_eq!(map.out_polarity, 8);
-    assert_eq!(map.in_polarity, 0x100);
-    assert_eq!(map.edge, 0x0c7f_fff0);
-    assert_eq!(map.to_set_args().unwrap(), line);
+/// The items of a staged map, rows rejoined: `version=3;[pins];GP0=...`.
+fn staged_items(lines: &[String]) -> Vec<String> {
+    lines[1..]
+        .iter()
+        .flat_map(|l| {
+            let data = l.split_once(" data=").expect("row has data=").1;
+            data.split(';').map(str::to_string).collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 #[test]
-fn to_set_args_refuses_an_invalid_map() {
+fn stage_commands_state_every_pin_in_rows_of_at_most_256_bytes() {
+    let lines = PinMap::default().to_stage_commands().unwrap();
+    let n = lines.len() - 1;
+    assert_eq!(lines[0], format!("map stage count={n}"));
+    for (i, line) in lines[1..].iter().enumerate() {
+        assert!(
+            line.starts_with(&format!("map stage row={i} of={n} data=")),
+            "{line}"
+        );
+        assert!(line.len() <= 256, "{} bytes: {line}", line.len());
+    }
+    let items = staged_items(&lines);
+    assert_eq!(&items[..2], ["version=3", "[pins]"]);
+    // 23 pins GP0-GP22 and GP26, GP27: 25 items, none cut by a row break.
+    assert_eq!(items.len(), 2 + 25);
+    assert_eq!(items[2], "GP0=dir=in,pull=down,invert=false,edge=true");
+    assert_eq!(items[24], "GP22=dir=in,pull=down,invert=false,edge=true");
+    assert_eq!(items[25], "GP26=dir=in,pull=down,invert=false,edge=true");
+    assert_eq!(items[26], "GP27=dir=in,pull=down,invert=false,edge=true");
+}
+
+#[test]
+fn stage_commands_carry_direction_pulls_polarity_and_edges() {
+    let map = PinMap {
+        direction: 0b0011,
+        out_default: 0b0001,
+        out_polarity: 0b0010,
+        pull_up: 1 << 4,
+        pull_down: 1 << 5,
+        in_polarity: 1 << 6,
+        edge: (1 << 4) | (1 << 27),
+        ..PinMap::default()
+    };
+    let items = staged_items(&map.to_stage_commands().unwrap());
+    let pin = |gp: &str| {
+        items
+            .iter()
+            .find(|i| i.starts_with(&format!("{gp}=")))
+            .unwrap()
+    };
+    assert_eq!(pin("GP0"), "GP0=dir=out,def=true,invert=false");
+    assert_eq!(pin("GP1"), "GP1=dir=out,def=false,invert=true");
+    assert_eq!(pin("GP4"), "GP4=dir=in,pull=up,invert=false,edge=true");
+    assert_eq!(pin("GP5"), "GP5=dir=in,pull=down,invert=false,edge=false");
+    assert_eq!(pin("GP6"), "GP6=dir=in,pull=none,invert=true,edge=false");
+    assert_eq!(pin("GP27"), "GP27=dir=in,pull=none,invert=false,edge=true");
+}
+
+#[test]
+fn stage_commands_for_all_outputs_still_fit_the_line_limit() {
+    // Output items are shorter than input items; the widest row indexes
+    // (two digits) are budgeted for.
+    let all_out = PinMap {
+        direction: VALID_DIO_MASK,
+        pull_down: 0,
+        edge: 0,
+        ..PinMap::default()
+    };
+    for map in [all_out, PinMap::default()] {
+        for line in map.to_stage_commands().unwrap() {
+            assert!(line.len() <= 256, "{line}");
+        }
+    }
+}
+
+#[test]
+fn stage_commands_refuse_an_invalid_map() {
     let bad = PinMap {
         flags: 1,
         ..base_map()
     };
-    assert_matches!(bad.to_set_args(), Err(SdkError::InvalidArgument(_)));
+    assert_matches!(bad.to_stage_commands(), Err(SdkError::InvalidArgument(_)));
 }
 
 // --- pattern step / ticks (R-PT5) ---
@@ -352,23 +414,18 @@ fn pattern_step_validation() {
     );
 }
 
-// --- timestamp ns (R-TS1) ---
+// --- timestamps are device ticks on the wire's time base ---
 
 #[test]
-fn timestamp_ns_uses_phase_only_when_sync_is_active() {
-    let synced = TimestampEvent {
+fn timestamp_event_serializes_ticks_and_kind() {
+    let ev = TimestampEvent {
         inputs: 1,
-        raw_count: 1000,
-        raw_phase: 7,
-        sync_active: true,
+        ticks: u64::MAX,
+        kind: TimeKind::Holdover,
     };
-    assert_eq!(synced.ns(40), 1_000_280);
-    assert_eq!(synced.ns(50), 1_000_350);
-
-    let free_running = TimestampEvent {
-        sync_active: false,
-        raw_phase: 0,
-        ..synced
-    };
-    assert_eq!(free_running.ns(40), 1_000_000);
+    let json = serde_json::to_value(ev).unwrap();
+    assert_eq!(json["kind"], "holdover");
+    assert_eq!(json["ticks"], u64::MAX);
+    let back: TimestampEvent = serde_json::from_value(json).unwrap();
+    assert_eq!(back, ev);
 }

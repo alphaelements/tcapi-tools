@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=b3b07c8
+# fw_commit=484f3af42834
 
 # --- ERR BAD_PARAM: malformed or out-of-range argument ---
 > ping abc
@@ -11,12 +11,30 @@
 < ERR BAD_PARAM
 
 # --- ERR BAD_MAP: map violates a validity rule ---
-> map set flags=0x00 dir=0x01000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-
-# --- ERR BUSY: pattern add and map set while running, ts arm while armed ---
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=1
 < OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out,pull=up
+< OK
+> map commit
+< ERR BAD_MAP pins
+
+# --- ERR BUSY: pattern add and map stage+commit while running, ts arm while armed ---
+> map stage count=6
+< OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x1:5 0x0:10
 < OK total=2
 > pattern run loop 5
@@ -77,7 +95,7 @@
 < ERR SYNC_STATE
 > sync stop
 < ERR SYNC_STATE
-> sync count
+> sync start_at 1
 < ERR SYNC_STATE
 > sync arm
 < OK
@@ -87,8 +105,20 @@
 # --- ERR NO_RESOURCE: operations that need a pin group that is not configured ---
 > write 0x1 0x1
 < ERR NO_RESOURCE
-> map set flags=0x00 dir=0x0c7fffff pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
+> map stage count=5
 < OK
+> map stage row=0 of=5 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=false,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=out,def=false,invert=false
+< OK
+> map stage row=1 of=5 data=GP5=dir=out,def=false,invert=false;GP6=dir=out,def=false,invert=false;GP7=dir=out,def=false,invert=false;GP8=dir=out,def=false,invert=false;GP9=dir=out,def=false,invert=false
+< OK
+> map stage row=2 of=5 data=GP10=dir=out,def=false,invert=false;GP11=dir=out,def=false,invert=false;GP12=dir=out,def=false,invert=false;GP13=dir=out,def=false,invert=false;GP14=dir=out,def=false,invert=false
+< OK
+> map stage row=3 of=5 data=GP15=dir=out,def=false,invert=false;GP16=dir=out,def=false,invert=false;GP17=dir=out,def=false,invert=false;GP18=dir=out,def=false,invert=false;GP19=dir=out,def=false,invert=false
+< OK
+> map stage row=4 of=5 data=GP20=dir=out,def=false,invert=false;GP21=dir=out,def=false,invert=false;GP22=dir=out,def=false,invert=false;GP26=dir=out,def=false,invert=false;GP27=dir=out,def=false,invert=false
+< OK
+> map commit
+< OK count=0
 > read
 < ERR NO_RESOURCE
 > ts arm 0x1 both
@@ -140,19 +170,17 @@
 > pattern status
 < OK state=idle step=0 loops=0 total=0
 
-# --- ERR UNKNOWN_CMD: removed v1 sync verbs ---
+# --- ERR UNKNOWN_CMD: removed v1 sync verbs (sync count is replaced by sync status) ---
 > sync fire
 < ERR UNKNOWN_CMD
 > sync result
 < ERR UNKNOWN_CMD
+> sync count
+< ERR UNKNOWN_CMD
 
 # --- ERR BAD_PARAM: removed map forms ---
-> map set 010C0C0B02010000000000000000000000000000000000000000
-< ERR BAD_PARAM
-> map set dir=0x00000003
-< ERR BAD_PARAM
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
 # --- ERR LINE_TOO_LONG: 257 bytes ---
 # R-T1
@@ -208,26 +236,58 @@
 < ERR BAD_PARAM
 > sync disarm 1
 < ERR BAD_PARAM
-> sync count 1
+> sync status 1
+< ERR BAD_PARAM
+> sync start_at
+< ERR BAD_PARAM
+> sync start_at 1 sometimes
 < ERR BAD_PARAM
 > help me
 < ERR BAD_PARAM
 
 # --- reset and bootsel with an argument do nothing ---
 # ASSUMPTION: strict trailing-token check also protects the destructive commands
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > reset now
 < ERR BAD_PARAM
 > bootsel now
 < ERR BAD_PARAM
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
 
 # --- ERR FAILSAFE: an output instruction that leaves def while the failsafe latch is set ---
 # the latch is set here by the watchdog; see safety.txt for the whole rule
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=false,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > wdog 100
 < OK
 ~ advance us=100000
@@ -241,8 +301,22 @@
 
 # --- ERR EXCLUSIVE: two pins of an exclusive group ON, with the group number and its mask ---
 # ERR EXCLUSIVE is the only error that carries key=value tokens after the name
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=false,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > excl set 0xc
 < OK
 > write 0xc 0xc

@@ -102,8 +102,8 @@ fn hw_full_smoke() {
     let caps = conn.caps().expect("caps");
     println!("caps: {caps:?}");
     assert_eq!(caps.dio, 25);
-    assert_eq!(caps.ts_res_ns, 40);
-    assert_eq!(caps.tick_ns, 200);
+    assert_eq!(caps.tick_hz, 150_000_000);
+    assert_eq!(caps.pattern_tick_hz, 5_000_000);
     let info = conn.info().expect("info");
     assert_eq!(info.uid, device.uid);
 
@@ -120,13 +120,13 @@ fn hw_full_smoke() {
     // Only when the persisted map matches the rig wiring. Other devices
     // (no loopback wire) skip this block — `hw_full_smoke` is intended to
     // pass on any healthy Tcapi-DIO.
-    let loopback_rig = original_map.direction & 0xFF == 0x0F;
+    let loopback_rig = original_map.pins.direction & 0xFF == 0x0F;
     if loopback_rig {
         run_loopback_edge_capture(&mut conn);
     } else {
         println!(
             "skipping loopback edge capture (dir=0x{:08x}, expected GP0..3 out / GP4..7 in)",
-            original_map.direction
+            original_map.pins.direction
         );
     }
 
@@ -146,7 +146,7 @@ fn hw_full_smoke() {
     };
     conn.map_set(&work_map).expect("map set");
     let active = conn.map_get().expect("map get after set");
-    assert_eq!(active, work_map);
+    assert_eq!(active.pins, work_map);
 
     // --- write / read / state ---
     conn.write(0x0A5, 0xFFF).expect("write");
@@ -221,14 +221,17 @@ fn hw_full_smoke() {
     let events = conn.subscribe_events().expect("subscribe on");
     drop(events);
 
-    // --- sync (single device): arm/disarm cycle + count is single-line ---
-    conn.sync_master().expect("sync master");
+    // --- sync (single device): master/start/status/stop/disarm cycle ---
+    conn.sync_master(None).expect("sync master");
     conn.sync_start().expect("sync start");
-    let count1 = conn.sync_count().expect("sync count");
     std::thread::sleep(std::time::Duration::from_millis(10));
-    let count2 = conn.sync_count().expect("sync count 2");
-    println!("sync counts: {count1} -> {count2}");
-    assert!(count2 > count1, "sync clock not advancing");
+    let status = conn.sync_status().expect("sync status");
+    println!("sync status: {status:?}");
+    assert_eq!(
+        status.period_tick,
+        conn.sync_period().expect("sync period"),
+        "sync status and sync period disagree"
+    );
     conn.sync_stop().expect("sync stop");
     conn.sync_disarm().expect("sync disarm");
 
@@ -248,7 +251,7 @@ fn hw_full_smoke() {
     );
 
     // --- restore original map and persist ---
-    conn.map_set(&original_map).expect("map restore");
+    conn.map_set(&original_map.pins).expect("map restore");
     conn.map_save().expect("map save");
     let restored = conn.map_get().expect("map get final");
     assert_eq!(restored, original_map);
@@ -282,7 +285,7 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
     // Also force-stop a possibly running pattern, in case a previous test
     // run was aborted mid-flight and the device is still in
     // `state=running step=0 loops=0`.
-    let ts_res_ns = conn.caps().expect("caps").ts_res_ns;
+    let tick_hz = conn.caps().expect("caps").tick_hz;
     let _ = conn.pattern_stop();
     let _ = conn.ts_disarm();
     conn.write(0, 0xF).expect("write clear before arm");
@@ -317,9 +320,10 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
     println!("loopback ts events ({}):", edges.len());
     for (i, e) in edges.iter().enumerate() {
         println!(
-            "  [{i}] inputs=0x{:X} ts_ns={}",
+            "  [{i}] inputs=0x{:X} ticks={} kind={:?}",
             e.inputs & 0xF,
-            e.ns(ts_res_ns)
+            e.ticks,
+            e.kind
         );
     }
 
@@ -355,7 +359,10 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
             "unexpected nibble 0x{n:X} in stream: {nibbles:?}"
         );
     }
-    let ns: Vec<i64> = edges.iter().map(|e| e.ns(ts_res_ns)).collect();
+    let ns: Vec<i64> = edges
+        .iter()
+        .map(|e| (u128::from(e.ticks) * 1_000_000_000 / u128::from(tick_hz)) as i64)
+        .collect();
     for w in ns.windows(2) {
         assert!(w[1] > w[0], "ts not monotonic: {ns:?}");
     }
@@ -377,7 +384,7 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
 
     conn.ts_disarm().expect("ts disarm loopback");
 
-    // --- Pass 2: subscribe on → run → assert ≥1 InputChange push ---
+    // --- Pass 2: subscribe on → run → assert ≥1 `! TS` block of input events ---
     conn.write(0, 0xF).expect("write clear before subscribe");
     std::thread::sleep(std::time::Duration::from_millis(20));
     let events_rx = conn.subscribe_events().expect("subscribe on");
@@ -389,10 +396,15 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     while std::time::Instant::now() < deadline {
         match events_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(PushEvent::InputChange { inputs, .. }) => {
-                println!("  push InputChange inputs=0x{inputs:x}");
-                input_pushes += 1;
+            Ok(PushEvent::Events(block)) => {
+                println!(
+                    "  push TS block seq={} events={}",
+                    block.seq,
+                    block.events.len()
+                );
+                input_pushes += block.events.len();
             }
+            Ok(PushEvent::Loss(loss)) => panic!("stream loss on a quiet link: {loss:?}"),
             Ok(PushEvent::PatternDone { loops }) => {
                 println!("  push PatternDone loops={loops}");
                 pattern_done_seen = true;
@@ -405,7 +417,7 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
     println!("loopback subscribe: input pushes={input_pushes}, pattern_done={pattern_done_seen}");
     assert!(
         input_pushes >= 1,
-        "no ! INPUT push received during loopback pattern"
+        "no input event arrived in a `! TS` block during loopback pattern"
     );
 
     conn.write(0, 0xF).expect("write clear after loopback");

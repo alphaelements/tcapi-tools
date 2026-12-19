@@ -22,6 +22,11 @@ pub const DIO_CHANNELS: u8 = 25;
 /// Pattern tick: one `hold_ticks` unit in nanoseconds.
 pub const PATTERN_TICK_NS: u32 = 200;
 
+/// Most bytes of draft text one `map stage` row carries (`data=`). With the
+/// `map stage row=<i> of=<n> data=` prefix a row stays far below the 256 byte
+/// line limit.
+const STAGE_ROW_DATA_BYTES: usize = 200;
+
 /// First GP pin that is shifted past the unusable GP23-GP25 (ch23 -> GP26).
 const FIRST_RELOCATED_GP: u8 = 26;
 /// First channel that is relocated (ch23).
@@ -77,7 +82,10 @@ pub struct VersionInfo {
     pub protocol_version: u8,
 }
 
-/// `caps` response.
+/// `caps` response (`OK dio=25 out=0 in=25 tick_hz=150000000
+/// pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000
+/// sync_period_max=1500000000 feat=0x000001ff evbuf=16384
+/// warp_max=1500000000`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     /// Number of DIO pins (25).
@@ -86,16 +94,25 @@ pub struct Capabilities {
     pub out: u8,
     /// Pins currently configured as inputs.
     pub r#in: u8,
-    /// Timestamp phase resolution in nanoseconds (40).
-    pub ts_res_ns: u32,
-    /// Pattern tick in nanoseconds (200).
-    pub tick_ns: u32,
+    /// Frequency of the device time base in Hz: the unit of every time value
+    /// (`ts get` `t=`, `sync` ticks, `! TS` times). 150 MHz on the RP2350.
+    pub tick_hz: u32,
+    /// Frequency of the pattern step clock in Hz (`hold_ticks` unit).
+    pub pattern_tick_hz: u32,
     /// Maximum number of pattern steps.
     pub pattern_max: u16,
     /// Timestamp ring capacity in events.
-    pub ring: u16,
+    pub ring: u32,
+    /// Shortest sync period the device accepts, in ticks.
+    pub sync_period_min: u32,
+    /// Longest sync period the device accepts, in ticks.
+    pub sync_period_max: u32,
     /// Feature bit mask (`FEAT_*`).
     pub features: u32,
+    /// Capacity of the device event buffer behind `subscribe on`, in events.
+    pub evbuf: u32,
+    /// Largest correction the sync servo applies to the local clock, in ticks.
+    pub warp_max: u32,
 }
 
 /// `caps.features` bit 0: multi-device clock sync (`SYNC_*` commands).
@@ -123,6 +140,9 @@ pub const FEAT_USBSAFE: u32 = 0x40;
 /// `caps.features` bit 7: `pads`.
 pub const FEAT_PADS: u32 = 0x80;
 
+/// `caps.features` bit 8: `sync start_at`.
+pub const FEAT_START_AT: u32 = 0x100;
+
 /// One feature bit of `caps feat=` (protocol-reference.md section 4,
 /// `caps`). A host sends a command only when its bit is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,11 +164,13 @@ pub enum Feature {
     UsbSafe,
     /// Bit 7: `pads`.
     Pads,
+    /// Bit 8: `sync start_at`.
+    StartAt,
 }
 
 impl Feature {
     /// Every defined feature, in bit order (bit 0 first).
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 9] = [
         Feature::Sync,
         Feature::Reset,
         Feature::Wdog,
@@ -157,10 +179,11 @@ impl Feature {
         Feature::RstInfo,
         Feature::UsbSafe,
         Feature::Pads,
+        Feature::StartAt,
     ];
 
-    /// The mask of all defined feature bits (bits 0-7).
-    pub const MASK: u32 = 0xff;
+    /// The mask of all defined feature bits (bits 0-8).
+    pub const MASK: u32 = 0x1ff;
 
     /// The `caps.features` bit of this feature.
     pub const fn bit(self) -> u32 {
@@ -173,6 +196,7 @@ impl Feature {
             Feature::RstInfo => FEAT_RSTINFO,
             Feature::UsbSafe => FEAT_USBSAFE,
             Feature::Pads => FEAT_PADS,
+            Feature::StartAt => FEAT_START_AT,
         }
     }
 }
@@ -365,8 +389,9 @@ pub struct IoState {
     pub outputs: u32,
 }
 
-/// v2 pin map: 32 bytes on the binary protocol, 8 `key=value` fields on the
-/// text protocol. All masks are physical GP bits.
+/// The digital I/O part of the pin map: the 8 `key=value` fields of `map get`
+/// (`v=3 fn_count=<n> flags=... edge=...`). All masks are physical GP bits.
+/// Pins owned by a function instance appear in none of the masks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinMap {
     /// Reserved, must be 0 in v2.
@@ -383,7 +408,7 @@ pub struct PinMap {
     pub out_polarity: u32,
     /// `ipol`: input polarity inversion (inputs only).
     pub in_polarity: u32,
-    /// `edge`: inputs watched for `! INPUT` change events.
+    /// `edge`: inputs watched for input events (`subscribe on`, `ts arm`).
     pub edge: u32,
 }
 
@@ -444,29 +469,76 @@ impl PinMap {
         Ok(())
     }
 
-    /// Arguments for `map set`, which equal the payload of a `map get`
-    /// response (R-M3). Refuses to encode an invalid map.
-    pub fn to_set_args(&self) -> Result<String> {
+    /// The `map stage` command lines that load this map as a draft
+    /// (docs/20-pin-map.md section 8.2): `map stage count=<n>` followed by
+    /// `map stage row=<i> of=<n> data=<items>` lines of at most
+    /// [`protocol::MAX_LINE_BYTES`] bytes (in practice about 230). Every DIO pin is stated, so the
+    /// draft equals this map and has no function instances. Refuses to
+    /// encode an invalid map.
+    pub fn to_stage_commands(&self) -> Result<Vec<String>> {
         self.validate()?;
-        Ok(format!(
-            "v={PROTO_VERSION} flags={:#04x} dir={:#010x} pu={:#010x} pd={:#010x} \
-             def={:#010x} opol={:#010x} ipol={:#010x} edge={:#010x}",
-            self.flags,
-            self.direction,
-            self.pull_up,
-            self.pull_down,
-            self.out_default,
-            self.out_polarity,
-            self.in_polarity,
-            self.edge
-        ))
+        let mut items = vec!["version=3".to_string(), "[pins]".to_string()];
+        for gp in 0..32u8 {
+            let bit = 1u32 << gp;
+            if VALID_DIO_MASK & bit == 0 {
+                continue;
+            }
+            let invert = |mask: u32| mask & bit != 0;
+            let attrs = if self.direction & bit != 0 {
+                format!(
+                    "dir=out,def={},invert={}",
+                    self.out_default & bit != 0,
+                    invert(self.out_polarity)
+                )
+            } else {
+                let pull = if self.pull_up & bit != 0 {
+                    "up"
+                } else if self.pull_down & bit != 0 {
+                    "down"
+                } else {
+                    "none"
+                };
+                format!(
+                    "dir=in,pull={pull},invert={},edge={}",
+                    invert(self.in_polarity),
+                    self.edge & bit != 0
+                )
+            };
+            items.push(format!("GP{gp}={attrs}"));
+        }
+        // Greedy rows: an item never straddles a row and a row's data stays
+        // within `STAGE_ROW_DATA_BYTES`, which is also what the firmware's
+        // own transcripts do (so the rows of the golden files are
+        // reproduced exactly). That leaves a wide margin to the line limit.
+        let mut rows: Vec<String> = Vec::new();
+        for item in items {
+            match rows.last_mut() {
+                Some(row) if row.len() + 1 + item.len() <= STAGE_ROW_DATA_BYTES => {
+                    row.push(';');
+                    row.push_str(&item);
+                }
+                _ => rows.push(item),
+            }
+        }
+        let n = rows.len();
+        let mut lines = vec![format!("map stage count={n}")];
+        lines.extend(
+            rows.iter()
+                .enumerate()
+                .map(|(i, data)| format!("map stage row={i} of={n} data={data}")),
+        );
+        Ok(lines)
     }
+}
 
-    /// Parse the data of a `map get` response (`v=2 flags=... edge=...`).
-    /// The map is validated, so an invalid device response is an error.
-    pub fn parse_get(data: &str) -> Result<Self> {
-        crate::protocol::parse_map(data)
-    }
+/// `map get` response: the digital I/O map and the number of function
+/// instances (`OK v=3 fn_count=<n> flags=0x00 dir=... edge=...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapView {
+    /// The digital I/O part. Valid (R-M1) or the response is refused.
+    pub pins: PinMap,
+    /// Number of function instances in the active map.
+    pub fn_count: u16,
 }
 
 /// One pattern step: output levels held for `hold_ticks` pattern ticks.
@@ -563,40 +635,115 @@ pub struct TsStatus {
     pub pending: u32,
     /// The ring overflowed since the last `ts get`.
     pub overflow: bool,
+    /// Peak number of events held in the device event buffer.
+    pub maxused: u32,
 }
 
-/// One captured edge: `in=<inputs> c=<count> p=<phase> s=<sync>`.
+/// Which time base a timestamp is on (`k=` of `ts get`, `time_kind` of a
+/// `! TS` block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeKind {
+    /// The device's own tick counter (`k=0`): not synchronised.
+    Local,
+    /// The time base of the sync master, servo locked (`k=1`).
+    Global,
+    /// The time base of the sync master, servo in holdover (`k=2`).
+    Holdover,
+}
+
+impl TimeKind {
+    /// The wire code (0-2).
+    pub const fn code(self) -> u8 {
+        match self {
+            TimeKind::Local => 0,
+            TimeKind::Global => 1,
+            TimeKind::Holdover => 2,
+        }
+    }
+
+    /// Parse the wire code; anything above 2 is not a time kind.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(TimeKind::Local),
+            1 => Some(TimeKind::Global),
+            2 => Some(TimeKind::Holdover),
+            _ => None,
+        }
+    }
+}
+
+/// One captured edge of `ts get`: `in=<inputs> t=<ticks> k=<kind>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimestampEvent {
     /// Logical input values within the armed mask (polarity applied).
     pub inputs: u32,
-    pub raw_count: u32,
-    pub raw_phase: u8,
-    pub sync_active: bool,
-}
-
-impl TimestampEvent {
-    /// Nanosecond timestamp (R-TS1): with sync active `count * 1000 +
-    /// phase * ts_res_ns`; free running, `count` is TIMER0 microseconds and
-    /// the phase is always 0.
-    pub fn ns(&self, ts_res_ns: u32) -> i64 {
-        let base = i64::from(self.raw_count) * 1000;
-        if self.sync_active {
-            base + i64::from(self.raw_phase) * i64::from(ts_res_ns)
-        } else {
-            base
-        }
-    }
+    /// 64-bit time in device ticks ([`Capabilities::tick_hz`] per second).
+    pub ticks: u64,
+    /// The time base `ticks` is on.
+    pub kind: TimeKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimestampResult {
     pub events: Vec<TimestampEvent>,
-    pub reconciled: bool,
     /// `true` if the FW reported a ring overflow since the last `ts get`
     /// (i.e. events were dropped).
     #[serde(default)]
     pub overflow: bool,
+}
+
+/// One input change of a `! TS` block: the logical level of every captured
+/// pin after the edge, and the time of the edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputEvent {
+    /// Time in device ticks, on the block's [`EventBlock::kind`] time base.
+    pub ticks: u64,
+    /// Logical input word after the change (polarity applied).
+    pub inputs: u32,
+}
+
+/// One decoded `! TS <base64>` block (docs/30-usb-protocol.md section 14.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventBlock {
+    /// Block number, counting from 0 at every `subscribe on` and wrapping at
+    /// 65536. The host detects lost blocks from gaps.
+    pub seq: u16,
+    /// The device lost events of an unknown number (PIO FIFO stall) before
+    /// this block.
+    pub stall: bool,
+    /// The last block of the subscription (sent ahead of the `OK` of
+    /// `subscribe off`).
+    pub end: bool,
+    /// Events the device counted and dropped between the previous accepted
+    /// event and the first of this block (DMA ring or event buffer overflow).
+    pub lost: u64,
+    /// The time base of every time in the block.
+    pub kind: TimeKind,
+    /// The events, oldest first.
+    pub events: Vec<InputEvent>,
+}
+
+/// A loss the host found itself while receiving the stream (AC9). Losses the
+/// device counted travel in the block ([`EventBlock::lost`],
+/// [`EventBlock::stall`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamLoss {
+    /// Blocks are missing: `missing` blocks were expected between the last
+    /// block and the one with `seq == got`.
+    SeqGap {
+        expected: u16,
+        got: u16,
+        missing: u16,
+    },
+    /// A `! TS` line could not be decoded (bad base64, a length that does not
+    /// match its `count`, reserved codes). Its events are lost.
+    Corrupt { reason: String },
+    /// This subscriber did not take events fast enough and the SDK's queue was
+    /// full: `pushes` events from the device were dropped for it, `events`
+    /// input events among them.
+    Overflow { pushes: u64, events: u64 },
 }
 
 /// Asynchronous push event from the device (`! ...` lines).
@@ -606,11 +753,12 @@ pub struct TimestampResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PushEvent {
-    /// `! INPUT in=0x%08x t=<u64 us>`: logical input word and detection time.
-    InputChange {
-        inputs: u32,
-        t_us: u64,
-    },
+    /// `! TS <base64>`: one block of input events (`subscribe on`).
+    Events(EventBlock),
+    /// The host found events missing from the stream (a gap in `seq`, an
+    /// undecodable line, or a full SDK queue). Delivered in order, ahead of the
+    /// block that revealed it.
+    Loss(StreamLoss),
     PatternDone {
         loops: u16,
     },
@@ -631,20 +779,106 @@ pub enum PushEvent {
     },
 }
 
+/// State of the sync servo (`sync status state=`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SyncRole {
-    Master,
-    Slave,
+pub enum SyncServo {
+    /// Not synchronised: the local clock.
+    Unsynced,
+    /// Waiting for pulses to lock on.
+    Acquiring,
+    /// Locked to the master.
+    Locked,
+    /// The master went away; the last correction is held.
+    Holdover,
 }
 
+impl SyncServo {
+    /// Parse the wire spelling (exact, lower case).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "unsynced" => Some(Self::Unsynced),
+            "acquiring" => Some(Self::Acquiring),
+            "locked" => Some(Self::Locked),
+            "holdover" => Some(Self::Holdover),
+            _ => None,
+        }
+    }
+}
+
+/// What became of the last `sync start_at` (`sync status start=`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SyncState {
+#[serde(tag = "state", content = "reason", rename_all = "lowercase")]
+pub enum SyncStart {
+    /// No start is pending or recorded.
     Idle,
+    /// Accepted, not yet loaded into the trigger.
+    Scheduled,
+    /// Loaded; the trigger is counting pulses.
     Armed,
-    MasterArmed,
-    Clocking,
+    /// The pattern started.
+    Started,
+    /// Dropped; the reason says why.
+    Dropped(StartDropReason),
+}
+
+/// Why a `sync start_at` was dropped (`start_reason=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartDropReason {
+    /// The servo was not locked before loading.
+    NotLocked,
+    /// The pulse to start on passed before loading.
+    Past,
+    /// The pulse count was out of range.
+    TooFar,
+    /// The pattern could not start at the loading pass (failsafe, host run,
+    /// pattern change).
+    PatternRefused,
+    /// The pattern engine refused.
+    EngineRefused,
+    /// The lock was lost after loading.
+    LockLost,
+    /// It started clearly earlier than the target and was stopped.
+    EarlyFire,
+}
+
+impl StartDropReason {
+    /// Parse the wire spelling (exact, lower case).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "not_locked" => Some(Self::NotLocked),
+            "past" => Some(Self::Past),
+            "too_far" => Some(Self::TooFar),
+            "pattern_refused" => Some(Self::PatternRefused),
+            "engine_refused" => Some(Self::EngineRefused),
+            "lock_lost" => Some(Self::LockLost),
+            "early_fire" => Some(Self::EarlyFire),
+            _ => None,
+        }
+    }
+}
+
+/// `sync status` response.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub state: SyncServo,
+    /// Servo generation (wraps at 256).
+    pub generation: u8,
+    /// Estimated frequency difference to the master, in ppm.
+    pub freq_ppm: f64,
+    /// Latest residual in ticks (positive: ahead).
+    pub residual_tick: i32,
+    /// Time spent in holdover, in ms (0 outside holdover).
+    pub holdover_ms: u32,
+    /// The pulse period this device expects, in ticks.
+    pub period_tick: u32,
+    /// The interval between the last two valid pulses, in ticks (0 until two
+    /// were seen). Differs from `period_tick` when the periods were not
+    /// matched.
+    pub seen_tick: u32,
+    /// What became of the last `sync start_at`.
+    pub start: SyncStart,
 }
 
 #[cfg(test)]
@@ -656,11 +890,15 @@ mod tests {
             dio: 25,
             out: 12,
             r#in: 13,
-            ts_res_ns: 40,
-            tick_ns: 200,
+            tick_hz: 150_000_000,
+            pattern_tick_hz: 5_000_000,
             pattern_max: 256,
-            ring: 256,
+            ring: 16384,
+            sync_period_min: 1000,
+            sync_period_max: 1_500_000_000,
             features,
+            evbuf: 16384,
+            warp_max: 1_500_000_000,
         }
     }
 
@@ -713,10 +951,38 @@ mod tests {
     }
 
     #[test]
-    fn test_push_event_input_change_serialization() {
-        let json = serde_json::to_value(PushEvent::InputChange { inputs: 1, t_us: 7 }).unwrap();
-        assert_eq!(json["type"], "input_change");
-        assert_eq!(json["t_us"], 7);
+    fn push_event_blocks_and_losses_serialize_with_a_type_tag() {
+        let block = EventBlock {
+            seq: 3,
+            stall: true,
+            end: false,
+            lost: 5,
+            kind: TimeKind::Holdover,
+            events: vec![InputEvent {
+                ticks: 7,
+                inputs: 1,
+            }],
+        };
+        let json = serde_json::to_value(PushEvent::Events(block)).unwrap();
+        assert_eq!(json["type"], "events");
+        assert_eq!(json["seq"], 3);
+        assert_eq!(json["kind"], "holdover");
+        assert_eq!(json["events"][0]["ticks"], 7);
+        let json = serde_json::to_value(PushEvent::Loss(StreamLoss::Overflow {
+            pushes: 2,
+            events: 9,
+        }))
+        .unwrap();
+        assert_eq!(json["type"], "loss");
+        assert_eq!(json["pushes"], 2);
+    }
+
+    #[test]
+    fn time_kind_codes_round_trip_and_stop_at_two() {
+        for code in 0..=2 {
+            assert_eq!(TimeKind::from_code(code).unwrap().code(), code);
+        }
+        assert_eq!(TimeKind::from_code(3), None);
     }
 
     #[test]
@@ -733,9 +999,11 @@ mod tests {
                 (Feature::RstInfo, 0x20),
                 (Feature::UsbSafe, 0x40),
                 (Feature::Pads, 0x80),
+                (Feature::StartAt, 0x100),
             ]
         );
-        assert_eq!(Feature::MASK, 0xff);
+        assert_eq!(Feature::MASK, 0x1ff);
+        assert_eq!(FEAT_START_AT, 0x100);
         assert_eq!(FEAT_WDOG, 0x04);
         assert_eq!(FEAT_PADS, 0x80);
     }
@@ -751,11 +1019,14 @@ mod tests {
             Feature::OutReset,
             Feature::RstInfo,
             Feature::UsbSafe,
+            Feature::StartAt,
         ] {
             assert!(!caps.has(f), "{f:?}");
         }
         assert_eq!(caps.feature_list(), [Feature::Wdog, Feature::Pads]);
-        assert_eq!(caps_with_features(0xff).feature_list(), Feature::ALL);
+        assert_eq!(caps_with_features(0x1ff).feature_list(), Feature::ALL);
+        // Undefined bits above bit 8 are not features.
+        assert_eq!(caps_with_features(0xfff).feature_list(), Feature::ALL);
         assert!(caps_with_features(0).feature_list().is_empty());
     }
 

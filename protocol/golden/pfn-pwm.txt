@@ -1,0 +1,463 @@
+# proto=2
+# generated_by=hand
+# fw_commit=484f3af42834
+
+# PWM function instances of kind `pwm` (PFN-009, docs/30-usb-protocol.md section
+# 16.2): `pwm set/start/stop/state`. Written together with the firmware
+# (pfn-fw-pwm) and replayed against it (README "Revision log", revision 11); the
+# `pwm_pio` fallback and the `clk` verbs are not part of it.
+#
+# The instance `led0` comes from the map (`map stage` / `map commit`). The
+# built-in PWM has eight slices of two channels (slice = (GPn / 2) % 8, channel
+# A for even pins and B for odd ones, GPn and GPn+16 are one channel); the two
+# channels of a slice share the divider and the period. `pwm set <id>
+# [freq_hz=<n>] [duty_pct=<d> | pulse_us=<d>]` changes what it names (a key left
+# out keeps its value), starts nothing, and answers
+# `requested=<..> actual=<..> error=<..> steps=<n> step_ns=<n> freq_hz=<f>`: the
+# duty (percent, or microseconds when the request was a pulse) and the
+# resolution the frequency gives, plus the frequency really made (the divider is
+# an integer, the period a whole number of counts of 150 MHz / divider).
+# `pwm start` begins the output from the first count of a period, several
+# instances in one cycle; `pwm stop` drops the pad to Low at once and keeps the
+# values. A duty is a whole number of steps of the period (0.002 % at 1 kHz), so
+# `actual` is the nearest step.
+#
+# The harness reads the pad of the simulator's PWM model with `~ expect_pwm`
+# (frequency counter and scope) and `~ expect_pwm_aligned` (protocol/golden/
+# README.md). Time moves with `~ advance`; a value written while a slice runs
+# reaches the pad at the next period boundary.
+
+# --- pwm_set_one_khz_has_50000_steps ---
+# AC1-AC3 (pfn-gate decision 2): 1 kHz carries 50,000 duty steps of 20 ns. Nothing is
+# put out before `pwm start`.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000
+~ expect_pwm pin=5 level=low running=0
+> pwm state led0
+< OK running=0 actual=50
+> pwm start led0
+< OK
+~ expect_pwm pin=5 level=pwm running=1 freq_hz=1000 duty_pct=50 pulse_us=500
+> pwm state led0
+< OK running=1 actual=50
+
+# --- pwm_set_duty_is_the_nearest_step ---
+# AC2: the answer is the duty the step gives; 33.3333 % is 16666.65 steps and becomes 16667.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=33.3333
+< OK requested=33.3333 actual=33.334 error=0.0007 steps=50000 step_ns=20 freq_hz=1000
+> pwm set led0 duty_pct=0.001
+< OK requested=0.001 actual=0.002 error=0.001 steps=50000 step_ns=20 freq_hz=1000
+> pwm set led0 duty_pct=0.0009
+< OK requested=0.0009 actual=0 error=-0.0009 steps=50000 step_ns=20 freq_hz=1000
+
+# --- pwm_set_pulse_width_in_microseconds ---
+# The duty can be given as a pulse: the answer is in microseconds, and the pulse keeps its
+# length when the frequency changes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 pulse_us=250
+< OK requested=250 actual=250 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm set led0 freq_hz=2000
+< OK requested=250 actual=250 error=0 steps=37500 step_ns=13 freq_hz=2000
+> pwm start led0
+< OK
+~ expect_pwm pin=5 freq_hz=2000 pulse_us=250 duty_pct=50
+> pwm state led0
+< OK running=1 actual=250
+
+# --- pwm_zero_percent_is_a_steady_low ---
+# AC4: 0 % drives the pad Low with no glitch; the counter still runs.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=0
+< OK requested=0 actual=0 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+~ expect_pwm pin=5 level=low running=1
+
+# --- pwm_hundred_percent_is_a_steady_high ---
+# AC4: 100 % drives the pad High with no notch (the compare level is a whole period).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=100
+< OK requested=100 actual=100 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+~ expect_pwm pin=5 level=high running=1 duty_pct=100
+
+# --- pwm_set_out_of_range_changes_nothing ---
+# 15.1 AC3: a value outside the advertised range is ERR BAD_PARAM and the output stays as it was.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+> pwm set led0 duty_pct=100.1
+< ERR BAD_PARAM
+> pwm set led0 duty_pct=-1
+< ERR BAD_PARAM
+> pwm set led0 pulse_us=1000.1
+< ERR BAD_PARAM
+> pwm set led0 freq_hz=8
+< ERR BAD_PARAM
+> pwm set led0 freq_hz=0
+< ERR BAD_PARAM
+> pwm set led0 freq_hz=25000001
+< ERR BAD_PARAM
+> pwm set led0
+< ERR BAD_PARAM
+> pwm set led0 duty_pct=10 pulse_us=5
+< ERR BAD_PARAM
+> pwm set led0 volume=3
+< ERR BAD_PARAM
+~ advance us=2000
+~ expect_pwm pin=5 level=pwm freq_hz=1000 duty_pct=50
+
+# --- pwm_frequency_range_edges ---
+# 9 Hz and 25 MHz are the ends of the range; one Hz outside is refused. The divider is an integer
+# of 1..255 and the period at most 65535 counts, so 9 Hz uses divider 255 (1700 ns per count).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=9 duty_pct=100
+< OK requested=100 actual=100 error=0 steps=65359 step_ns=1700 freq_hz=9
+> pwm set led0 freq_hz=25000000 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=6 step_ns=6 freq_hz=25000000
+> pwm set led0 freq_hz=10000000 duty_pct=40
+< OK requested=40 actual=40 error=0 steps=15 step_ns=6 freq_hz=10000000
+
+# --- pwm_value_change_waits_for_the_period_boundary ---
+# 15.2: a duty written while the output runs is applied at the next period; the pulse that is
+# running is not cut short.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=25
+< OK requested=25 actual=25 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+~ advance us=300
+> pwm set led0 duty_pct=75
+< OK requested=75 actual=75 error=0 steps=50000 step_ns=20 freq_hz=1000
+~ expect_pwm pin=5 duty_pct=25
+~ advance us=699
+~ expect_pwm pin=5 duty_pct=25
+~ advance us=1
+~ expect_pwm pin=5 duty_pct=75 pulse_us=750
+
+# --- pwm_frequency_change_waits_for_the_period_boundary ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+~ advance us=400
+> pwm set led0 freq_hz=2000
+< OK requested=50 actual=50 error=0 steps=37500 step_ns=13 freq_hz=2000
+~ expect_pwm pin=5 freq_hz=1000
+~ advance us=600
+~ expect_pwm pin=5 freq_hz=2000 pulse_us=250
+
+# --- pwm_simultaneous_start ---
+# AC5: `pwm start a,b` releases both counters in one cycle; instances on slices of their own
+# keep their own frequency and duty. A start of one at a time is a different instant.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5;;[fn.led1];kind=pwm;pin=GP8;;[fn.led2];kind=pwm;pin=GP12
+< OK
+> map commit
+< OK count=3
+<   fn=led0 state=added
+<   fn=led1 state=added
+<   fn=led2 state=added
+> pwm set led0 freq_hz=1000 duty_pct=25
+< OK requested=25 actual=25 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm set led1 freq_hz=2000 duty_pct=75
+< OK requested=75 actual=75 error=0 steps=37500 step_ns=13 freq_hz=2000
+> pwm set led2 freq_hz=500 duty_pct=10
+< OK requested=10 actual=10 error=0 steps=60000 step_ns=33 freq_hz=500
+> pwm start led0,led1
+< OK
+~ expect_pwm_aligned pins=5,8
+~ expect_pwm pin=5 freq_hz=1000 duty_pct=25
+~ expect_pwm pin=8 freq_hz=2000 duty_pct=75
+> pwm start led2
+< OK
+~ expect_pwm pin=12 freq_hz=500 duty_pct=10
+> pwm start led0
+< ERR BUSY
+
+# --- pwm_start_list_is_checked_before_anything_starts ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5;;[fn.led1];kind=pwm;pin=GP8
+< OK
+> map commit
+< OK count=2
+<   fn=led0 state=added
+<   fn=led1 state=added
+> pwm start led0,ghost
+< ERR BAD_PARAM fn=ghost
+> pwm start led0,led0
+< ERR BAD_PARAM
+> pwm start led0,
+< ERR BAD_PARAM
+~ expect_pwm pin=5 running=0
+~ expect_pwm pin=8 running=0
+
+# --- pwm_stop_drops_the_pad_to_low_and_keeps_the_values ---
+# 15.3: a stopped instance rests Low (`stop_low`); its values come back at the next start.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=40
+< OK requested=40 actual=40 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+> pwm stop led0
+< OK
+~ expect_pwm pin=5 level=low running=0
+> pwm state led0
+< OK running=0 actual=40
+> pwm stop led0
+< OK
+> pwm start led0
+< OK
+~ expect_pwm pin=5 level=pwm freq_hz=1000 duty_pct=40
+> pwm start led0
+< ERR BUSY
+
+# --- pwm_two_channels_of_a_slice_share_the_frequency ---
+# AC6: GP4 and GP5 are the two channels of slice 2. They have independent duties but one
+# period: a start with another frequency is ERR BUSY while the neighbour runs, and so is
+# a change of the frequency under it. Stopping the neighbour does not stop the other.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.a];kind=pwm;pin=GP4;;[fn.b];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=2
+<   fn=a state=added
+<   fn=b state=added
+> pwm set a freq_hz=1000 duty_pct=25
+< OK requested=25 actual=25 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm set b freq_hz=2000 duty_pct=75
+< OK requested=75 actual=75 error=0 steps=37500 step_ns=13 freq_hz=2000
+> pwm start a
+< OK
+> pwm start b
+< ERR BUSY
+> pwm set b freq_hz=1000
+< OK requested=75 actual=75 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start b
+< OK
+# The second channel of a slice that already runs begins with the next period.
+~ advance us=1000
+~ expect_pwm pin=4 freq_hz=1000 duty_pct=25
+~ expect_pwm pin=5 freq_hz=1000 duty_pct=75
+> pwm set a freq_hz=3000
+< ERR BUSY
+> pwm set a duty_pct=50
+< OK requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm stop a
+< OK
+~ expect_pwm pin=4 level=low
+~ expect_pwm pin=5 level=pwm freq_hz=1000 duty_pct=75
+
+# --- pwm_map_check_refuses_a_slice_with_two_periods ---
+# AC6/AC7: two instances on one slice must share the period; `map check` names the one that does
+# not (PIN_GROUP/shared_frequency). The error item is the form the firmware prints today
+# (`fn=` `code=` `reason=` `pin=` `sig=`); docs/20-pin-map.md section 7.3 describes a longer
+# item with `kind=` `resource=` `with=`, which the map check does not print yet (README revision 11).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.a];kind=pwm;pin=GP4;period_ns=1000000;;[fn.b];kind=pwm;pin=GP5;period_ns=500000
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   fn=b code=PIN_GROUP reason=shared_frequency pin=5 sig=out
+
+# --- pwm_map_check_refuses_one_channel_twice ---
+# GP5 and GP21 are the same channel (slice 2, channel B).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.a];kind=pwm;pin=GP5;;[fn.b];kind=pwm;pin=GP21
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   fn=b code=PIN_GROUP reason=same_channel pin=21 sig=out
+
+# --- pwm_map_period_is_the_frequency_before_the_first_set ---
+# The map's `period_ns` gives the frequency an instance starts with (and a start before any
+# `pwm set` puts out 0 %, a steady Low).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5;period_ns=500000
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm start led0
+< OK
+~ expect_pwm pin=5 level=low running=1
+> pwm set led0 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=37500 step_ns=13 freq_hz=2000
+~ advance us=500
+~ expect_pwm pin=5 freq_hz=2000 duty_pct=50
+
+# --- pwm_unknown_instance_and_wrong_kind ---
+> pwm set ghost duty_pct=1
+< ERR BAD_PARAM fn=ghost
+> pwm start ghost
+< ERR BAD_PARAM fn=ghost
+> pwm stop ghost
+< ERR BAD_PARAM fn=ghost
+> pwm state ghost
+< ERR BAD_PARAM fn=ghost
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> pwm set pan0 duty_pct=1
+< ERR BAD_PARAM fn=pan0
+> pwm
+< ERR UNKNOWN_CMD
+> pwm set
+< ERR BAD_PARAM
+> pwm dim led0
+< ERR UNKNOWN_CMD
+
+# --- pwm_outputs_reset_stops_every_pwm ---
+# PFN-005 AC1: the safe state of the device (here `outputs reset`) stops every instance and
+# leaves the pads Low.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+> outputs reset
+< OK
+~ expect_pwm pin=5 level=low running=0
+> pwm state led0
+< OK running=0 actual=50
+
+# --- pwm_failsafe_stops_the_pulses_and_refuses_new_ones ---
+# PFN-005 AC1/AC4: when the watchdog trips the pad goes Low before the event is sent, and while
+# the latch is set a command that would put a pulse out is ERR FAILSAFE (stop and state stay).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> pwm set led0 freq_hz=1000 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start led0
+< OK
+> wdog 100
+< OK
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+~ expect_pwm pin=5 level=low running=0
+> pwm start led0
+< ERR FAILSAFE
+> pwm set led0 duty_pct=10
+< ERR FAILSAFE
+> pwm state led0
+< OK running=0 actual=50
+> pwm stop led0
+< OK
+> failsafe clear
+< OK
+> pwm start led0
+< OK
+~ expect_pwm pin=5 level=pwm duty_pct=50
+
+# --- pwm_nothing_runs_after_a_restart_unless_the_map_says_autostart ---
+# PFN-005 AC3 / docs/20-pin-map.md section 11.1: a saved map restores the instance, not its
+# output: the pad stays Low and the values are the map's. An instance with `autostart=true`
+# starts at the boot (here at 2 kHz, the map's period, with 0 % duty: a steady Low).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5;period_ns=500000;;[fn.led1];kind=pwm;pin=GP8;period_ns=500000;autostart=true
+< OK
+> map commit
+< OK count=2
+<   fn=led0 state=added
+<   fn=led1 state=added
+> pwm set led0 freq_hz=1000 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm set led1 duty_pct=50
+< OK requested=50 actual=50 error=0 steps=37500 step_ns=13 freq_hz=2000
+> map save
+< OK
+~ reboot cause=por
+~ expect_pwm pin=5 level=low running=0
+~ expect_pwm pin=8 level=low running=1
+> pwm state led0
+< OK running=0 actual=0
+> pwm state led1
+< OK running=1 actual=0

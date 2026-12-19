@@ -7,11 +7,10 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
-use tcapi_sdk::reconcile::{self, SourceEvent};
 use tcapi_sdk::{
     config, Capabilities, Connection, DeviceInfo, EdgeMode, Feature, IoState, PatternMode,
-    PatternStatus, PatternStep, PinMap, SafetyConfig, SafetyState, TimestampResult, VersionInfo,
-    TS_GET_MAX,
+    PatternStatus, PatternStep, PinMap, SafetyConfig, SafetyState, SyncStatus, TimeKind,
+    TimestampResult, VersionInfo, TS_GET_MAX,
 };
 
 use crate::events::{self, LogPayload};
@@ -199,7 +198,12 @@ pub async fn subscribe(
 #[tauri::command]
 pub async fn map_get(state: State<'_, SharedState>) -> Result<PinMap, String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.map_get().map_err(err)).await
+    // The frontend works with the digital I/O part; the function-instance
+    // count (`MapView::fn_count`) is for the new map views.
+    with_state(shared, |inner| {
+        inner.conn()?.map_get().map(|view| view.pins).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -544,38 +548,44 @@ pub async fn ts_arm(
     .await
 }
 
-/// One timestamp row for the viewer; `timestamp_ns` is reconciled when the
-/// result-level `reconciled` flag is set and this row's flag marks an
-/// actual adjustment.
+/// One timestamp row for the viewer: the device's ticks and time base as
+/// they are, and the same time in nanoseconds on that time base.
 #[derive(Debug, Clone, Serialize)]
 pub struct TsRow {
     pub inputs: u32,
-    pub raw_count: u32,
-    pub raw_phase: u8,
-    pub sync_active: bool,
+    pub ticks: u64,
+    pub time_kind: TimeKind,
     pub timestamp_ns: i64,
-    pub reconciled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TsResultPayload {
     pub events: Vec<TsRow>,
-    pub reconciled: bool,
     /// Device-side capture buffer overflowed; events were dropped.
     pub overflow: bool,
 }
 
-fn as_is_rows(result: &TimestampResult, ts_res_ns: u32) -> Vec<TsRow> {
+/// Nanoseconds of `ticks` at `tick_hz`; an error when the time does not fit
+/// the viewer's `i64` (it would be wrong, not just large).
+fn ticks_to_ns(ticks: u64, tick_hz: u32) -> Result<i64, String> {
+    if tick_hz == 0 {
+        return Err("the device reports tick_hz=0".to_string());
+    }
+    let ns = u128::from(ticks) * 1_000_000_000 / u128::from(tick_hz);
+    i64::try_from(ns).map_err(|_| format!("timestamp of {ticks} ticks does not fit in nanoseconds"))
+}
+
+fn rows(result: &TimestampResult, tick_hz: u32) -> Result<Vec<TsRow>, String> {
     result
         .events
         .iter()
-        .map(|e| TsRow {
-            inputs: e.inputs,
-            raw_count: e.raw_count,
-            raw_phase: e.raw_phase,
-            sync_active: e.sync_active,
-            timestamp_ns: e.ns(ts_res_ns),
-            reconciled: false,
+        .map(|e| {
+            Ok(TsRow {
+                inputs: e.inputs,
+                ticks: e.ticks,
+                time_kind: e.kind,
+                timestamp_ns: ticks_to_ns(e.ticks, tick_hz)?,
+            })
         })
         .collect()
 }
@@ -605,19 +615,15 @@ where
         }
         remaining -= chunk;
     }
-    Ok(TimestampResult {
-        events,
-        reconciled: false,
-        overflow,
-    })
+    Ok(TimestampResult { events, overflow })
 }
 
 /// `ts get` for up to `max_events` events, drained across protocol-sized
-/// calls, plus the device's `ts_res_ns`.
+/// calls, plus the device's `tick_hz`.
 fn capture_ts(conn: &mut Connection, max_events: u16) -> Result<(TimestampResult, u32), String> {
-    let ts_res_ns = conn.caps().map_err(err)?.ts_res_ns;
+    let tick_hz = conn.caps().map_err(err)?.tick_hz;
     let result = drain_ts(max_events, |n| conn.ts_get(n).map_err(err))?;
-    Ok((result, ts_res_ns))
+    Ok((result, tick_hz))
 }
 
 #[tauri::command]
@@ -627,69 +633,13 @@ pub async fn ts_get(
 ) -> Result<TsResultPayload, String> {
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        let (result, ts_res_ns) = capture_ts(inner.conn()?, max_events)?;
+        let (result, tick_hz) = capture_ts(inner.conn()?, max_events)?;
         Ok(TsResultPayload {
-            events: as_is_rows(&result, ts_res_ns),
-            reconciled: false,
+            events: rows(&result, tick_hz)?,
             overflow: result.overflow,
         })
     })
     .await
-}
-
-#[tauri::command]
-pub async fn ts_get_reconciled(
-    state: State<'_, SharedState>,
-    max_events: u16,
-) -> Result<TsResultPayload, String> {
-    let shared = state.inner().clone();
-    with_state(shared, move |inner| {
-        let (result, ts_res_ns) = capture_ts(inner.conn()?, max_events)?;
-        Ok(reconcile_rows(&result, ts_res_ns))
-    })
-    .await
-}
-
-/// Apply host-side straddle reconciliation to a raw capture, preserving
-/// the device's event order.
-fn reconcile_rows(result: &TimestampResult, ts_res_ns: u32) -> TsResultPayload {
-    let mut rows = as_is_rows(result, ts_res_ns);
-
-    let source_events: Vec<SourceEvent> = result
-        .events
-        .iter()
-        .map(|e| SourceEvent {
-            device: "local".to_string(),
-            channel: String::new(),
-            inputs: format!("{:#08x}", e.inputs),
-            raw_count: e.raw_count,
-            raw_phase: e.raw_phase,
-            sync_active: e.sync_active,
-        })
-        .collect();
-
-    // group_events processes events sorted by (raw_count, raw_phase) and
-    // emits groups in that order; sorting indices with the same stable key
-    // recovers the original positions for the flattened group output.
-    let mut order: Vec<usize> = (0..result.events.len()).collect();
-    order.sort_by_key(|&i| (result.events[i].raw_count, result.events[i].raw_phase));
-
-    let groups = reconcile::group_events(&source_events, ts_res_ns);
-    let mut sorted_pos = 0usize;
-    for group in &groups {
-        for ns in &group.reconciled_ns {
-            let original = order[sorted_pos];
-            rows[original].reconciled = group.reconciled && *ns != rows[original].timestamp_ns;
-            rows[original].timestamp_ns = *ns;
-            sorted_pos += 1;
-        }
-    }
-
-    TsResultPayload {
-        events: rows,
-        reconciled: true,
-        overflow: result.overflow,
-    }
 }
 
 #[tauri::command]
@@ -706,10 +656,17 @@ pub async fn sync_arm(state: State<'_, SharedState>) -> Result<(), String> {
     with_state(shared, |inner| inner.conn()?.sync_arm().map_err(err)).await
 }
 
+/// `sync master [period_tick]`; without a period the device's default is used.
 #[tauri::command]
-pub async fn sync_master(state: State<'_, SharedState>) -> Result<(), String> {
+pub async fn sync_master(
+    state: State<'_, SharedState>,
+    period_tick: Option<u32>,
+) -> Result<(), String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.sync_master().map_err(err)).await
+    with_state(shared, move |inner| {
+        inner.conn()?.sync_master(period_tick).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -725,9 +682,9 @@ pub async fn sync_stop(state: State<'_, SharedState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn sync_count(state: State<'_, SharedState>) -> Result<u64, String> {
+pub async fn sync_status(state: State<'_, SharedState>) -> Result<SyncStatus, String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.sync_count().map_err(err)).await
+    with_state(shared, |inner| inner.conn()?.sync_status().map_err(err)).await
 }
 
 #[tauri::command]
@@ -762,8 +719,8 @@ mod tests {
     use super::*;
     use tcapi_sdk::TimestampEvent;
 
-    /// Capabilities.ts_res_ns of the v2 firmware.
-    const TS_RES_NS: u32 = 40;
+    /// `Capabilities::tick_hz` of the firmware.
+    const TICK_HZ: u32 = 150_000_000;
 
     // --- TOML loading through the SDK config parsers ---
 
@@ -859,10 +816,17 @@ mod tests {
 
     // --- drain_ts ---
 
+    fn ev(ticks: u64, kind: TimeKind) -> TimestampEvent {
+        TimestampEvent {
+            inputs: 0x100,
+            ticks,
+            kind,
+        }
+    }
+
     fn batch(count: usize, overflow: bool) -> TimestampResult {
         TimestampResult {
-            events: (0..count).map(|i| ev(i as u32, 0)).collect(),
-            reconciled: false,
+            events: (0..count).map(|i| ev(i as u64, TimeKind::Local)).collect(),
             overflow,
         }
     }
@@ -879,8 +843,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.events.len(), 200);
-        // 85 + 85 + 30: the last call comes back short, which ends the drain.
-        assert_eq!(asked, vec![85, 85, 85]);
+        // 63 + 63 + 63 + 11: the last call comes back short, which ends the drain.
+        assert_eq!(asked, vec![63, 63, 63, 63]);
     }
 
     #[test]
@@ -892,13 +856,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.events.len(), 100);
-        assert_eq!(asked, vec![85, 15]);
+        assert_eq!(asked, vec![63, 37]);
     }
 
     #[test]
     fn drain_ts_keeps_the_overflow_flag_of_any_call() {
         let mut call = 0;
-        let result = drain_ts(170, |n| {
+        let result = drain_ts(126, |n| {
             call += 1;
             Ok(batch(usize::from(n), call == 1))
         })
@@ -924,82 +888,61 @@ mod tests {
         assert!(drain_ts(0, |_| Ok(batch(0, false))).is_err());
     }
 
-    // --- reconcile_rows ---
-
-    fn ev(raw_count: u32, raw_phase: u8) -> TimestampEvent {
-        TimestampEvent {
-            inputs: 0x100,
-            raw_count,
-            raw_phase,
-            sync_active: true,
-        }
-    }
+    // --- rows ---
 
     #[test]
-    fn reconcile_rows_marks_adjusted_events() {
-        // Straddle pair: same phase, counts 1 apart — count-1 on the second
-        // event collapses both to one instant, so exactly one row moves.
+    fn rows_carry_ticks_kind_and_nanoseconds() {
         let result = TimestampResult {
-            events: vec![ev(1000, 24), ev(1001, 24)],
-            reconciled: false,
+            events: vec![
+                ev(150, TimeKind::Local),
+                ev(9_000_000, TimeKind::Global),
+                ev(1, TimeKind::Holdover),
+            ],
             overflow: false,
         };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.reconciled);
-        assert_eq!(payload.events.len(), 2);
-        let adjusted: Vec<bool> = payload.events.iter().map(|r| r.reconciled).collect();
-        assert!(adjusted.contains(&true));
-    }
-
-    #[test]
-    fn reconcile_rows_keeps_isolated_events_as_is() {
-        let result = TimestampResult {
-            events: vec![ev(1000, 5), ev(5000, 9)],
-            reconciled: false,
-            overflow: false,
-        };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.events.iter().all(|r| !r.reconciled));
+        let rows = rows(&result, TICK_HZ).unwrap();
         assert_eq!(
-            payload.events[0].timestamp_ns,
-            reconcile::as_is_ns(1000, 5, TS_RES_NS)
+            rows.iter().map(|r| r.ticks).collect::<Vec<_>>(),
+            [150, 9_000_000, 1]
         );
+        // 150 ticks at 150 MHz are 1 us; 9,000,000 ticks are 60 ms.
+        assert_eq!(rows[0].timestamp_ns, 1_000);
+        assert_eq!(rows[1].timestamp_ns, 60_000_000);
+        // Below one ns-tick the value is truncated, never rounded up.
+        assert_eq!(rows[2].timestamp_ns, 6);
+        assert_eq!(rows[2].time_kind, TimeKind::Holdover);
+        let json = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(json["time_kind"], "global");
     }
 
     #[test]
-    fn reconcile_rows_preserves_device_order() {
-        // Events arrive out of count order; rows must stay in arrival order.
+    fn rows_keep_the_device_order() {
         let result = TimestampResult {
-            events: vec![ev(5000, 9), ev(1000, 5)],
-            reconciled: false,
+            events: vec![ev(5000, TimeKind::Local), ev(1000, TimeKind::Local)],
             overflow: false,
         };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert_eq!(payload.events[0].raw_count, 5000);
-        assert_eq!(payload.events[1].raw_count, 1000);
+        let rows = rows(&result, TICK_HZ).unwrap();
+        assert_eq!((rows[0].ticks, rows[1].ticks), (5000, 1000));
     }
 
     #[test]
-    fn reconcile_rows_empty_input() {
-        let result = TimestampResult {
+    fn rows_refuse_a_time_that_does_not_fit_and_a_zero_clock() {
+        let huge = TimestampResult {
+            events: vec![ev(u64::MAX, TimeKind::Local)],
+            overflow: false,
+        };
+        assert!(rows(&huge, TICK_HZ).is_err());
+        let one = TimestampResult {
+            events: vec![ev(1, TimeKind::Local)],
+            overflow: false,
+        };
+        assert!(rows(&one, 0).is_err());
+        // An empty capture needs no clock.
+        let none = TimestampResult {
             events: vec![],
-            reconciled: false,
-            overflow: false,
-        };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.events.is_empty());
-        assert!(payload.reconciled);
-    }
-
-    #[test]
-    fn reconcile_rows_propagates_overflow() {
-        let result = TimestampResult {
-            events: vec![ev(1000, 5)],
-            reconciled: false,
             overflow: true,
         };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.overflow);
+        assert!(rows(&none, TICK_HZ).unwrap().is_empty());
     }
 }
 

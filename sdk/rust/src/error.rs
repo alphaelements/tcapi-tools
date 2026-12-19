@@ -10,8 +10,17 @@ pub enum SdkError {
     #[error("device error: BAD_PARAM (invalid parameter)")]
     BadParam,
 
-    #[error("device error: BAD_MAP (map validation failed)")]
-    BadMap,
+    /// `ERR BAD_MAP [<word>]` or `ERR BAD_MAP count=N` with N continuation
+    /// lines (`pin=<n> owner=<dio|fn.sig>`).
+    #[error("device error: BAD_MAP (map validation failed){}", word_suffix(.word))]
+    BadMap {
+        /// The reason word of a syntax error (`version`, `syntax`,
+        /// `section`, `pin`, `key`, `value`, `kind`, `id`, `duplicate`,
+        /// `too_many`, `pins`, `excl`); `None` for a pin-conflict list.
+        word: Option<String>,
+        /// The continuation lines of `ERR BAD_MAP count=N`, in order.
+        details: Vec<ErrorDetail>,
+    },
 
     #[error("device error: BUSY (device is busy)")]
     Busy,
@@ -31,8 +40,13 @@ pub enum SdkError {
     #[error("device error: SYNC_TIMEOUT (sync pulse not detected)")]
     SyncTimeout,
 
+    /// `ERR NO_RESOURCE` or `ERR NO_RESOURCE count=N` with N continuation
+    /// lines (`fn=<name> resource=<..> need=<n> have=<n> reason=<..>`).
     #[error("device error: NO_RESOURCE (required resource not configured)")]
-    NoResource,
+    NoResource {
+        /// The continuation lines, in order; empty for the single-line form.
+        details: Vec<ErrorDetail>,
+    },
 
     #[error("device error: NOT_RUNNING (pattern not running)")]
     NotRunning,
@@ -53,6 +67,51 @@ pub enum SdkError {
         /// The pin mask of that group.
         mask: u32,
     },
+
+    /// `ERR SYNC_START_PAST`: the time of `sync start_at` has passed (or is
+    /// closer than the device needs to arm).
+    #[error("device error: SYNC_START_PAST (the start time has already passed)")]
+    SyncStartPast,
+
+    /// `ERR OUT_OF_RANGE`: a value is outside what the device can do (for
+    /// example a UART baud rate).
+    #[error("device error: OUT_OF_RANGE (value outside the supported range)")]
+    OutOfRange,
+
+    /// `ERR OWNED_BY_FN owner=fn.<id>`: the pin belongs to a function
+    /// instance and the digital I/O command is refused.
+    #[error("device error: OWNED_BY_FN (the pin is owned by {owner})")]
+    OwnedByFn {
+        /// The owning function instance and signal (`fn.<id>`).
+        owner: String,
+    },
+
+    /// `ERR NAK at=<addr|addr_r|data<i>>`: an I2C target did not acknowledge.
+    #[error("device error: NAK (no acknowledge at {at})")]
+    Nak {
+        /// Where the NAK happened.
+        at: NakAt,
+    },
+
+    /// `ERR TIMEOUT`: a bus step timed out (for example clock stretching
+    /// past the limit). Not the host-side [`SdkError::Timeout`].
+    #[error("device error: TIMEOUT (bus step timed out)")]
+    BusTimeout,
+
+    /// `ERR ARB_LOST`: I2C arbitration was lost.
+    #[error("device error: ARB_LOST (bus arbitration lost)")]
+    ArbLost,
+
+    /// `ERR BUS_STUCK lines=<sda|scl|sda_scl>`: a bus line is held low.
+    #[error("device error: BUS_STUCK ({lines} held low)")]
+    BusStuck {
+        /// The lines found stuck.
+        lines: StuckLines,
+    },
+
+    /// `ERR INTERNAL`: the device could not encode its answer.
+    #[error("device error: INTERNAL")]
+    Internal,
 
     /// `ERR TRANSPORT_NOT_SUPPORTED`: the command is CDC only (a text host
     /// never sees it).
@@ -98,6 +157,107 @@ pub enum SdkError {
 
 pub type Result<T> = std::result::Result<T, SdkError>;
 
+fn word_suffix(word: &Option<String>) -> String {
+    word.as_ref().map_or_else(String::new, |w| format!(": {w}"))
+}
+
+/// One continuation line of a multi-line `ERR` (`ERR BAD_MAP count=2` and
+/// its `  pin=7 owner=fn.pwm0` lines): the `key=value` pairs in wire order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ErrorDetail {
+    /// The pairs of the line, in order.
+    pub fields: Vec<(String, String)>,
+}
+
+impl ErrorDetail {
+    /// Split a continuation line (surrounding whitespace is ignored) into
+    /// its `key=value` tokens. A token without `=` makes the line a
+    /// protocol violation.
+    pub fn parse(line: &str) -> Result<Self> {
+        let mut fields = Vec::new();
+        for token in line.split_whitespace() {
+            let (k, v) = token.split_once('=').ok_or_else(|| {
+                SdkError::Parse(format!("error detail token without '=' ({token}): {line}"))
+            })?;
+            fields.push((k.to_string(), v.to_string()));
+        }
+        Ok(Self { fields })
+    }
+
+    /// The value of the first `key`, if present.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Where an I2C NAK happened (`ERR NAK at=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NakAt {
+    /// The address of a write.
+    Addr,
+    /// The address of a read.
+    AddrRead,
+    /// The `i`-th (0-based) data byte written.
+    Data(u16),
+}
+
+impl NakAt {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "addr" => Some(Self::Addr),
+            "addr_r" => Some(Self::AddrRead),
+            _ => {
+                let digits = text.strip_prefix("data")?;
+                (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| digits.parse().ok().map(Self::Data))
+                    .flatten()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for NakAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Addr => f.write_str("addr"),
+            Self::AddrRead => f.write_str("addr_r"),
+            Self::Data(i) => write!(f, "data{i}"),
+        }
+    }
+}
+
+/// The lines of `ERR BUS_STUCK lines=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StuckLines {
+    Sda,
+    Scl,
+    SdaScl,
+}
+
+impl StuckLines {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "sda" => Some(Self::Sda),
+            "scl" => Some(Self::Scl),
+            "sda_scl" => Some(Self::SdaScl),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for StuckLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Sda => "sda",
+            Self::Scl => "scl",
+            Self::SdaScl => "sda_scl",
+        })
+    }
+}
+
 impl SdkError {
     /// Map the text after `ERR ` to a typed error.
     ///
@@ -113,20 +273,83 @@ impl SdkError {
         match name {
             "BAD_CMD" | "UNKNOWN_CMD" => Self::BadCommand,
             "BAD_PARAM" => Self::BadParam,
-            "BAD_MAP" => Self::BadMap,
+            "BAD_MAP" => Self::BadMap {
+                word: tokens.find(|t| !t.contains('=')).map(str::to_string),
+                details: Vec::new(),
+            },
             "BUSY" => Self::Busy,
             "FLASH" => Self::Flash,
             "TOO_LONG" | "LINE_TOO_LONG" => Self::TooLong,
             "NOT_ARMED" => Self::NotArmed,
             "SYNC_STATE" => Self::SyncState,
             "SYNC_TIMEOUT" => Self::SyncTimeout,
-            "NO_RESOURCE" => Self::NoResource,
+            "SYNC_START_PAST" => Self::SyncStartPast,
+            "NO_RESOURCE" => Self::NoResource {
+                details: Vec::new(),
+            },
             "NOT_RUNNING" => Self::NotRunning,
             "FAILSAFE" => Self::Failsafe,
+            "OUT_OF_RANGE" => Self::OutOfRange,
+            "TIMEOUT" => Self::BusTimeout,
+            "ARB_LOST" => Self::ArbLost,
+            "INTERNAL" => Self::Internal,
             "TRANSPORT_NOT_SUPPORTED" => Self::TransportNotSupported,
             "EXCLUSIVE" => Self::exclusive(code, tokens),
+            "OWNED_BY_FN" => Self::keyed(code, tokens, "owner", |v| {
+                (!v.is_empty()).then(|| Self::OwnedByFn {
+                    owner: v.to_string(),
+                })
+            }),
+            "NAK" => Self::keyed(code, tokens, "at", |v| {
+                NakAt::parse(v).map(|at| Self::Nak { at })
+            }),
+            "BUS_STUCK" => Self::keyed(code, tokens, "lines", |v| {
+                StuckLines::parse(v).map(|lines| Self::BusStuck { lines })
+            }),
             _ => Self::UnknownDevice(code.to_string()),
         }
+    }
+
+    /// Map a complete error response: the text after `ERR ` plus the
+    /// continuation lines of a `count=N` form (the wire lines, with their
+    /// two leading spaces). The lines are attached to `BAD_MAP` and
+    /// `NO_RESOURCE`; any other error carrying continuation lines keeps its
+    /// typed form and the lines are not interpreted.
+    pub fn from_error_lines(code: &str, continuation: &[String]) -> Self {
+        let err = Self::from_error_code(code);
+        let parse_details = || -> Result<Vec<ErrorDetail>> {
+            continuation.iter().map(|l| ErrorDetail::parse(l)).collect()
+        };
+        match err {
+            Self::BadMap { word, .. } => match parse_details() {
+                Ok(details) => Self::BadMap { word, details },
+                Err(e) => e,
+            },
+            Self::NoResource { .. } => match parse_details() {
+                Ok(details) => Self::NoResource { details },
+                Err(e) => e,
+            },
+            other => other,
+        }
+    }
+
+    /// An error whose one required datum is `key=<value>`; `build` turns the
+    /// value into the typed error. A missing key or a value `build` refuses
+    /// is a protocol violation ([`SdkError::Parse`]).
+    fn keyed<'a>(
+        code: &str,
+        data: impl Iterator<Item = &'a str>,
+        key: &str,
+        build: impl FnOnce(&str) -> Option<Self>,
+    ) -> Self {
+        let value = data
+            .filter_map(|t| t.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v));
+        value.and_then(build).unwrap_or_else(|| {
+            Self::Parse(format!(
+                "malformed ERR (expected {key}=<value>): ERR {code}"
+            ))
+        })
     }
 
     fn exclusive<'a>(code: &str, data: impl Iterator<Item = &'a str>) -> Self {

@@ -1,93 +1,235 @@
 # proto=2
 # generated_by=hand
-# fw_commit=b3b07c8
+# fw_commit=484f3af42834
 
 # --- map get: default map ---
 # R-T3: masks are 0x%08x, flags is 0x%02x
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
 # --- map get: command names are case-insensitive ---
 > MAP GET
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 > Map Get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
-# --- map set: full map, then get echoes it ---
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+# --- map stage+commit: full map, then get echoes it ---
+> map stage count=6
 < OK
-> map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-
-# --- map set: optional v=2 prefix is accepted ---
-# R-M2
-> map set v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
 < OK
-> map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-
-# --- map set: keys may come in any order ---
-# R-M2
-> map set edge=0x0c7ffff0 ipol=0x00000100 opol=0x00000008 def=0x00000005 pd=0x0c7fff00 pu=0x000000f0 dir=0x0000000f flags=0x00
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
 < OK
-> map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-
-# --- map set: decimal and short hex input, canonical output ---
-> map set flags=0 dir=15 pu=0xf0 pd=0xC7FFF00 def=0x5 opol=8 ipol=256 edge=0xc7ffff0
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
 < OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
 
-# --- map set: highest valid bits 22, 26, 27 are accepted as outputs ---
+# --- map stage+commit: pins in any order, aliases and defaults ---
+# R-M2: pins may be listed in any order; `default` is an alias of `def`, `1` of `true`; an unlisted pin is an
+# input with pull-down, no inversion and the edge capture on.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP1=dir=in,pull=up,edge=false;GP0=dir=out,default=1,invert=1
+< OK
+> map commit
+< OK count=0
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000001 pu=0x00000002 pd=0x0c7ffffc def=0x00000001 opol=0x00000001 ipol=0x00000000 edge=0x0c7ffffc
+
+# --- map stage+commit: pull=none leaves an input without any pull (edge capture stays on when not given) ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP2=dir=in,pull=none,invert=true
+< OK
+> map commit
+< OK count=0
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7ffffb def=0x00000000 opol=0x00000000 ipol=0x00000004 edge=0x0c7fffff
+
+# --- map stage+commit rejected: the first item must be version=3 ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=[pins];GP0=dir=out
+< OK
+> map commit
+< ERR BAD_MAP version
+
+# --- map stage+commit rejected: a bad attribute value ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=sideways
+< OK
+> map commit
+< ERR BAD_MAP value
+
+# --- map stage+commit rejected: an item outside any section ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;GP0=dir=out
+< OK
+> map commit
+< ERR BAD_MAP syntax
+
+# --- map stage+commit rejected: a pin named twice ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP0=dir=in
+< OK
+> map commit
+< ERR BAD_MAP pin
+
+# --- map stage+commit rejected: [pins] twice ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;[pins]
+< OK
+> map commit
+< ERR BAD_MAP section
+
+# --- map stage+commit: highest valid bits 22, 26, 27 are accepted as outputs ---
 # R-M1(dir)
-> map set flags=0x00 dir=0x0c400000 pu=0x00000000 pd=0x00000000 def=0x04000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=in,pull=none,invert=false,edge=false;GP1=dir=in,pull=none,invert=false,edge=false;GP2=dir=in,pull=none,invert=false,edge=false;GP3=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=1 of=6 data=GP4=dir=in,pull=none,invert=false,edge=false;GP5=dir=in,pull=none,invert=false,edge=false;GP6=dir=in,pull=none,invert=false,edge=false;GP7=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=2 of=6 data=GP8=dir=in,pull=none,invert=false,edge=false;GP9=dir=in,pull=none,invert=false,edge=false;GP10=dir=in,pull=none,invert=false,edge=false;GP11=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=3 of=6 data=GP12=dir=in,pull=none,invert=false,edge=false;GP13=dir=in,pull=none,invert=false,edge=false;GP14=dir=in,pull=none,invert=false,edge=false;GP15=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=4 of=6 data=GP16=dir=in,pull=none,invert=false,edge=false;GP17=dir=in,pull=none,invert=false,edge=false;GP18=dir=in,pull=none,invert=false,edge=false;GP19=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=5 of=6 data=GP20=dir=in,pull=none,invert=false,edge=false;GP21=dir=in,pull=none,invert=false,edge=false;GP22=dir=out,def=false,invert=false;GP26=dir=out,def=true,invert=false;GP27=dir=out,def=false,invert=false
+< OK
+> map commit
+< OK count=0
 > map get
-< OK v=2 flags=0x00 dir=0x0c400000 pu=0x00000000 pd=0x00000000 def=0x04000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
+< OK v=3 fn_count=0 flags=0x00 dir=0x0c400000 pu=0x00000000 pd=0x00000000 def=0x04000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
 
-# --- map set: pull-up and pull-down on disjoint pins ---
+# --- map stage+commit: pull-up and pull-down on disjoint pins ---
 # R-M1(pu&pd)
-> map set flags=0x00 dir=0x00000000 pu=0x00000003 pd=0x0000000c def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
+> map stage count=7
 < OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=in,pull=up,invert=false,edge=false;GP1=dir=in,pull=up,invert=false,edge=false;GP2=dir=in,pull=down,invert=false,edge=false;GP3=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=none,invert=false,edge=false;GP5=dir=in,pull=none,invert=false,edge=false;GP6=dir=in,pull=none,invert=false,edge=false;GP7=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=none,invert=false,edge=false;GP9=dir=in,pull=none,invert=false,edge=false;GP10=dir=in,pull=none,invert=false,edge=false;GP11=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=none,invert=false,edge=false;GP13=dir=in,pull=none,invert=false,edge=false;GP14=dir=in,pull=none,invert=false,edge=false;GP15=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=none,invert=false,edge=false;GP17=dir=in,pull=none,invert=false,edge=false;GP18=dir=in,pull=none,invert=false,edge=false;GP19=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=none,invert=false,edge=false;GP21=dir=in,pull=none,invert=false,edge=false;GP22=dir=in,pull=none,invert=false,edge=false;GP26=dir=in,pull=none,invert=false,edge=false
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=none,invert=false,edge=false
+< OK
+> map commit
+< OK count=0
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000003 pd=0x0000000c def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000003 pd=0x0000000c def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
 
-# --- map set replaces RAM only: reset restores the default map ---
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+# --- map stage+commit replaces RAM only: reset restores the default map ---
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > reset
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
 # --- map save persists: the saved map is applied after reset ---
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > map save
 < OK
 > reset
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
 
 # --- map default resets RAM only: the saved map returns after reset ---
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > map save
 < OK
 > map default
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 > reset
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
 
 # --- map default then map save erases the saved map ---
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > map save
 < OK
 > map default
@@ -97,7 +239,7 @@
 > reset
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
 # --- map default and map save on the default map ---
 > map default
@@ -105,339 +247,224 @@
 > map save
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
 # --- map save: flash write failure ---
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 ~ fault flash_write
 > map save
 < ERR FLASH
 > reset
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
-# --- map set rejected: flags has a reserved bit set ---
-# R-M1(flags)
-> map set flags=0x01 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: flags 0x80 ---
-# R-M1(flags)
-> map set flags=0x80 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: dir bit 23 is not a DIO pin ---
-# R-M1(dir)
-> map set flags=0x00 dir=0x00800000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: dir bit 24 is not a DIO pin ---
-# R-M1(dir)
-> map set flags=0x00 dir=0x01000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: dir bit 25 is not a DIO pin ---
-# R-M1(dir)
-> map set flags=0x00 dir=0x02000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: dir bit 28 is not a DIO pin ---
-# R-M1(dir)
-> map set flags=0x00 dir=0x10000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: dir bit 31 ---
-# R-M1(dir)
-> map set flags=0x00 dir=0x80000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: pu outside VALID ---
-# R-M1(pu)
-> map set flags=0x00 dir=0x00000000 pu=0x00800000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: pu overlaps dir ---
-# R-M1(pu)
-> map set flags=0x00 dir=0x00000001 pu=0x00000001 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: pd outside VALID ---
-# R-M1(pd)
-> map set flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x01000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: pd overlaps dir ---
-# R-M1(pd)
-> map set flags=0x00 dir=0x00000002 pu=0x00000000 pd=0x00000002 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: pu and pd on the same pin ---
-# R-M1(pu&pd)
-> map set flags=0x00 dir=0x00000000 pu=0x00000004 pd=0x00000004 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: pu and pd overlap on one of several pins ---
-# R-M1(pu&pd)
-> map set flags=0x00 dir=0x00000000 pu=0x00000004 pd=0x00000006 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: def has a pin that is not an output ---
-# R-M1(def)
-> map set flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000001 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: def partly outside dir ---
-# R-M1(def)
-> map set flags=0x00 dir=0x00000001 pu=0x00000000 pd=0x00000000 def=0x00000003 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: opol has a pin that is not an output ---
-# R-M1(opol)
-> map set flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000001 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: opol partly outside dir ---
-# R-M1(opol)
-> map set flags=0x00 dir=0x00000001 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000003 ipol=0x00000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: ipol overlaps dir ---
-# R-M1(ipol)
-> map set flags=0x00 dir=0x00000001 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000001 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: ipol outside VALID ---
-# R-M1(ipol)
-> map set flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x02000000 edge=0x00000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: edge overlaps dir ---
-# R-M1(edge)
-> map set flags=0x00 dir=0x00000001 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000001
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: edge outside VALID ---
-# R-M1(edge)
-> map set flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x10000000
-< ERR BAD_MAP
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key flags is missing ---
-# R-M2
-> map set dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key dir is missing ---
-# R-M2
-> map set flags=0x00 pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key pu is missing ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key pd is missing ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key def is missing ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key opol is missing ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key ipol is missing ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key edge is missing ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: duplicate key ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0 dir=0x0000000f
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: unknown key ---
-# R-M2
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0 foo=0x00000000
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: unsupported version ---
-# R-M2
-> map set v=3 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: value is not a number ---
-# R-M2
-> map set flags=0x00 dir=xyz pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: value does not fit in u32 ---
-# R-M2
-> map set flags=0x00 dir=0x100000000 pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: key without value ---
-# R-M2
-> map set flags=0x00 dir= pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: no arguments ---
-# R-M2
+# --- map set was removed in v3: every form is an unknown command (R-095) ---
+> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+< ERR UNKNOWN_CMD
 > map set
-< ERR BAD_PARAM
-
-# --- map set rejected: removed hex blob form ---
-# R-M2
-> map set 010C0C0B02010000000000000000000000000000000000000000
-< ERR BAD_PARAM
+< ERR UNKNOWN_CMD
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 
-# --- map set rejected: single key form is removed ---
-# R-M2
-> map set dir=0x00000003
-< ERR BAD_PARAM
-> map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
-
-# --- map set rejected: version alone ---
-# R-M2
-> map set v=2
-< ERR BAD_PARAM
-
-# --- map set and map default are refused while a pattern is running ---
-# R-M5
-# ASSUMPTION: map default is refused like map set because it replaces the RAM map
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+# --- map stage then commit rejected: a pin that is not a DIO pin ---
+> map stage count=1
 < OK
+> map stage row=0 of=1 data=version=3;[pins];GP23=dir=out
+< OK
+> map commit
+< ERR BAD_MAP pin
+
+# --- map stage then commit rejected: an output pin with a pull ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out,pull=up
+< OK
+> map commit
+< ERR BAD_MAP pins
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+
+# --- map stage then commit rejected: an unknown key ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out,foo=1
+< OK
+> map commit
+< ERR BAD_MAP key
+
+# --- map stage+commit and map default are refused while a pattern is running ---
+# R-M5
+# ASSUMPTION: map default is refused like map stage+commit because it replaces the RAM map
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x1:100 0x0:100
 < OK total=2
 > pattern run loop 1000
 < OK
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage count=6
+< OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
 < ERR BUSY
 > map default
 < ERR BUSY
 > map get
-< OK v=2 flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
 > pattern stop
 < OK
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=true;GP4=dir=in,pull=up,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=up,invert=false,edge=true;GP6=dir=in,pull=up,invert=false,edge=true;GP7=dir=in,pull=up,invert=false,edge=true;GP8=dir=in,pull=down,invert=true,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
 
 # --- map get is still served while a pattern is running ---
 # R-M5
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+> map stage count=7
 < OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x1:100 0x0:100
 < OK total=2
 > pattern run loop 1000
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
 
-# --- a successful map set returns the pattern engine to idle and erases the loaded steps ---
+# --- a successful map stage+commit returns the pattern engine to idle and erases the loaded steps ---
 # R-M5
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+> map stage count=7
 < OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x1:5 0x0:10
 < OK total=2
 > pattern status
 < OK state=loaded step=0 loops=0 total=2
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern status
 < OK state=idle step=0 loops=0 total=0
 
 # --- a successful map default returns the pattern engine to idle and erases the loaded steps ---
 # R-M5
-# ASSUMPTION: map default has the same side effects as map set because it replaces the RAM map
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+# ASSUMPTION: map default has the same side effects as map stage+commit because it replaces the RAM map
+> map stage count=7
 < OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x1:5 0x0:10
 < OK total=2
 > map default
@@ -445,10 +472,26 @@
 > pattern status
 < OK state=idle step=0 loops=0 total=0
 
-# --- a successful map set also clears a finished pattern ---
+# --- a successful map stage+commit also clears a finished pattern ---
 # R-M5
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+> map stage count=7
 < OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x1:5 0x0:10
 < OK total=2
 > pattern run once
@@ -457,30 +500,58 @@
 < ! PATTERN_DONE loops=1
 > pattern status
 < OK state=done step=0 loops=1 total=2
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern status
 < OK state=idle step=0 loops=0 total=0
 
-# --- a successful map set disarms the timestamp recorder ---
+# --- a successful map stage+commit disarms the timestamp recorder ---
 # R-M5
 > ts arm 0x1 both
 < OK
 > ts status
-< OK armed=1 pending=0 overflow=0
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+< OK armed=1 pending=0 overflow=0 maxused=0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > ts status
-< OK armed=0 pending=0 overflow=0
+< OK armed=0 pending=0 overflow=0 maxused=0
 > ts get 1
 < ERR NOT_ARMED
 
 # --- a successful map default disarms the timestamp recorder ---
 # R-M5
-# ASSUMPTION: map default has the same side effects as map set because it replaces the RAM map
+# ASSUMPTION: map default has the same side effects as map stage+commit because it replaces the RAM map
 > ts arm 0x1 both
 < OK
 > map default
 < OK
 > ts status
-< OK armed=0 pending=0 overflow=0
+< OK armed=0 pending=0 overflow=0 maxused=0

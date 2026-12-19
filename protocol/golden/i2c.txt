@@ -1,0 +1,597 @@
+# proto=2
+# generated_by=hand
+# fw_commit=484f3af42834
+
+# I2C controller of a function instance of kind `i2c` (VBUS-005,
+# docs/30-usb-protocol.md section 13.4a): `i2c caps`, `i2c cfg`, `i2c read`,
+# `i2c write`, `i2c write_read`, `i2c scan`.
+# Written together with the firmware (vbus-fw-i2c) and replayed against it.
+#
+# The instance `i0` comes from the map (`map stage` / `map commit`): SDA GP11,
+# SCL GP4 (the two pins need not be neighbours, SCL may be the lower one).
+# `i2c cfg <id> key=value ...` replaces the whole configuration (a key left
+# out takes its default: 100 kHz, internal pull-ups on, 25 ms stretch limit)
+# and starts the instance; it answers the clock it really set and what the
+# program keeps (SCL low and high time, data setup and hold). SCL is
+# `150 MHz / (32 * divider)`, the divider in 1/256 steps: the rate is the
+# nearest one at or below the request.
+# `i2c read <id> addr=<a> rx=<n>`, `i2c write <id> addr=<a> tx=<hex>` and
+# `i2c write_read <id> addr=<a> tx=<hex> rx=<n>` are one transaction each;
+# the answer is `wrote=<n> len=<m>` and, when something was read, `data=<hex>`.
+# A write_read has a repeated START and no STOP between its two parts.
+# A NAK is `ERR NAK at=addr|addr_r|data<i>`, a bus found stuck is
+# `ERR BUS_STUCK lines=sda|scl|sda_scl` (no signal is put on the bus), a step
+# that runs past the stretch limit is `ERR TIMEOUT`. Whatever ends a
+# transaction, the lines are let go.
+# `unstick=1` allows up to 9 SCL pulses and a STOP to free an SDA that a
+# target holds low; they are never sent without it.
+#
+# The harness gives the simulator's virtual bus with `~ i2c_target`,
+# `~ i2c_fault` and checks it with `~ expect_i2c` (protocol/golden/README.md).
+# A target is a register device: the first data byte of a write is the register
+# pointer, later bytes are stored at it (it counts up), a read returns the
+# register at the pointer (it counts up). `log=` is what the controller did to
+# the wires since the last check: S START (also a repeated one), P STOP,
+# A<addr>w|r+|- address and its ACK, W<byte>+|- written byte and its ACK,
+# R<byte>a|n byte read and the controller's ACK or NAK, C one SCL pulse,
+# T a step that timed out, X the lines let go by force, Z the safe state.
+
+# --- i2c_caps_states_the_limits ---
+# SPEC-P3-I2C-018: what the controller accepts; `i2c caps` moves nothing.
+> i2c caps
+< OK freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 write_max=128 read_max=128 stretch_ms_min=1 stretch_ms_max=100 stretch_ms_default=25 unstick_clocks=9 pullup=1
+> I2C CAPS
+< OK freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 write_max=128 read_max=128 stretch_ms_min=1 stretch_ms_max=100 stretch_ms_default=25 unstick_clocks=9 pullup=1
+> i2c caps now
+< ERR BAD_PARAM
+
+# --- i2c_cfg_answers_the_actual_frequency_for_100khz_and_400khz ---
+# SPEC-P3-I2C-003: the answer is the frequency really set and the timing the
+# program keeps. 100 kHz and 400 kHz are exact dividers; the two halves of the
+# period are equal (16 PIO cycles each). A rate that is not an exact divider is
+# rounded down: 123456 Hz gives 123444 Hz.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0 hz=400000
+< OK hz=400000 scl_low_ns=1250 scl_high_ns=1250 setup_ns=625 hold_ns=625 pullup=on stretch_ms=25
+> i2c cfg i0 hz=1000000
+< OK hz=1000000 scl_low_ns=500 scl_high_ns=500 setup_ns=250 hold_ns=250 pullup=on stretch_ms=25
+> i2c cfg i0 hz=123456
+< OK hz=123444 scl_low_ns=4051 scl_high_ns=4051 setup_ns=2026 hold_ns=2026 pullup=on stretch_ms=25
+
+# --- i2c_cfg_range_edges_and_refusals_keep_the_running_setting ---
+# SPEC-P3-I2C-004, -002: 10 kHz and 1 MHz are in range, one Hz outside is
+# BAD_PARAM, and so is any key or value the controller does not take; a refused
+# request keeps the setting that was running.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0 hz=10000
+< OK hz=10000 scl_low_ns=50000 scl_high_ns=50000 setup_ns=25000 hold_ns=25000 pullup=on stretch_ms=25
+> i2c cfg i0 hz=9999
+< ERR BAD_PARAM
+> i2c cfg i0 hz=1000001
+< ERR BAD_PARAM
+> i2c cfg i0 hz=0
+< ERR BAD_PARAM
+> i2c cfg i0 hz=fast
+< ERR BAD_PARAM
+> i2c cfg i0 hz=100000 hz=400000
+< ERR BAD_PARAM
+> i2c cfg i0 mode=1
+< ERR BAD_PARAM
+> i2c cfg i0 stretch_ms=0
+< ERR BAD_PARAM
+> i2c cfg i0 stretch_ms=101
+< ERR BAD_PARAM
+> i2c cfg i0 pullup=maybe
+< ERR BAD_PARAM
+> i2c cfg
+< ERR BAD_PARAM
+> i2c write i0 addr=0x50 tx=01
+< ERR NAK at=addr
+~ expect_i2c log=S,A50w-,P released=1
+
+# --- i2c_cfg_pullup_and_stretch_limit_are_part_of_the_configuration ---
+# SPEC-P3-I2C-005, -011: the internal pull-ups and the stretch limit are set
+# by `i2c cfg`; a key left out goes back to its default.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0 pullup=off stretch_ms=50
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=off stretch_ms=50
+> i2c cfg i0 hz=400000
+< OK hz=400000 scl_low_ns=1250 scl_high_ns=1250 setup_ns=625 hold_ns=625 pullup=on stretch_ms=25
+
+# --- i2c_instance_errors_name_the_instance ---
+# An id that names no `i2c` instance is BAD_PARAM with `fn=<id>`; before the
+# first `i2c cfg` the instance does not run: NOT_RUNNING and no signal on the
+# bus (SPEC-P3-I2C-002 AC4).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg ghost
+< ERR BAD_PARAM fn=ghost
+> i2c write ghost addr=0x50 tx=01
+< ERR BAD_PARAM fn=ghost
+> i2c scan ghost
+< ERR BAD_PARAM fn=ghost
+> i2c write i0 addr=0x50 tx=01
+< ERR NOT_RUNNING
+> i2c read i0 addr=0x50 rx=1
+< ERR NOT_RUNNING
+> i2c write_read i0 addr=0x50 tx=01 rx=1
+< ERR NOT_RUNNING
+> i2c scan i0
+< ERR NOT_RUNNING
+~ expect_i2c log= released=1
+
+# --- i2c_write_then_write_read_gives_the_bytes_back ---
+# SPEC-P3-I2C-006, SPEC-P3-I2C-022 AC1: a write sets the register pointer and
+# stores the bytes; a write_read (repeated START, one STOP) reads them back.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+> i2c write i0 addr=0x50 tx=10aabbcc
+< OK wrote=4 len=0
+~ expect_i2c log=S,A50w+,W10+,Waa+,Wbb+,Wcc+,P regs=0x50:0x10:aabbcc released=1
+> i2c write_read i0 addr=0x50 tx=10 rx=3
+< OK wrote=1 len=3 data=aabbcc
+~ expect_i2c log=S,A50w+,W10+,S,A50r+,Raaa,Rbba,Rccn,P released=1
+> i2c write_read i0 addr=0x50 tx=11 rx=1
+< OK wrote=1 len=1 data=bb
+
+# --- i2c_read_continues_at_the_register_pointer ---
+# SPEC-P3-I2C-006 AC2: a read alone has no write part: it returns the bytes at
+# the pointer the last transaction left (it counts up).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0x20:0102030405
+> i2c write i0 addr=0x50 tx=20
+< OK wrote=1 len=0
+> i2c read i0 addr=0x50 rx=2
+< OK wrote=0 len=2 data=0102
+~ expect_i2c log=S,A50w+,W20+,P,S,A50r+,R01a,R02n,P released=1
+> i2c read i0 addr=0x50 rx=3
+< OK wrote=0 len=3 data=030405
+
+# --- i2c_each_command_takes_only_its_own_directions ---
+# read has no tx, write has no rx, write_read has both, and every one needs
+# something to do; `addr=` is required. Nothing reaches the bus.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+> i2c read i0 addr=0x50 tx=01 rx=1
+< ERR BAD_PARAM
+> i2c read i0 addr=0x50
+< ERR BAD_PARAM
+> i2c write i0 addr=0x50 tx=01 rx=1
+< ERR BAD_PARAM
+> i2c write i0 addr=0x50
+< ERR BAD_PARAM
+> i2c write_read i0 addr=0x50 tx=01
+< ERR BAD_PARAM
+> i2c write_read i0 addr=0x50 rx=1
+< ERR BAD_PARAM
+> i2c read i0 rx=1
+< ERR BAD_PARAM
+> i2c write i0 addr=0x50 tx=01 bogus=1
+< ERR BAD_PARAM
+> i2c write i0 addr=0x50 tx=0
+< ERR BAD_PARAM
+~ expect_i2c log= released=1
+
+# --- i2c_addresses_and_lengths_are_checked_before_the_bus ---
+# SPEC-P3-I2C-007: 7-bit addresses 0x08..0x77 only (reserved ones and 10-bit
+# addresses are refused), at most 128 bytes each way (TOO_LONG).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x08
+~ i2c_target addr=0x77
+> i2c write i0 addr=0x07 tx=01
+< ERR BAD_PARAM
+> i2c write i0 addr=0x78 tx=01
+< ERR BAD_PARAM
+> i2c write i0 addr=0x00 tx=01
+< ERR BAD_PARAM
+> i2c write i0 addr=0x7f tx=01
+< ERR BAD_PARAM
+> i2c write i0 addr=0x100 tx=01
+< ERR BAD_PARAM
+> i2c read i0 addr=0x50 rx=129
+< ERR TOO_LONG
+~ expect_i2c log= released=1
+> i2c write i0 addr=0x08 tx=0011
+< OK wrote=2 len=0
+> i2c write i0 addr=0x77 tx=0011
+< OK wrote=2 len=0
+~ expect_i2c log=S,A08w+,W00+,W11+,P,S,A77w+,W00+,W11+,P
+> i2c write i0 addr=0x08 tx=00
+< OK wrote=1 len=0
+> i2c read i0 addr=0x08 rx=128
+< OK wrote=0 len=128 data=1100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+
+# --- i2c_nak_names_where_it_happened_and_the_bus_is_let_go ---
+# SPEC-P3-I2C-008: a NAK ends with a STOP and says which byte it was: the
+# write address (`addr`), the read address (`addr_r`) or write data `data<i>`
+# (0 based). The next transaction works.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+> i2c write i0 addr=0x51 tx=01
+< ERR NAK at=addr
+~ expect_i2c log=S,A51w-,P released=1
+> i2c read i0 addr=0x51 rx=1
+< ERR NAK at=addr_r
+~ expect_i2c log=S,A51r-,P released=1
+~ i2c_target addr=0x50 nak_data=2
+> i2c write i0 addr=0x50 tx=10aabb
+< ERR NAK at=data2
+~ expect_i2c log=S,A50w+,W10+,Waa+,Wbb-,P released=1
+~ i2c_target addr=0x50 nak_data=none
+> i2c write i0 addr=0x50 tx=10aabb
+< OK wrote=3 len=0
+~ i2c_target addr=0x50 nak_addr=both
+> i2c write_read i0 addr=0x50 tx=10 rx=1
+< ERR NAK at=addr
+~ i2c_target addr=0x50 nak_addr=none
+> i2c write_read i0 addr=0x50 tx=10 rx=2
+< OK wrote=1 len=2 data=aabb
+
+# --- i2c_nak_on_the_read_address_of_a_write_read_is_addr_r ---
+# SPEC-P3-I2C-008 AC2: the write part went through; the read address is
+# refused (a target that answers its write address only). The STOP follows the
+# NAK. A target that refuses only its write address still reads.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 nak_addr=read
+> i2c write_read i0 addr=0x50 tx=10 rx=1
+< ERR NAK at=addr_r
+~ expect_i2c log=S,A50w+,W10+,S,A50r-,P released=1
+~ i2c_target addr=0x50 nak_addr=write
+> i2c write i0 addr=0x50 tx=10
+< ERR NAK at=addr
+> i2c read i0 addr=0x50 rx=1
+< OK wrote=0 len=1 data=00
+
+# --- i2c_scan_lists_the_addresses_that_answer ---
+# SPEC-P3-I2C-015: every address 0x08..0x77 is asked with a zero-byte write
+# (address only), a NAK is not an error, nobody there is an empty list.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> i2c scan i0
+< OK count=0
+~ i2c_target addr=0x50
+> i2c scan i0
+< OK count=1 addrs=50
+~ i2c_target addr=0x50 remove=1
+~ i2c_target addr=0x30
+> i2c scan i0
+< OK count=1 addrs=30
+~ i2c_target addr=0x08
+~ i2c_target addr=0x77
+~ i2c_target addr=0x68
+> i2c scan i0
+< OK count=4 addrs=08,30,68,77
+~ i2c_target addr=0x30 nak_addr=both
+> i2c scan i0
+< OK count=3 addrs=08,68,77
+~ expect_i2c released=1
+> i2c scan i0 unstick=2
+< ERR BAD_PARAM
+> i2c scan i0 addr=0x50
+< ERR BAD_PARAM
+
+# --- i2c_clock_stretch_is_waited_for_up_to_the_limit ---
+# SPEC-P3-I2C-009, -010, -011: a target that holds SCL low for 5 ms before every
+# byte is waited for; 30 ms is past the 25 ms limit: ERR TIMEOUT, the lines are
+# let go (X) without a STOP, and the next transaction works. A longer limit set
+# by `stretch_ms` accepts it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0x07:42
+~ i2c_target addr=0x50 stretch_us=5000
+> i2c write i0 addr=0x50 tx=07
+< OK wrote=1 len=0
+> i2c read i0 addr=0x50 rx=1
+< OK wrote=0 len=1 data=42
+~ i2c_target addr=0x50 stretch_us=30000
+~ expect_i2c log=S,A50w+,W07+,P,S,A50r+,R42n,P
+> i2c read i0 addr=0x50 rx=1
+< ERR TIMEOUT
+~ expect_i2c log=S,T,X released=1
+~ i2c_target addr=0x50 stretch_us=0
+> i2c write_read i0 addr=0x50 tx=07 rx=1
+< OK wrote=1 len=1 data=42
+~ i2c_target addr=0x50 stretch_us=30000
+> i2c write i0 addr=0x50 tx=07
+< ERR TIMEOUT
+> i2c cfg i0 stretch_ms=50
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=50
+> i2c write i0 addr=0x50 tx=07
+< OK wrote=1 len=0
+
+# --- i2c_a_stuck_bus_is_refused_without_any_signal ---
+# SPEC-P3-I2C-012: before a transaction or a scan both lines are looked at;
+# a line held low is ERR BUS_STUCK naming it, and nothing is put on the bus.
+# When the fault goes away the next transaction works.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+~ i2c_fault sda
+> i2c write i0 addr=0x50 tx=01
+< ERR BUS_STUCK lines=sda
+> i2c scan i0
+< ERR BUS_STUCK lines=sda
+~ i2c_fault scl
+> i2c read i0 addr=0x50 rx=1
+< ERR BUS_STUCK lines=scl
+~ i2c_fault both
+> i2c write_read i0 addr=0x50 tx=01 rx=1
+< ERR BUS_STUCK lines=sda_scl
+> i2c scan i0
+< ERR BUS_STUCK lines=sda_scl
+~ expect_i2c log= released=1
+~ i2c_fault none
+> i2c write i0 addr=0x50 tx=01
+< OK wrote=1 len=0
+
+# --- i2c_unstick_clocks_a_held_sda_free_only_when_asked ---
+# SPEC-P3-I2C-013: a target holds SDA low in the middle of a byte. Without
+# `unstick=1` the controller sends no clock. With it, up to 9 SCL pulses are
+# sent until SDA is released, then a STOP, then the transaction runs; if SDA
+# stays low after 9 pulses it is still ERR BUS_STUCK. SCL held low cannot be
+# freed by pulses.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+~ i2c_fault sda free_after=3
+> i2c write i0 addr=0x50 tx=01
+< ERR BUS_STUCK lines=sda
+~ expect_i2c log=
+> i2c write i0 addr=0x50 tx=01 unstick=1
+< OK wrote=1 len=0 unstuck=1
+~ expect_i2c log=C,C,C,P,S,A50w+,W01+,P released=1
+> i2c write i0 addr=0x50 tx=01 unstick=1
+< OK wrote=1 len=0
+~ expect_i2c log=S,A50w+,W01+,P
+~ i2c_fault sda
+> i2c scan i0 unstick=1
+< ERR BUS_STUCK lines=sda
+~ expect_i2c log=C,C,C,C,C,C,C,C,C released=1
+~ i2c_fault scl
+> i2c write i0 addr=0x50 tx=01 unstick=1
+< ERR BUS_STUCK lines=scl
+~ expect_i2c log= released=1
+
+# --- i2c_a_line_that_does_not_show_what_was_driven_is_arbitration_lost ---
+# SPEC-P3-I2C-014: another controller drives the bus (SDA does not follow what
+# this one drives): ERR ARB_LOST, the lines are let go by force without a STOP
+# (X), and the next transaction works once the other controller is gone. Only
+# the master role exists: there is no arbitration between masters.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+~ i2c_fault contention
+> i2c write i0 addr=0x50 tx=01
+< ERR ARB_LOST
+~ expect_i2c log=S,X released=1
+~ i2c_fault none
+> i2c write i0 addr=0x50 tx=01
+< OK wrote=1 len=0
+
+# --- i2c_outputs_reset_puts_the_bus_in_its_safe_state ---
+# SPEC-P3-I2C-016: `outputs reset` lets go of SDA and SCL (a STOP is tried first
+# when a line is held; here the bus is idle) and stops the controller; the
+# instance has to be configured again.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+> outputs reset
+< OK
+~ expect_i2c log=Z released=1
+> i2c write i0 addr=0x50 tx=01
+< ERR NOT_RUNNING
+> i2c scan i0
+< ERR NOT_RUNNING
+~ expect_i2c log= released=1
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> i2c write i0 addr=0x50 tx=01
+< OK wrote=1 len=0
+
+# --- i2c_failsafe_refuses_the_bus_commands ---
+# SPEC-P3-I2C-016 AC3, VBUS-017 AC3: while the failsafe latch is set every I2C
+# command but `i2c caps` answers ERR FAILSAFE, and the bus was let go when the
+# failsafe tripped.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50
+> wdog 100
+< OK
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+~ expect_i2c log=Z released=1
+> i2c write i0 addr=0x50 tx=01
+< ERR FAILSAFE
+> i2c read i0 addr=0x50 rx=1
+< ERR FAILSAFE
+> i2c write_read i0 addr=0x50 tx=01 rx=1
+< ERR FAILSAFE
+> i2c scan i0
+< ERR FAILSAFE
+> i2c cfg i0
+< ERR FAILSAFE
+> i2c caps
+< OK freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 write_max=128 read_max=128 stretch_ms_min=1 stretch_ms_max=100 stretch_ms_default=25 unstick_clocks=9 pullup=1
+> failsafe clear
+< OK
+> i2c write i0 addr=0x50 tx=01
+< ERR NOT_RUNNING
+~ expect_i2c log= released=1
+
+# --- i2c_and_spi_do_not_share_a_map ---
+# SPEC-P3-I2C-019: PIO2 holds 24 words for function programs; SPI (11 words)
+# and I2C (14 words) together are 25, so the map is refused as a resource
+# shortage naming the instance that does not fit, and nothing changes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map check
+< ERR NO_RESOURCE count=1
+<   fn=s0 resource=engine need=2 have=1 reason=program_space
+> map commit
+< ERR NO_RESOURCE count=1
+<   fn=s0 resource=engine need=2 have=1 reason=program_space
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+
+# --- i2c_alone_and_spi_alone_are_accepted ---
+# SPEC-P3-I2C-019 AC3, AC4: either bus on its own fits; after the I2C instance
+# is removed SPI can be assigned.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3
+< OK
+> map commit
+< OK count=2
+<   fn=s0 state=added
+<   fn=i0 state=removed
+
+# --- i2c_pins_follow_the_map_rules ---
+# SPEC-P3-I2C-001, -002: any two different pins of the map work, SCL below SDA
+# included; the same pin twice or a pin another instance owns is refused by the
+# map and the map in force stays.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP20;scl=GP3
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP5;scl=GP5
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   pin=5 owner=fn.i0
+~ expect_i2c released=1
