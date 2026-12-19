@@ -15,12 +15,23 @@ every other directive and event.
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .fake_port import FakePort
 
 GOLDEN_DIR = Path(__file__).resolve().parents[3] / "protocol" / "golden"
+
+
+def empty_ts_line(seq: int) -> str:
+    """A ``! TS`` line of a valid block without events and with block number
+    ``seq`` (version 1, no flags, lost 0, time 0, kind 0, pins 0). Hand-built
+    (R-C4: the one allowed place): the golden files carry only the numbers of
+    real subscriptions, and the monitor tests need a number of their choosing."""
+    block = bytes([0x10, seq & 0xFF, seq >> 8, 0, 0, 0, 0, 0, 0])
+    return "! TS " + base64.b64encode(block).decode("ascii")
+
 
 GOLDEN_FILES = (
     "version-info",

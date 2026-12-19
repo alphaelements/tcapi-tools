@@ -2,7 +2,7 @@
  * High-level typed connection to one Tcapi-DIO device (protocol v2).
  * Mirrors `sdk/rust/src/connection.rs`.
  *
- * Push events are delivered through `on("input-change" | "pattern-done" |
+ * Push events are delivered through `on("events" | "loss" | "pattern-done" |
  * "pattern-timeout" | "failsafe")` or `subscribeEvents()`. The SDK owns the device
  * `subscribe` command (R-H4): the subscriber count of the connection going
  * 0 -> 1 sends `subscribe on`, 1 -> 0 sends `subscribe off`, and there is one
@@ -17,7 +17,7 @@ import {
   findByUid,
   selectSoleDevice,
 } from "./discovery.js";
-import { SdkError } from "./errors.js";
+import { ErrorCode, SdkError } from "./errors.js";
 import { Heartbeat } from "./heartbeat.js";
 import * as protocol from "./protocol.js";
 import { Transport, type PortLike } from "./transport.js";
@@ -25,7 +25,9 @@ import {
   type Capabilities,
   type DeviceInfo,
   type EdgeMode,
+  type EventBlock,
   type IoState,
+  type MapView,
   type Pads,
   type PatternMode,
   type PatternStatus,
@@ -35,14 +37,28 @@ import {
   type ResetInfo,
   type SafetyConfig,
   type SafetyState,
+  type StreamLoss,
+  type SyncStatus,
   type TimestampResult,
   type TsStatus,
   type VersionInfo,
   hex8,
+  pinMapToStageCommands,
 } from "./types.js";
 
 export interface ConnectionEvents {
-  "input-change": [{ inputs: number; timestampUs: number }];
+  /**
+   * One decoded `! TS` block of input changes (`subscribe on`). Adding the
+   * first listener turns the device subscription on, removing the last one
+   * turns it off.
+   */
+  events: [EventBlock];
+  /**
+   * The host found events missing from the stream (a gap in the block numbers,
+   * an undecodable `! TS` line). Delivered in order, ahead of the block that
+   * revealed it.
+   */
+  loss: [StreamLoss];
   "pattern-done": [{ loops: number }];
   "pattern-timeout": [{ loops: number }];
   /**
@@ -51,7 +67,7 @@ export interface ConnectionEvents {
    */
   failsafe: [{ cause: "wdog" | "usb" }];
   /**
-   * A subscription change started by `on` / `off` of "input-change" failed.
+   * A subscription change started by `on` / `off` of "events" failed.
    * With no listener Node throws, so the failure is never silent; use
    * `subscribeEvents()` to get the error from a promise instead.
    */
@@ -62,6 +78,13 @@ export interface ConnectionEvents {
 export type Unsubscribe = () => Promise<void>;
 
 const U32_MAX = 0xffffffff;
+
+/** Device errors that answer `subscribe on` / `off` definitively (the device did not switch). */
+const DEFINITE_ANSWERS: ReadonlySet<ErrorCode> = new Set([
+  ErrorCode.Busy,
+  ErrorCode.BadCommand,
+  ErrorCode.BadParam,
+]);
 
 /** `0x` + 8 lower-case hex digits, the form of the device's masks. */
 function hex32(value: number): string {
@@ -74,10 +97,15 @@ export class Connection {
   /** Untyped on purpose: the typed surface is `on` / `off` / `dispatch`, keyed by `ConnectionEvents`. */
   private readonly emitter = new EventEmitter();
   private readonly subscribers = new Set<(event: PushEvent) => void>();
-  /** Subscriber count of the connection: listeners of "input-change" + `subscribeEvents()` callers. */
+  /** Subscriber count of the connection: listeners of "events" + `subscribeEvents()` callers. */
   private subscriberCount = 0;
   /** Tail of the queue that orders `subscribe on` / `subscribe off` commands. */
   private subscriptionQueue: Promise<void> = Promise.resolve();
+  /**
+   * A `subscribe on` / `off` went unanswered: the device may be in either
+   * state, so the next `subscribe on` takes the first block as it comes.
+   */
+  private subscribeUnconfirmed = false;
   private firmware = "";
   /** Heartbeats started on this connection; `close()` ends them. */
   private readonly heartbeats = new Set<Heartbeat>();
@@ -195,18 +223,29 @@ export class Connection {
 
   // --- pin map ---
 
-  /** `map get` — the current pin map (validated). */
-  async mapGet(): Promise<PinMap> {
+  /**
+   * `map get` — the digital I/O part of the current map (validated) and the
+   * number of function instances.
+   */
+  async mapGet(): Promise<MapView> {
     return protocol.parseMap(await this.transport.command("map get"));
   }
 
   /**
-   * `map set` — validates the map first. Fails with Busy while a pattern is
-   * running; on success the device returns the pattern engine to idle (loaded
-   * steps are gone) and disarms the timestamp recorder.
+   * Replace the map with `map`: `map stage` (the count line, then the rows),
+   * then `map commit`. Validated (R-M1) before anything is sent.
+   *
+   * The draft states only the digital I/O pins, so a successful commit leaves
+   * no function instances; the device refuses with `ERR BUSY fn=<id>` while
+   * one runs. `map commit` also resets the pattern engine and disarms the
+   * timestamp engine.
    */
   async mapSet(map: PinMap): Promise<void> {
-    await this.transport.command(protocol.mapSetCommand(map));
+    for (const line of pinMapToStageCommands(map)) {
+      await this.transport.command(line);
+    }
+    const [data] = await this.transport.commandCounted("map commit");
+    protocol.parseCountField(data);
   }
 
   /** `map save` — persist the current map to flash. */
@@ -299,12 +338,18 @@ export class Connection {
   }
 
   /**
-   * `ts get <max>` — `maxEvents` is 1-85. Reads the counted response. Events
-   * carry no nanosecond value: use `timestampNs(event, caps.tsResNs)` or the
-   * reconcile API.
+   * `ts get <max>` — `maxEvents` is 1-63; anything else is refused before
+   * sending. Reads the counted response. Times are device ticks
+   * (`Capabilities.tickHz` per second) on the time base each event's `kind`
+   * names; nothing is corrected on the host. `overflow` is true if the ring
+   * overwrote events since the last `ts get`. While `subscribe on` is in effect
+   * the device answers `Busy`.
    */
   async tsGet(maxEvents: number): Promise<TimestampResult> {
-    const [data, lines] = await this.transport.commandCounted(protocol.tsGetCommand(maxEvents));
+    const [data, lines] = await this.transport.commandCounted(
+      protocol.tsGetCommand(maxEvents),
+      maxEvents,
+    );
     const { count, overflow } = protocol.parseTsGetHeader(data);
     if (lines.length !== count) {
       throw SdkError.parse(`ts get header says count=${count} but ${lines.length} lines followed`);
@@ -350,7 +395,7 @@ export class Connection {
   }
 
   /**
-   * Listen to an event. Adding the first "input-change" listener turns the
+   * Listen to an event. Adding the first "events" listener turns the
    * device subscription on, removing the last one turns it off; a failure of
    * that background command is emitted as "error". Use `subscriptionSettled()`
    * to wait for it.
@@ -360,7 +405,7 @@ export class Connection {
     listener: (...args: ConnectionEvents[K]) => void,
   ): this {
     this.emitter.on(event, listener);
-    if (event === "input-change") {
+    if (event === "events") {
       // A listener whose `subscribe on` failed is dropped again, so its later
       // removal does not release a subscription it never held.
       this.runSubscriptionChange(
@@ -371,14 +416,14 @@ export class Connection {
     return this;
   }
 
-  /** Remove a listener added with `on` (see there for "input-change"). */
+  /** Remove a listener added with `on` (see there for "events"). */
   off<K extends keyof ConnectionEvents>(
     event: K,
     listener: (...args: ConnectionEvents[K]) => void,
   ): this {
     const before = this.emitter.listenerCount(event);
     this.emitter.off(event, listener);
-    if (event === "input-change" && this.emitter.listenerCount(event) < before) {
+    if (event === "events" && this.emitter.listenerCount(event) < before) {
       this.runSubscriptionChange(() => this.release());
     }
     return this;
@@ -396,24 +441,56 @@ export class Connection {
     await this.transport.command("sync arm");
   }
 
-  /** `sync master` — prepare as master. */
-  async syncMaster(): Promise<void> {
-    await this.transport.command("sync master");
+  /**
+   * `sync master [<periodTick>]` — prepare as master. Without a period the
+   * device's default is used; the accepted range is `caps`
+   * `syncPeriodMin..=syncPeriodMax` (the device answers `BadParam` outside it).
+   */
+  async syncMaster(periodTick?: number): Promise<void> {
+    await this.transport.command(protocol.syncMasterCommand(periodTick));
   }
 
-  /** `sync start` — start the sync pulse and clock (master only). */
+  /** `sync start` — start the sync pulses (master only). */
   async syncStart(): Promise<void> {
     await this.transport.command("sync start");
   }
 
-  /** `sync stop` — stop the clock (master only). */
+  /** `sync stop` — stop the sync pulses (master only). */
   async syncStop(): Promise<void> {
     await this.transport.command("sync stop");
   }
 
-  /** `sync count` — a single `OK clocks=<n>` line, never a counted response. */
-  async syncCount(): Promise<number> {
-    return protocol.parseSyncCount(await this.transport.command("sync count"));
+  /**
+   * `sync status` — servo state, frequency estimate, periods and the fate of
+   * the last `sync start_at`.
+   */
+  async syncStatus(): Promise<SyncStatus> {
+    return protocol.parseSyncStatus(await this.transport.command("sync status"));
+  }
+
+  /** `sync period` — the pulse period the device expects, in ticks. */
+  async syncPeriod(): Promise<number> {
+    return protocol.parseSyncPeriod(await this.transport.command(protocol.syncPeriodCommand()));
+  }
+
+  /**
+   * `sync period <ticks>` — set the expected pulse period (only while
+   * unsynced, else `SyncState`). Returns the period now in effect.
+   */
+  async syncSetPeriod(periodTick: number): Promise<number> {
+    return protocol.parseSyncPeriod(
+      await this.transport.command(protocol.syncPeriodCommand(periodTick)),
+    );
+  }
+
+  /**
+   * `sync start_at <time> [loop <repeat>]` — run the loaded pattern when the
+   * global time reaches `time` (ticks). Needs `Feature.StartAt` and a locked
+   * servo; a time that has passed is `SyncStartPast`. A dropped start shows in
+   * `syncStatus()`.
+   */
+  async syncStartAt(time: number | bigint, mode: PatternMode = "once", repeat = 0): Promise<void> {
+    await this.transport.command(protocol.syncStartAtCommand(time, mode, repeat));
   }
 
   /** `sync disarm` — release the sync state (OK in any state). */
@@ -598,7 +675,16 @@ export class Connection {
   /** Count one more subscriber; the 0 -> 1 transition sends `subscribe on`. */
   private acquire(): Promise<void> {
     return this.serialiseSubscription(async () => {
-      if (this.subscriberCount === 0) await this.transport.command("subscribe on");
+      if (this.subscriberCount === 0) {
+        if (this.subscribeUnconfirmed) {
+          // The device may still be on and then keeps its numbering.
+          this.transport.resyncStream();
+        } else {
+          // A new device subscription numbers its blocks from 0.
+          this.transport.restartStream();
+        }
+        await this.switchSubscription("subscribe on");
+      }
       this.subscriberCount++;
     });
   }
@@ -607,8 +693,22 @@ export class Connection {
   private release(): Promise<void> {
     return this.serialiseSubscription(async () => {
       this.subscriberCount--;
-      if (this.subscriberCount === 0) await this.transport.command("subscribe off");
+      if (this.subscriberCount === 0) await this.switchSubscription("subscribe off");
     });
+  }
+
+  /**
+   * Send `subscribe on` / `off`. A device error is a definite answer; silence
+   * (a timeout, a lost link) is not, and leaves the device state unknown.
+   */
+  private async switchSubscription(command: "subscribe on" | "subscribe off"): Promise<void> {
+    try {
+      await this.transport.command(command);
+    } catch (err) {
+      this.subscribeUnconfirmed = !(err instanceof SdkError && DEFINITE_ANSWERS.has(err.code));
+      throw err;
+    }
+    this.subscribeUnconfirmed = false;
   }
 
   private serialiseSubscription(fn: () => Promise<void>): Promise<void> {
@@ -634,9 +734,16 @@ export class Connection {
 
   private dispatch(event: PushEvent): void {
     switch (event.type) {
-      case "input_change":
-        this.emitter.emit("input-change", { inputs: event.inputs, timestampUs: event.timestampUs });
+      case "events": {
+        const { type: _type, ...block } = event;
+        this.emitter.emit("events", block);
         break;
+      }
+      case "loss": {
+        const { type: _type, ...loss } = event;
+        this.emitter.emit("loss", loss);
+        break;
+      }
       case "pattern_done":
         this.emitter.emit("pattern-done", { loops: event.loops });
         break;

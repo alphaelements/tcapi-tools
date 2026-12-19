@@ -25,7 +25,7 @@ from tcapi.transport import Transport
 from tcapi.types import CorruptLoss, EventBlock, PatternDoneEvent, SeqGapLoss
 
 from .fake_port import FakePort
-from .golden import find_request, first_response, parse_file
+from .golden import empty_ts_line, find_request, first_response, parse_file
 
 VERSION = first_response("version-info", "version")
 TS_GET_2 = find_request("timestamp", "ts get", "count=2").response  # header + 2 lines
@@ -652,13 +652,28 @@ class TestStreamLoss:
         assert isinstance(events[0], CorruptLoss)
 
     def test_a_gap_is_delivered_ahead_of_the_block_that_showed_it(self, setup):
-        # The first block of a subscription is seq 0 (INPUT_EVENT); the second
-        # delivery of seq 0 shows a hole of 65535 blocks.
-        events = self.feed_and_collect(setup, INPUT_EVENT, INPUT_EVENT, expect=3)
+        # The first block of a subscription is seq 0 (INPUT_EVENT); seq 3
+        # next shows a hole of two blocks.
+        events = self.feed_and_collect(setup, INPUT_EVENT, empty_ts_line(3), expect=3)
         assert events[0] == INPUT_BLOCK
         assert isinstance(events[1], SeqGapLoss)
-        assert (events[1].expected, events[1].got) == (1, 0)
-        assert events[2] == INPUT_BLOCK
+        assert (events[1].expected, events[1].got, events[1].missing) == (1, 3, 2)
+        assert isinstance(events[2], EventBlock) and events[2].seq == 3
+
+    def test_a_version_2_block_is_dropped_without_a_loss_or_a_gap(self, setup):
+        # A shift-sample block (version 2, head 0x20) is valid traffic this
+        # decoder does not read: it neither fails nor moves the numbering.
+        events = self.feed_and_collect(
+            setup, "! TS IAAAAAA=", INPUT_EVENT, empty_ts_line(1), expect=2
+        )
+        assert events[0] == INPUT_BLOCK
+        assert isinstance(events[1], EventBlock) and events[1].seq == 1
+
+    def test_a_repeated_block_is_delivered_without_a_loss(self, setup):
+        # Seq 0 twice: the repeat is a duplicate (no loss, nothing moves).
+        events = self.feed_and_collect(setup, INPUT_EVENT, INPUT_EVENT, expect=2)
+        assert events == [INPUT_BLOCK, INPUT_BLOCK]
+        assert setup[0]._monitor.expected == 1
 
     def test_restart_stream_expects_seq_0_again(self, setup):
         transport, port = setup

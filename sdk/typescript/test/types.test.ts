@@ -6,8 +6,12 @@ import { describe, expect, it } from "vitest";
 import { ErrorCode, SdkError } from "../src/errors.js";
 import {
   DIO_CHANNELS,
+  FEATURE_ALL,
+  FEATURE_MASK,
   FEAT_RESET,
+  FEAT_START_AT,
   FEAT_SYNC,
+  Feature,
   PATTERN_TICK_NS,
   PROTO_VERSION,
   VALID_DIO_MASK,
@@ -15,14 +19,19 @@ import {
   checkDioMask,
   defaultPinMap,
   gpToCh,
+  featureList,
+  hasFeature,
   hasReset,
   hasSync,
   holdTicksFromNs,
   patternStepHoldNs,
   patternStepToText,
   pinLabel,
-  pinMapToSetArgs,
-  timestampNs,
+  pinMapToStageCommands,
+  syncServoFromName,
+  startDropReasonFromName,
+  timeKindCode,
+  timeKindFromCode,
   validatePatternStep,
   validatePinMap,
   type Capabilities,
@@ -99,11 +108,15 @@ describe("Capabilities helpers", () => {
     dio: 25,
     out: 2,
     in: 23,
-    tsResNs: 40,
-    tickNs: 200,
+    tickHz: 150_000_000,
+    patternTickHz: 5_000_000,
     patternMax: 256,
-    ring: 256,
+    ring: 16384,
+    syncPeriodMin: 1000,
+    syncPeriodMax: 1_500_000_000,
     features,
+    evbuf: 16384,
+    warpMax: 1_500_000_000,
   });
 
   it("feature bits", () => {
@@ -114,6 +127,16 @@ describe("Capabilities helpers", () => {
     expect(hasReset(caps(FEAT_RESET))).toBe(true);
     expect(hasReset(caps(0))).toBe(false);
     expect(hasSync(caps(3)) && hasReset(caps(3))).toBe(true);
+  });
+
+  it("bit 8 is start_at and the mask covers bits 0-8", () => {
+    expect(FEAT_START_AT).toBe(0x100);
+    expect(FEATURE_MASK).toBe(0x1ff);
+    expect(FEATURE_ALL).toHaveLength(9);
+    expect(FEATURE_ALL[FEATURE_ALL.length - 1]).toBe(Feature.StartAt);
+    expect(hasFeature(caps(FEAT_START_AT), Feature.StartAt)).toBe(true);
+    expect(hasFeature(caps(0xff), Feature.StartAt)).toBe(false);
+    expect(featureList(caps(0x101))).toEqual([Feature.Sync, Feature.StartAt]);
   });
 });
 
@@ -206,25 +229,11 @@ describe("validatePinMap (R-M1)", () => {
     rejects({ ...base(), pullUp: 0.5 }, "pullUp");
   });
 
-  it("pinMapToSetArgs formats the map get payload without the version key", () => {
-    const map: PinMap = {
-      flags: 0,
-      direction: 0x0f,
-      pullUp: 0xf0,
-      pullDown: 0x0c7fff00,
-      outDefault: 5,
-      outPolarity: 8,
-      inPolarity: 0x100,
-      edge: 0x0c7ffff0,
-    };
-    expect(pinMapToSetArgs(map)).toBe(
-      "flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 " +
-        "def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0",
-    );
-  });
-
-  it("pinMapToSetArgs refuses an invalid map", () => {
-    invalid(() => pinMapToSetArgs({ ...base(), flags: 1 }));
+  it("pinMapToStageCommands refuses an invalid map and stages every DIO pin", () => {
+    invalid(() => pinMapToStageCommands({ ...base(), flags: 1 }));
+    const lines = pinMapToStageCommands(base());
+    expect(lines[0]).toMatch(/^map stage count=\d+$/);
+    expect(lines.join("\n").match(/GP\d+=/g)).toHaveLength(DIO_CHANNELS);
   });
 });
 
@@ -262,17 +271,18 @@ describe("pattern step / ticks (R-PT5)", () => {
   });
 });
 
-describe("timestampNs (R-TS1)", () => {
-  it("uses the phase only when sync is active", () => {
-    const synced = { inputs: 1, rawCount: 1000, rawPhase: 7, syncActive: true };
-    expect(timestampNs(synced, 40)).toBe(1_000_280);
-    expect(timestampNs(synced, 50)).toBe(1_000_350);
-    // Free-running: the count is TIMER0 microseconds and the phase is not used.
-    expect(timestampNs({ inputs: 1, rawCount: 107, rawPhase: 5, syncActive: false }, 40)).toBe(
-      107_000,
-    );
-    expect(timestampNs({ inputs: 1, rawCount: 107, rawPhase: 5, syncActive: false }, 50)).toBe(
-      107_000,
-    );
+describe("time kind and sync wire names", () => {
+  it("time kind codes 0-2 and no more", () => {
+    expect([0, 1, 2].map(timeKindFromCode)).toEqual(["local", "global", "holdover"]);
+    expect(timeKindFromCode(3)).toBeUndefined();
+    expect(timeKindFromCode(-1)).toBeUndefined();
+    expect((["local", "global", "holdover"] as const).map(timeKindCode)).toEqual([0, 1, 2]);
+  });
+
+  it("servo states and drop reasons are exact lower-case names", () => {
+    expect(syncServoFromName("locked")).toBe("locked");
+    expect(syncServoFromName("Locked")).toBeUndefined();
+    expect(startDropReasonFromName("early_fire")).toBe("early_fire");
+    expect(startDropReasonFromName("early-fire")).toBeUndefined();
   });
 });

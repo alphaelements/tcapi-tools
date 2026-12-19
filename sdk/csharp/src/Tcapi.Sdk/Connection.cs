@@ -25,6 +25,10 @@ public sealed class Connection : IDisposable
     private readonly PushEventSource _events;
     private volatile bool _closed;
 
+    // A `subscribe on` / `off` went unanswered: the device may be in either
+    // state, so the next `subscribe on` takes the first block as it comes.
+    private volatile bool _subscribeUnconfirmed;
+
     private Connection(
         Transport transport, string portPath, VersionInfo firmware, ConnectionOptions options)
     {
@@ -34,7 +38,7 @@ public sealed class Connection : IDisposable
         _firmware = $"{firmware.Major}.{firmware.Minor}.{firmware.Patch}";
         Firmware = firmware;
         _events = new PushEventSource(
-            onFirstSubscriber: () => Ok("subscribe on"),
+            onFirstSubscriber: SubscribeOn,
             onLastUnsubscribed: SubscribeOff);
         _transport.SetEventCallback(_events.Publish);
         _transport.Closed = _events.Complete;
@@ -174,9 +178,11 @@ public sealed class Connection : IDisposable
         set => _transport.ErrorLog = value;
     }
 
-    /// <summary>Push events (<c>! INPUT</c>, <c>! PATTERN_DONE</c>,
-    /// <c>! PATTERN_TIMEOUT</c>, <c>! FAILSAFE</c>), delivered on the reader thread, including
-    /// while commands are in flight. Subscribing to the first observer sends
+    /// <summary>Push events (the decoded <c>! TS</c> blocks, the
+    /// <see cref="StreamLoss"/> notices the host derives from them,
+    /// <c>! PATTERN_DONE</c>, <c>! PATTERN_TIMEOUT</c>, <c>! FAILSAFE</c>),
+    /// delivered on the reader thread, including while commands are in flight.
+    /// A loss arrives in order, ahead of the block that revealed it. Subscribing to the first observer sends
     /// <c>subscribe on</c> and throws the device error if it is refused (for
     /// example <see cref="ErrorCode.NoResource"/> with no input pins);
     /// disposing the last subscription sends <c>subscribe off</c>. Subscribing
@@ -418,17 +424,52 @@ public sealed class Connection : IDisposable
         }
     }
 
+    private void SubscribeOn()
+    {
+        if (_subscribeUnconfirmed)
+        {
+            // The device may still be on and then keeps its numbering.
+            _transport.ResyncStream();
+        }
+        else
+        {
+            // A new device subscription numbers its blocks from 0.
+            _transport.RestartStream();
+        }
+
+        SwitchSubscription("subscribe on");
+    }
+
     private void SubscribeOff()
     {
         try
         {
-            Ok("subscribe off");
+            SwitchSubscription("subscribe off");
         }
         catch (SdkException ex) when (ex.Code == ErrorCode.Disconnected)
         {
             // The connection is gone, and the device subscription ends with
             // it (DTR falling turns it off); there is nothing left to switch.
         }
+    }
+
+    /// <summary>Send <c>subscribe on</c> / <c>off</c>. A device error is a
+    /// definite answer; silence (a timeout, a lost link) is not, and leaves the
+    /// device state unknown.</summary>
+    private void SwitchSubscription(string command)
+    {
+        try
+        {
+            Ok(command);
+        }
+        catch (SdkException ex)
+        {
+            _subscribeUnconfirmed = ex.Code is not (ErrorCode.Busy or ErrorCode.BadCommand
+                or ErrorCode.BadParam);
+            throw;
+        }
+
+        _subscribeUnconfirmed = false;
     }
 
     // --- device information ---
@@ -488,16 +529,29 @@ public sealed class Connection : IDisposable
 
     // --- pin map ---
 
-    /// <summary><c>map get</c> — the current pin map (validated).</summary>
-    public PinMap MapGet(CancellationToken cancellationToken = default) =>
-        Query("map get", PinMap.ParseGet, cancellationToken);
+    /// <summary><c>map get</c> — the digital I/O part of the current map
+    /// (validated) and the number of function instances.</summary>
+    public MapView MapGet(CancellationToken cancellationToken = default) =>
+        Query("map get", Protocol.ParseMap, cancellationToken);
 
-    /// <summary><c>map set</c> — validates <paramref name="map"/> first. Fails
-    /// with <see cref="ErrorCode.Busy"/> while a pattern is running; on success
-    /// the pattern engine returns to idle and the timestamp recorder is
-    /// disarmed.</summary>
-    public void MapSet(PinMap map, CancellationToken cancellationToken = default) =>
-        Ok(Protocol.MapSetCommand(map), cancellationToken);
+    /// <summary>Replace the map with <paramref name="map"/>: <c>map stage</c> (the
+    /// count line, then the rows), then <c>map commit</c>. Validated (R-M1) before
+    /// anything is sent.
+    ///
+    /// The draft states only the digital I/O pins, so a successful commit leaves
+    /// no function instances; the device refuses with <c>ERR BUSY fn=&lt;id&gt;</c>
+    /// (<see cref="ErrorCode.Busy"/>) while one runs. <c>map commit</c> also
+    /// resets the pattern engine and disarms the timestamp engine.</summary>
+    public void MapSet(PinMap map, CancellationToken cancellationToken = default)
+    {
+        foreach (var line in map.ToStageCommands())
+        {
+            Ok(line, cancellationToken);
+        }
+
+        var (data, _) = _transport.CommandCounted("map commit", cancellationToken);
+        _ = Parsed(data, Protocol.ParseCountField);
+    }
 
     /// <summary><c>map save</c> — persist the current map to flash.</summary>
     public void MapSave(CancellationToken cancellationToken = default) =>
@@ -591,13 +645,16 @@ public sealed class Connection : IDisposable
 
     /// <summary><c>ts get &lt;max&gt;</c> — retrieve captured events (counted
     /// read of exactly the announced number of lines). <paramref name="maxEvents"/>
-    /// must be 1-85; draining a full ring takes several calls. The result carries
-    /// no nanosecond values: use <see cref="TimestampEvent.Ns"/> or
-    /// <see cref="Reconciler"/> with <see cref="Capabilities.TsResNs"/>.</summary>
+    /// must be 1-63; anything else is refused before sending. Draining a full ring
+    /// takes several calls. Times are device ticks (<see cref="Capabilities.TickHz"/>
+    /// per second) on the time base each event's <see cref="TimeKind"/> names;
+    /// nothing is corrected on the host. A header announcing more events than
+    /// asked for is a <see cref="ErrorCode.Parse"/> error. While <c>subscribe on</c>
+    /// is in effect the device answers <see cref="ErrorCode.Busy"/>.</summary>
     public TimestampResult TsGet(ushort maxEvents, CancellationToken cancellationToken = default)
     {
         var (data, lines) = _transport.CommandCounted(
-            Protocol.TsGetCommand(maxEvents), cancellationToken);
+            Protocol.TsGetCommand(maxEvents), maxEvents, cancellationToken);
         return Parsed(data, header =>
         {
             var (count, overflow) = Protocol.ParseTsGetHeader(header);
@@ -626,22 +683,50 @@ public sealed class Connection : IDisposable
     public void SyncArm(CancellationToken cancellationToken = default) =>
         Ok("sync arm", cancellationToken);
 
-    /// <summary><c>sync master</c> — prepare as master.</summary>
-    public void SyncMaster(CancellationToken cancellationToken = default) =>
-        Ok("sync master", cancellationToken);
+    /// <summary><c>sync master [&lt;period_tick&gt;]</c> — prepare as master. Without
+    /// a period the device's default is used; the accepted range is
+    /// <see cref="Capabilities.SyncPeriodMin"/>..<see cref="Capabilities.SyncPeriodMax"/>
+    /// (the device answers <see cref="ErrorCode.BadParam"/> outside it).</summary>
+    public void SyncMaster(
+        long? periodTick = null, CancellationToken cancellationToken = default) =>
+        Ok(Protocol.SyncMasterCommand(periodTick), cancellationToken);
 
-    /// <summary><c>sync start</c> — start sync pulse + 1 MHz clock (master only).</summary>
+    /// <summary><c>sync start</c> — start the sync pulses (master only).</summary>
     public void SyncStart(CancellationToken cancellationToken = default) =>
         Ok("sync start", cancellationToken);
 
-    /// <summary><c>sync stop</c> — stop clock output (master only).</summary>
+    /// <summary><c>sync stop</c> — stop the sync pulses (master only).</summary>
     public void SyncStop(CancellationToken cancellationToken = default) =>
         Ok("sync stop", cancellationToken);
 
-    /// <summary><c>sync count</c> — current sync clock count. A single line
-    /// (<c>OK clocks=N</c>), not a counted response.</summary>
-    public ulong SyncCount(CancellationToken cancellationToken = default) =>
-        Query("sync count", Protocol.ParseSyncCount, cancellationToken);
+    /// <summary><c>sync status</c> — servo state, frequency estimate, periods and
+    /// the fate of the last <c>sync start_at</c>.</summary>
+    public SyncStatus SyncStatus(CancellationToken cancellationToken = default) =>
+        Query("sync status", Protocol.ParseSyncStatus, cancellationToken);
+
+    /// <summary><c>sync period</c> — the pulse period the device expects, in ticks.</summary>
+    public uint SyncPeriod(CancellationToken cancellationToken = default) =>
+        Query(Protocol.SyncPeriodCommand(), Protocol.ParseSyncPeriod, cancellationToken);
+
+    /// <summary><c>sync period &lt;ticks&gt;</c> — set the expected pulse period (only
+    /// while unsynced, else <see cref="ErrorCode.SyncState"/>). Returns the period
+    /// now in effect.</summary>
+    public uint SyncSetPeriod(long periodTick, CancellationToken cancellationToken = default) =>
+        Query(
+            Protocol.SyncPeriodCommand(periodTick), Protocol.ParseSyncPeriod, cancellationToken);
+
+    /// <summary><c>sync start_at &lt;time&gt; [loop &lt;repeat&gt;]</c> — run the loaded
+    /// pattern when the global time reaches <paramref name="time"/> (ticks). Needs
+    /// <see cref="Feature.StartAt"/> and a locked servo; a time that has passed is
+    /// <see cref="ErrorCode.SyncStartPast"/>. A dropped start shows in
+    /// <see cref="SyncStatus"/>. <paramref name="repeat"/> is read only for
+    /// <see cref="PatternMode.Loop"/> (1-65535).</summary>
+    public void SyncStartAt(
+        ulong time,
+        PatternMode mode = PatternMode.Once,
+        int repeat = 0,
+        CancellationToken cancellationToken = default) =>
+        Ok(Protocol.SyncStartAtCommand(time, mode, repeat), cancellationToken);
 
     /// <summary><c>sync disarm</c> — return to idle (always accepted).</summary>
     public void SyncDisarm(CancellationToken cancellationToken = default) =>

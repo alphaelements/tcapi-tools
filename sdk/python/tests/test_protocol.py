@@ -203,7 +203,18 @@ class TestCountField:
         assert protocol.parse_count_field("count=0") == 0
 
     @pytest.mark.parametrize(
-        "data", ["", "n=1", "count=", "count=x", "count=-1", "count=1.5"]
+        "data",
+        [
+            "",
+            "n=1",
+            "count=",
+            "count=x",
+            "count=-1",
+            "count=1.5",
+            "count=+3",
+            "count=0x3",
+            "count=3x",
+        ],
     )
     def test_rejects(self, data):
         with pytest.raises(ParseError):
@@ -212,6 +223,12 @@ class TestCountField:
     def test_ts_get_header(self):
         assert protocol.parse_ts_get_header("count=3 overflow=0") == (3, False)
         assert protocol.parse_ts_get_header("count=0 overflow=1") == (0, True)
+
+    def test_ts_get_header_accepts_63_and_refuses_more(self):
+        assert protocol.parse_ts_get_header("count=63 overflow=0") == (63, False)
+        for bad in ("count=64 overflow=0", "count=500 overflow=1"):
+            with pytest.raises(ParseError):
+                protocol.parse_ts_get_header(bad)
 
     @pytest.mark.parametrize(
         "data",

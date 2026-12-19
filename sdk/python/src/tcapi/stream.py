@@ -39,6 +39,9 @@ CHANGE_SNAPSHOT = 0x80
 _U32 = 0xFFFFFFFF
 _U64 = 0xFFFFFFFFFFFFFFFF
 _SEQ_MOD = 0x10000
+#: A block this far behind (or less) the expected one is a repeat or an older
+#: block; further back it is read as ahead across the wrap (a gap).
+_MAX_DUPLICATE_DISTANCE = _SEQ_MOD // 2 - 1
 
 
 def _corrupt(msg: str) -> ParseError:
@@ -165,15 +168,15 @@ def decode_ts_payload(text: str) -> EventBlock | None:
     return decode_block(base64_decode(text.strip()))
 
 
-def _peek_seq(text: str) -> int | None:
-    """The sequence number of a block whose base64 text decodes far enough
-    to read it, even when the rest of the block is damaged."""
+def _peek_head(text: str) -> tuple[int, bool] | None:
+    """``(seq, END flag)`` of a block whose base64 text decodes far enough
+    to read them, even when the rest of the block is damaged."""
     try:
         data = base64_decode(text.strip())
     except ParseError:
         return None
     if len(data) >= 3 and data[0] >> 4 == BLOCK_VERSION:
-        return data[1] | (data[2] << 8)
+        return data[1] | (data[2] << 8), bool(data[0] & FLAG_END)
     return None
 
 
@@ -194,7 +197,14 @@ class StreamMonitor:
         self.expected = 0
 
     def observe(self, block: EventBlock) -> StreamLoss | None:
-        """Account for one decoded block; a gap in ``seq`` is a loss."""
+        """Account for one decoded block; a gap in ``seq`` is a loss. A
+        ``seq`` that is not ahead of the expected one (a repeat or an older
+        block: the distance back is less than half the number space) is a
+        duplicate: no loss, and the count does not move."""
+        if self.expected is not None:
+            behind = (self.expected - block.seq) % _SEQ_MOD
+            if 1 <= behind <= _MAX_DUPLICATE_DISTANCE:
+                return None
         loss: StreamLoss | None = None
         if self.expected is not None and self.expected != block.seq:
             loss = SeqGapLoss(
@@ -211,6 +221,11 @@ class StreamMonitor:
         not decode: always a loss. When its ``seq`` can still be read the
         count stays in step, so the next good block does not report the same
         hole again."""
-        seq = _peek_seq(text)
-        self.expected = None if seq is None else (seq + 1) % _SEQ_MOD
+        head = _peek_head(text)
+        if head is None:
+            self.expected = None
+        else:
+            seq, end = head
+            # After an END block the next one starts at 0.
+            self.expected = 0 if end else (seq + 1) % _SEQ_MOD
         return CorruptLoss(reason=reason)

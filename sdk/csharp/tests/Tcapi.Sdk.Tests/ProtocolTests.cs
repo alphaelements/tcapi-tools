@@ -6,7 +6,7 @@ internal static class TestHelpers
 {
     public static SdkException AssertSdkThrows(ErrorCode code, Action act)
     {
-        var ex = Assert.Throws<SdkException>(act);
+        var ex = Assert.ThrowsAny<SdkException>(act);
         Assert.Equal(code, ex.Code);
         return ex;
     }
@@ -42,8 +42,8 @@ public class ParseResponseTests
     [Fact]
     public void Push()
     {
-        var r = Protocol.ParseResponse("! INPUT in=0x00000005 t=99");
-        Assert.Equal((ResponseKind.Push, "INPUT in=0x00000005 t=99"), (r.Kind, r.Data));
+        var r = Protocol.ParseResponse("! PATTERN_DONE loops=1");
+        Assert.Equal((ResponseKind.Push, "PATTERN_DONE loops=1"), (r.Kind, r.Data));
     }
 
     [Theory]
@@ -66,6 +66,14 @@ public class ParseResponseTests
             ["NOT_ARMED"] = ErrorCode.NotArmed,
             ["SYNC_STATE"] = ErrorCode.SyncState,
             ["NO_RESOURCE"] = ErrorCode.NoResource,
+            ["SYNC_START_PAST"] = ErrorCode.SyncStartPast,
+            ["OUT_OF_RANGE"] = ErrorCode.OutOfRange,
+            ["TIMEOUT"] = ErrorCode.BusTimeout,
+            ["ARB_LOST"] = ErrorCode.ArbLost,
+            ["INTERNAL"] = ErrorCode.Internal,
+            ["OWNED_BY_FN owner=fn.pwm0"] = ErrorCode.OwnedByFn,
+            ["NAK at=addr"] = ErrorCode.Nak,
+            ["BUS_STUCK lines=scl"] = ErrorCode.BusStuck,
             ["NOT_RUNNING"] = ErrorCode.NotRunning,
             ["UNKNOWN_CMD"] = ErrorCode.UnknownCmd,
             ["LINE_TOO_LONG"] = ErrorCode.LineTooLong,
@@ -85,16 +93,119 @@ public class ParseResponseTests
         var ex = TestHelpers.AssertSdkThrows(
             ErrorCode.UnknownDevice, () => new Response(ResponseKind.Err, "WHAT").OkData());
         Assert.Contains("WHAT", ex.Message);
-        // SYNC_TIMEOUT does not exist in v2: it is an unknown name like any other.
-        TestHelpers.AssertSdkThrows(
+    }
+
+    [Fact]
+    public void SyncTimeoutHasNoTypedErrorItIsAnUntypedDeviceErrorWithItsWholeText()
+    {
+        // The spec has no SYNC_TIMEOUT: it is an unknown name like any other.
+        var ex = TestHelpers.AssertSdkThrows(
             ErrorCode.UnknownDevice,
             () => new Response(ResponseKind.Err, "SYNC_TIMEOUT").OkData());
+        Assert.Equal("device error: SYNC_TIMEOUT", ex.Message);
+        Assert.DoesNotContain("SyncTimeout", Enum.GetNames<ErrorCode>());
     }
+
+    [Fact]
+    public void AnUnknownErrorWithDataKeepsTheWholeText()
+    {
+        var ex = SdkException.FromDeviceError("NEW_ERR a=1");
+        Assert.Equal(ErrorCode.UnknownDevice, ex.Code);
+        Assert.Equal("device error: NEW_ERR a=1", ex.Message);
+    }
+
+    [Fact]
+    public void NakKeepsWhereItHappened()
+    {
+        Assert.Equal(new NakAt(NakKind.Addr), Assert.IsType<NakException>(
+            SdkException.FromDeviceError("NAK at=addr")).At);
+        Assert.Equal(new NakAt(NakKind.AddrRead), Assert.IsType<NakException>(
+            SdkException.FromDeviceError("NAK at=addr_r")).At);
+        Assert.Equal(new NakAt(NakKind.Data, 0), Assert.IsType<NakException>(
+            SdkException.FromDeviceError("NAK at=data0")).At);
+        Assert.Equal(new NakAt(NakKind.Data, 65535), Assert.IsType<NakException>(
+            SdkException.FromDeviceError("NAK at=data65535")).At);
+        Assert.Equal("data3", new NakAt(NakKind.Data, 3).ToString());
+    }
+
+    [Theory]
+    [InlineData("NAK")]
+    [InlineData("NAK at=")]
+    [InlineData("NAK at=data")]
+    [InlineData("NAK at=data65536")]
+    [InlineData("NAK at=dataX")]
+    [InlineData("NAK at=addr2")]
+    [InlineData("OWNED_BY_FN")]
+    [InlineData("OWNED_BY_FN owner=")]
+    [InlineData("BUS_STUCK")]
+    [InlineData("BUS_STUCK lines=sdl")]
+    public void ErrorsWithoutTheirDataAreParseErrorsNeverDefaults(string text) =>
+        Assert.Equal(ErrorCode.Parse, SdkException.FromDeviceError(text).Code);
+
+    [Fact]
+    public void OwnedByFnAndBusStuckKeepTheirData()
+    {
+        Assert.Equal("fn.pwm0", Assert.IsType<OwnedByFnException>(
+            SdkException.FromDeviceError("OWNED_BY_FN owner=fn.pwm0")).Owner);
+        Assert.Equal(StuckLines.Sda, Assert.IsType<BusStuckException>(
+            SdkException.FromDeviceError("BUS_STUCK lines=sda")).Lines);
+        Assert.Equal(StuckLines.Scl, Assert.IsType<BusStuckException>(
+            SdkException.FromDeviceError("BUS_STUCK lines=scl")).Lines);
+        Assert.Equal(StuckLines.SdaScl, Assert.IsType<BusStuckException>(
+            SdkException.FromDeviceError("BUS_STUCK lines=sda_scl")).Lines);
+    }
+
+    [Fact]
+    public void BadMapKeepsItsReasonWord()
+    {
+        var err = Assert.IsType<BadMapException>(SdkException.FromDeviceError("BAD_MAP syntax"));
+        Assert.Equal("syntax", err.Word);
+        Assert.Empty(err.Details);
+        Assert.Null(Assert.IsType<BadMapException>(SdkException.FromDeviceError("BAD_MAP")).Word);
+    }
+
+    [Fact]
+    public void NoResourceCount2KeepsBothContinuationLinesInOrder()
+    {
+        var err = Assert.IsType<NoResourceException>(SdkException.FromDeviceError(
+            "NO_RESOURCE count=2",
+            [
+                "  fn=pwm0 resource=pio need=1 have=0 reason=none_free",
+                "  fn=pwm1 resource=dma need=2 have=1 reason=short",
+            ]));
+        Assert.Equal(2, err.Details.Count);
+        Assert.Equal("pwm0", err.Details[0].Get("fn"));
+        Assert.Equal("pwm1", err.Details[1].Get("fn"));
+        Assert.Equal("1", err.Details[1].Get("have"));
+        Assert.Null(err.Details[1].Get("nothing"));
+    }
+
+    [Fact]
+    public void BadMapCount1KeepsItsPinLine()
+    {
+        var err = Assert.IsType<BadMapException>(
+            SdkException.FromDeviceError("BAD_MAP count=1", ["  pin=7 owner=fn.pwm0"]));
+        Assert.Equal(
+            [new KeyValuePair<string, string>("pin", "7"), new("owner", "fn.pwm0")],
+            err.Details[0].Fields);
+    }
+
+    [Fact]
+    public void ContinuationLinesOfOtherErrorsAreNotInterpreted() =>
+        Assert.Equal(
+            ErrorCode.Busy,
+            SdkException.FromDeviceError("BUSY count=1", ["  not key value"]).Code);
+
+    [Fact]
+    public void AContinuationTokenWithoutEqualsIsAParseError() =>
+        Assert.Equal(
+            ErrorCode.Parse,
+            SdkException.FromDeviceError("BAD_MAP count=1", ["  pin7"]).Code);
 
     [Fact]
     public void PushInResponsePositionIsAParseError() =>
         TestHelpers.AssertSdkThrows(
-            ErrorCode.Parse, () => new Response(ResponseKind.Push, "INPUT").OkData());
+            ErrorCode.Parse, () => new Response(ResponseKind.Push, "PATTERN_DONE").OkData());
 }
 
 public class CountFieldTests
@@ -113,6 +224,9 @@ public class CountFieldTests
     [InlineData("count=-1")]
     [InlineData("count=")]
     [InlineData("clocks=5")]
+    [InlineData("count=+3")]
+    [InlineData("count=0x3")]
+    [InlineData("count=3x")]
     public void Invalid(string data) =>
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseCountField(data));
 
@@ -218,32 +332,63 @@ public class VersionTests
 public class CapsTests
 {
     private const string Good =
-        "dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003";
+        "dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 pattern=256 ring=16384 "
+        + "sync_period_min=1000 sync_period_max=1500000000 feat=0x000001ff evbuf=16384 "
+        + "warp_max=1500000000";
 
     [Fact]
     public void Basic()
     {
         var c = Protocol.ParseCaps(Good);
-        Assert.Equal(new Capabilities(25, 2, 23, 40, 200, 256, 256, 3), c);
+        Assert.Equal(
+            new Capabilities(
+                25, 2, 23, 150_000_000, 5_000_000, 256, 16384, 1000, 1_500_000_000, 0x1ff, 16384,
+                1_500_000_000),
+            c);
         Assert.True(c.HasSync);
         Assert.True(c.HasReset);
+        Assert.True(c.Has(Feature.StartAt));
+        Assert.Equal(0U, c.Features & ~FeatureBits.Mask);
     }
 
     [Fact]
     public void ZeroFeatures()
     {
-        var c = Protocol.ParseCaps(Good.Replace("feat=0x00000003", "feat=0x00000000"));
+        var c = Protocol.ParseCaps(Good.Replace("feat=0x000001ff", "feat=0x00000000"));
         Assert.False(c.HasSync);
         Assert.False(c.HasReset);
+        Assert.False(c.Has(Feature.StartAt));
     }
+
+    [Fact]
+    public void Bit8AloneIsStartAt()
+    {
+        var c = Protocol.ParseCaps(Good.Replace("feat=0x000001ff", "feat=0x00000100"));
+        Assert.True(c.Has(Feature.StartAt));
+        Assert.False(c.HasSync);
+    }
+
+    [Fact]
+    public void RingIsAU32() =>
+        Assert.Equal(
+            uint.MaxValue,
+            Protocol.ParseCaps(Good.Replace("ring=16384", "ring=4294967295")).Ring);
 
     [Theory]
     [InlineData("dio=25 out=12 in=11")]
-    [InlineData("dio=banana out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x3")]
-    [InlineData("dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=65536 ring=256 feat=0x3")]
+    [InlineData("dio=banana out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x3 evbuf=16384 warp_max=1500000000")]
+    [InlineData("dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 pattern=65536 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x3 evbuf=16384 warp_max=1500000000")]
+    [InlineData("dio=25 out=2 in=23 tick_hz=4294967296 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x3 evbuf=16384 warp_max=1500000000")]
     [InlineData("dio=25 out=2 in=23 pattern=256 ring=256 feat=0x3")]
+    // The old format (ts_res_ns / tick_ns).
+    [InlineData("dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003")]
     public void Malformed(string data) =>
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseCaps(data));
+
+    [Fact]
+    public void AMissingEvbufIsRejected() =>
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => Protocol.ParseCaps(Good.Replace(" evbuf=16384", "")));
 
     [Fact]
     public void UnknownKeyIsRejected() =>
@@ -289,24 +434,44 @@ public class MapTests
     private static readonly string Doc = PinMapTests.DocMapArgs;
 
     [Fact]
-    public void GetRoundTripsThroughSetCommand()
+    public void GetReturnsThePinsAndTheFunctionInstanceCount()
     {
-        var map = Protocol.ParseMap(Doc);
-        Assert.Equal("map set " + Doc, Protocol.MapSetCommand(map));
+        var view = Protocol.ParseMap(Doc);
+        Assert.Equal(PinMapTests.DocMap, view.Pins);
+        Assert.Equal(0, view.FnCount);
     }
 
     [Fact]
-    public void RejectsWrongVersion() =>
+    public void FnCountIsReadAndAnOutOfRangeCountFails()
+    {
+        Assert.Equal(7, Protocol.ParseMap(Doc.Replace("fn_count=0", "fn_count=7")).FnCount);
+        Assert.Equal(
+            65535, Protocol.ParseMap(Doc.Replace("fn_count=0", "fn_count=65535")).FnCount);
         TestHelpers.AssertSdkThrows(
-            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("v=2", "v=3")));
+            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("fn_count=0", "fn_count=65536")));
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("fn_count=0 ", "")));
+    }
+
+    [Theory]
+    [InlineData("v=2")]
+    [InlineData("v=1")]
+    public void RejectsAWrongVersion(string replacement) =>
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("v=3", replacement)));
+
+    [Fact]
+    public void RejectsTheV2FormWithoutFnCount() =>
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("v=3 fn_count=0", "v=2")));
 
     [Fact]
     public void RejectsRangeBasedLegacyShape() =>
         TestHelpers.AssertSdkThrows(
-            ErrorCode.Parse, () => Protocol.ParseMap("v=2 out=0:12 in=12:11 pull=up flags=0x01"));
+            ErrorCode.Parse, () => Protocol.ParseMap("v=1 out=0:12 in=12:11 pull=up flags=0x01"));
 
     [Theory]
-    [InlineData("v=2 flags=0x00")]
+    [InlineData("v=3 fn_count=0 flags=0x00")]
     [InlineData("flags=0x00 dir=0x0 pu=0x0 pd=0x0 def=0x0 opol=0x0 ipol=0x0 edge=0x0")]
     public void MissingFields(string data) =>
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseMap(data));
@@ -326,12 +491,6 @@ public class MapTests
         TestHelpers.AssertSdkThrows(
             ErrorCode.Parse,
             () => Protocol.ParseMap(Doc.Replace("dir=0x0000000f", "dir=0x0080000f")));
-
-    [Fact]
-    public void SetCommandRefusesAnInvalidMap() =>
-        TestHelpers.AssertSdkThrows(
-            ErrorCode.InvalidArgument,
-            () => Protocol.MapSetCommand(PinMapTests.DocMap with { Flags = 1 }));
 }
 
 public class ReadStateWriteTests
@@ -497,12 +656,14 @@ public class TimestampTests
 
     [Theory]
     [InlineData(1, "ts get 1")]
-    [InlineData(85, "ts get 85")]
+    [InlineData(63, "ts get 63")]
     public void GetCommandBounds(ushort max, string expected) =>
         Assert.Equal(expected, Protocol.TsGetCommand(max));
 
     [Theory]
     [InlineData(0)]
+    [InlineData(64)]
+    [InlineData(85)]
     [InlineData(86)]
     [InlineData(256)]
     public void GetCommandRejectsOutOfRange(ushort max) =>
@@ -511,22 +672,33 @@ public class TimestampTests
     [Fact]
     public void Status() =>
         Assert.Equal(
-            new TsStatus(true, 256, true), Protocol.ParseTsStatus("armed=1 pending=256 overflow=1"));
+            new TsStatus(true, 256, true, 300),
+            Protocol.ParseTsStatus("armed=1 pending=256 overflow=1 maxused=300"));
 
     [Theory]
-    [InlineData("armed=2 pending=0 overflow=0")]
-    [InlineData("armed=1 pending=0")]
-    [InlineData("armed=1 pending=-1 overflow=0")]
+    [InlineData("armed=2 pending=0 overflow=0 maxused=0")]
+    [InlineData("armed=1 pending=0 overflow=0")]
+    [InlineData("armed=1 pending=0 maxused=0")]
+    [InlineData("armed=1 pending=-1 overflow=0 maxused=0")]
     public void StatusMalformed(string data) =>
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseTsStatus(data));
 
     [Theory]
     [InlineData("count=3 overflow=0", 3U, false)]
-    [InlineData("count=85 overflow=1", 85U, true)]
+    [InlineData("count=63 overflow=1", 63U, true)]
     [InlineData("overflow=1 count=4", 4U, true)]
     [InlineData("count=0 overflow=0", 0U, false)]
     public void GetHeader(string data, uint count, bool overflow) =>
         Assert.Equal((count, overflow), Protocol.ParseTsGetHeader(data));
+
+    [Theory]
+    [InlineData("count=64 overflow=0")]
+    [InlineData("count=500 overflow=1")]
+    [InlineData("count=+3 overflow=0")]
+    [InlineData("count=3x overflow=0")]
+    [InlineData("count=0x3 overflow=0")]
+    public void GetHeaderRefusesACountAbove63AndOneThatIsNotDigitsOnly(string data) =>
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseTsGetHeader(data));
 
     [Theory]
     [InlineData("count=3")]
@@ -538,63 +710,219 @@ public class TimestampTests
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseTsGetHeader(data));
 
     [Fact]
-    public void EventBasic()
+    public void EventReadsTicksAndTheTimeBase()
     {
-        var ev = Protocol.ParseTsEventLine("  in=0x00000005 c=1000 p=7 s=1");
-        Assert.Equal(new TimestampEvent(5, 1000, 7, true), ev);
-        Assert.Equal(1_000_280, ev.Ns(40));
+        Assert.Equal(
+            new TimestampEvent(5, 150_000, TimeKind.Global),
+            Protocol.ParseTsEventLine("  in=0x00000005 t=150000 k=1"));
+        Assert.Equal(TimeKind.Local, Protocol.ParseTsEventLine("in=0x00000001 t=0 k=0").Kind);
+        Assert.Equal(TimeKind.Holdover, Protocol.ParseTsEventLine("in=0x00000001 t=7 k=2").Kind);
     }
 
     [Fact]
-    public void EventFreeRunningAndPhaseBounds()
+    public void EventKeepsAFullU64TimeExactly()
     {
-        Assert.False(Protocol.ParseTsEventLine("in=0x00000001 c=500 p=0 s=0").SyncActive);
-        Assert.Equal(24, Protocol.ParseTsEventLine("in=0x1 c=1 p=24 s=1").RawPhase);
         Assert.Equal(
-            uint.MaxValue, Protocol.ParseTsEventLine("in=0x1 c=4294967295 p=0 s=0").RawCount);
+            ulong.MaxValue,
+            Protocol.ParseTsEventLine("in=0x1 t=18446744073709551615 k=0").Ticks);
+        Assert.Equal(
+            9007199254740993UL, Protocol.ParseTsEventLine("in=0x1 t=9007199254740993 k=0").Ticks);
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => Protocol.ParseTsEventLine("in=0x1 t=18446744073709551616 k=0"));
     }
 
     [Theory]
-    [InlineData("in=0x05 c=1000 p=7")]
-    [InlineData("c=1000 p=7 s=1")]
+    [InlineData("in=0x05 t=1000")]
+    [InlineData("t=1000 k=1")]
     [InlineData("")]
-    [InlineData("in=0x05 c=1000 p=7 s=2")]
-    [InlineData("in=0x05 c=1000 p=25 s=1")]
-    [InlineData("in=0x05 c=4294967296 p=7 s=1")]
-    [InlineData("0x05 c=1000 p=7 s=1")]
-    [InlineData("in=0x05 t=123456 s=1")]
+    [InlineData("in=0x05 t=1000 k=3")]
+    [InlineData("in=0x05 t=1000 k=-1")]
+    [InlineData("in=0x05 t=1000 k=x")]
+    [InlineData("in=0x05 t=-1 k=1")]
+    [InlineData("in=0x05 t=1.5 k=1")]
+    [InlineData("in=0x05 t=1000 k=1 extra=1")]
+    [InlineData("in=0x1ffffffff t=1 k=1")]
+    [InlineData("0x05 t=1000 k=1")]
+    // The old format.
+    [InlineData("in=0x05 c=1000 p=7 s=1")]
     public void EventMalformed(string line) =>
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseTsEventLine(line));
 }
 
 public class SyncTests
 {
-    [Theory]
-    [InlineData("clocks=0", 0UL)]
-    [InlineData("clocks=1000000", 1_000_000UL)]
-    [InlineData("clocks=18446744073709551615", ulong.MaxValue)]
-    public void Count(string data, ulong expected) =>
-        Assert.Equal(expected, Protocol.ParseSyncCount(data));
+    [Fact]
+    public void MasterAndPeriodCommands()
+    {
+        Assert.Equal("sync master", Protocol.SyncMasterCommand());
+        Assert.Equal("sync master 150000", Protocol.SyncMasterCommand(150000));
+        Assert.Equal("sync period", Protocol.SyncPeriodCommand());
+        Assert.Equal("sync period 4294967295", Protocol.SyncPeriodCommand(uint.MaxValue));
+        foreach (var bad in new[] { -1L, 4_294_967_296L })
+        {
+            TestHelpers.AssertSdkThrows(
+                ErrorCode.InvalidArgument, () => Protocol.SyncMasterCommand(bad));
+            TestHelpers.AssertSdkThrows(
+                ErrorCode.InvalidArgument, () => Protocol.SyncPeriodCommand(bad));
+        }
+    }
+
+    [Fact]
+    public void ParsePeriod()
+    {
+        Assert.Equal(150000U, Protocol.ParseSyncPeriod("period_tick=150000"));
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseSyncPeriod("period=150000"));
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => Protocol.ParseSyncPeriod("period_tick=4294967296"));
+    }
+
+    [Fact]
+    public void StartAtOnceHasNoRepeatLoopNeeds1To65535AndTheTimeIsAU64()
+    {
+        Assert.Equal("sync start_at 9000000", Protocol.SyncStartAtCommand(9_000_000, PatternMode.Once));
+        Assert.Equal(
+            "sync start_at 9000000", Protocol.SyncStartAtCommand(9_000_000, PatternMode.Once, 5));
+        Assert.Equal(
+            "sync start_at 9000000 loop 3",
+            Protocol.SyncStartAtCommand(9_000_000, PatternMode.Loop, 3));
+        Assert.Equal(
+            "sync start_at 18446744073709551615",
+            Protocol.SyncStartAtCommand(ulong.MaxValue, PatternMode.Once));
+        foreach (var bad in new[] { 0, 65536, -1 })
+        {
+            TestHelpers.AssertSdkThrows(
+                ErrorCode.InvalidArgument,
+                () => Protocol.SyncStartAtCommand(1, PatternMode.Loop, bad));
+        }
+    }
+
+    [Fact]
+    public void StatusReadsAllNineItems()
+    {
+        Assert.Equal(
+            new SyncStatus(
+                SyncServo.Locked, 1, 0.0, 0, 0, 150000, 150000,
+                new SyncStart(SyncStartState.Idle)),
+            Protocol.ParseSyncStatus(
+                "state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 "
+                    + "period_tick=150000 seen_tick=150000 start=idle"));
+        var dropped = Protocol.ParseSyncStatus(
+            "state=holdover gen=255 freq_ppm=-12.3456 residual_tick=-7 holdover_ms=250 "
+                + "period_tick=1000 seen_tick=0 start=dropped start_reason=lock_lost");
+        Assert.Equal(SyncServo.Holdover, dropped.State);
+        Assert.Equal((byte)255, dropped.Generation);
+        Assert.Equal(-12.3456, dropped.FreqPpm);
+        Assert.Equal(-7, dropped.ResidualTick);
+        Assert.Equal(250U, dropped.HoldoverMs);
+        Assert.Equal(new SyncStart(SyncStartState.Dropped, StartDropReason.LockLost), dropped.Start);
+    }
+
+    private const string Base =
+        "state=unsynced gen=0 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=1 seen_tick=0";
 
     [Theory]
-    [InlineData("1000000")]
-    [InlineData("count=5")]
-    [InlineData("clocks=18446744073709551616")]
-    public void CountMalformed(string data) =>
-        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseSyncCount(data));
+    [InlineData("unsynced", SyncServo.Unsynced)]
+    [InlineData("acquiring", SyncServo.Acquiring)]
+    [InlineData("locked", SyncServo.Locked)]
+    [InlineData("holdover", SyncServo.Holdover)]
+    public void EveryServoState(string name, SyncServo expected) =>
+        Assert.Equal(
+            expected,
+            Protocol.ParseSyncStatus(Base.Replace("state=unsynced", $"state={name}") + " start=idle")
+                .State);
+
+    [Theory]
+    [InlineData("idle", SyncStartState.Idle)]
+    [InlineData("scheduled", SyncStartState.Scheduled)]
+    [InlineData("armed", SyncStartState.Armed)]
+    [InlineData("started", SyncStartState.Started)]
+    public void EveryStartState(string name, SyncStartState expected) =>
+        Assert.Equal(
+            new SyncStart(expected), Protocol.ParseSyncStatus($"{Base} start={name}").Start);
+
+    [Theory]
+    [InlineData("not_locked", StartDropReason.NotLocked)]
+    [InlineData("past", StartDropReason.Past)]
+    [InlineData("too_far", StartDropReason.TooFar)]
+    [InlineData("pattern_refused", StartDropReason.PatternRefused)]
+    [InlineData("engine_refused", StartDropReason.EngineRefused)]
+    [InlineData("lock_lost", StartDropReason.LockLost)]
+    [InlineData("early_fire", StartDropReason.EarlyFire)]
+    public void EveryDropReason(string name, StartDropReason expected) =>
+        Assert.Equal(
+            new SyncStart(SyncStartState.Dropped, expected),
+            Protocol.ParseSyncStatus($"{Base} start=dropped start_reason={name}").Start);
+
+    [Theory]
+    [InlineData("start=dropped")]
+    [InlineData("start=idle start_reason=past")]
+    [InlineData("start=dropped start_reason=whatever")]
+    [InlineData("start=maybe")]
+    public void ADropAndItsReasonComeTogether(string tail) =>
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseSyncStatus($"{Base} {tail}"));
+
+    [Theory]
+    [InlineData("state=sleeping")]
+    [InlineData("gen=256")]
+    [InlineData("freq_ppm=1")]
+    [InlineData("freq_ppm=abc")]
+    [InlineData("residual_tick=2147483648")]
+    [InlineData("residual_tick=-2147483649")]
+    [InlineData("residual_tick=1.5")]
+    [InlineData("holdover_ms=-1")]
+    [InlineData("period_tick=4294967296")]
+    public void StatusRejectsBadValues(string replacement)
+    {
+        var key = replacement[..replacement.IndexOf('=')];
+        var bad = string.Join(' ', (Base + " start=idle").Split(' ')
+            .Select(t => t.StartsWith(key + "=", StringComparison.Ordinal) ? replacement : t));
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseSyncStatus(bad));
+    }
+
+    [Fact]
+    public void ResidualReachesTheInt32Limits()
+    {
+        Assert.Equal(
+            int.MinValue,
+            Protocol.ParseSyncStatus(
+                (Base + " start=idle").Replace("residual_tick=+0", "residual_tick=-2147483648"))
+                .ResidualTick);
+        Assert.Equal(
+            int.MaxValue,
+            Protocol.ParseSyncStatus(
+                (Base + " start=idle").Replace("residual_tick=+0", "residual_tick=2147483647"))
+                .ResidualTick);
+    }
+
+    [Fact]
+    public void TheOldSyncCountResponseIsNotAStatus() =>
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => Protocol.ParseSyncStatus("clocks=1000000"));
 }
 
 public class PushEventTests
 {
-    [Fact]
-    public void Input() =>
-        Assert.Equal(new InputChangeEvent(Inputs: 5, TUs: 1234567890),
-            Protocol.ParsePushEvent("INPUT in=0x00000005 t=1234567890"));
+    // xfer-events.txt one_event_rise: seq 1, time0=1000, dt=500, pin 0 rises.
+    private const string Block = "TS EAEAAQAA6AcAAPQDAQ==";
 
     [Fact]
-    public void InputTimeIsU64() =>
-        Assert.Equal(new InputChangeEvent(1, ulong.MaxValue),
-            Protocol.ParsePushEvent("INPUT in=0x00000001 t=18446744073709551615"));
+    public void TsDecodesABlock() =>
+        Assert.Equal(
+            new EventBlock(1, false, false, 0, TimeKind.Local, [new InputEvent(1500, 1)]),
+            Protocol.ParsePushEvent(Block));
+
+    [Fact]
+    public void TsOfAnotherBlockVersionIsOtherTrafficNotAnError() =>
+        Assert.IsType<OtherVersionBlock>(Protocol.ParsePushEvent("TS IAAAAAA="));
+
+    [Theory]
+    [InlineData("TS")]
+    [InlineData("TS ####")]
+    [InlineData("TS Zg")]
+    [InlineData("TS EAAA")]
+    [InlineData("TS EAEAAQAA6AcAAPQDAQ==x")]
+    public void ATsLineThatDoesNotDecodeIsAnError(string payload) =>
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParsePushEvent(payload));
 
     [Fact]
     public void PatternDone() =>
@@ -611,9 +939,6 @@ public class PushEventTests
     }
 
     [Theory]
-    [InlineData("INPUT t=99")]
-    [InlineData("INPUT in=0x05")]
-    [InlineData("INPUT 0x05 t=5")]
     [InlineData("PATTERN_DONE loops=abc")]
     [InlineData("PATTERN_DONE loops=65536")]
     [InlineData("PATTERN_TIMEOUT")]
@@ -623,11 +948,12 @@ public class PushEventTests
 
     [Theory]
     [InlineData("FUTURE_EVENT data=1")]
+    [InlineData("INPUT in=0x00000005 t=99")] // the removed event
     [InlineData("")]
     public void UnknownEventIsAnError(string payload)
     {
-        // The device sends exactly three events; the transport logs and drops
-        // anything else (TransportTests), the parser does not invent a type.
+        // The transport logs and drops anything else (TransportTests), the
+        // parser does not invent a type.
         var ex = TestHelpers.AssertSdkThrows(
             ErrorCode.Parse, () => Protocol.ParsePushEvent(payload));
         Assert.Contains("unknown event", ex.Message);

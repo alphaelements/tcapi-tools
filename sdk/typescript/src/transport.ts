@@ -18,13 +18,17 @@
  *
  * Push lines (`! ...`) are routed to the `push-event` event and never queue as
  * responses, so an event arriving mid-command cannot corrupt response parsing.
+ * `! TS <base64>` blocks are decoded here and followed by a `StreamMonitor`:
+ * a gap in the block numbers or an undecodable block is delivered as a
+ * `loss` push event, in order, ahead of the block that revealed it.
  */
 
 import { randomInt } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SerialPort } from "serialport";
 import { ErrorCode, SdkError } from "./errors.js";
-import { okData, parseCountField, parsePushEvent, parseResponse } from "./protocol.js";
+import { parseCountField, parsePushEvent, parseResponse, type Response } from "./protocol.js";
+import { StreamMonitor } from "./stream.js";
 import type { PushEvent } from "./types.js";
 
 /** Conventional baud rate. Irrelevant for USB CDC but required by the API. */
@@ -35,6 +39,9 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 2_000;
 
 /** Prefix of a continuation line of a counted response (R-T2). */
 const CONTINUATION_PREFIX = "  ";
+
+/** Most continuation lines any counted response may announce. */
+export const MAX_COUNTED_LINES = 1024;
 
 /**
  * Minimal duplex-port surface the transport needs. Satisfied by
@@ -78,6 +85,10 @@ export class Transport extends EventEmitter<TransportEvents> {
   private desync = false;
   /** Tail of the operation queue: one command is in flight at a time. */
   private queue: Promise<void> = Promise.resolve();
+  /** Follows the numbers of the `! TS` blocks; restarted at `subscribe on`. */
+  private readonly monitor = new StreamMonitor();
+  /** Most continuation lines the response being read may announce. */
+  private countLimit = MAX_COUNTED_LINES;
   timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS;
   /** Sink for protocol errors that have no caller to report to (unknown events). */
   logError: (message: string) => void = (message) => console.error(message);
@@ -120,12 +131,13 @@ export class Transport extends EventEmitter<TransportEvents> {
 
   /**
    * Send a command whose response is a single `OK` line and return its data.
-   * A device `ERR` becomes a typed error; a counted response is a parse error.
+   * A device `ERR` becomes a typed error (with the continuation lines of a
+   * `count=N` form attached); a counted response is a parse error.
    */
   command(cmd: string): Promise<string> {
     return this.exclusive(async () => {
       const { header, lines } = await this.exchange(cmd);
-      const data = okData(parseResponse(header));
+      const data = this.okDataOf(header, lines);
       if (lines.length > 0 || parseCountField(data) !== null) {
         throw SdkError.parse(`unexpected counted response to \`${cmd}\`: ${header}`);
       }
@@ -136,11 +148,23 @@ export class Transport extends EventEmitter<TransportEvents> {
   /**
    * Send a command whose response is `OK ... count=N` followed by exactly N
    * continuation lines (`ts get`, `help`). Returns the OK data and the lines.
+   *
+   * `maxCount` is a tighter bound than `MAX_COUNTED_LINES`: a header announcing
+   * more lines is a protocol violation (`ts get <max>` answers at most `max`
+   * events), refused before any line is waited for; the stream is then out of
+   * step and resynchronises before the next command.
    */
-  commandCounted(cmd: string): Promise<[string, string[]]> {
+  commandCounted(cmd: string, maxCount?: number): Promise<[string, string[]]> {
     return this.exclusive(async () => {
-      const { header, lines } = await this.exchange(cmd);
-      const data = okData(parseResponse(header));
+      this.countLimit = Math.min(maxCount ?? MAX_COUNTED_LINES, MAX_COUNTED_LINES);
+      let reply: Reply;
+      try {
+        reply = await this.exchange(cmd);
+      } finally {
+        this.countLimit = MAX_COUNTED_LINES;
+      }
+      const { header, lines } = reply;
+      const data = this.okDataOf(header, lines);
       if (parseCountField(data) === null) {
         throw SdkError.parse(`missing count= in the response to \`${cmd}\`: ${header}`);
       }
@@ -157,6 +181,22 @@ export class Transport extends EventEmitter<TransportEvents> {
       const { header, lines } = await this.exchange(cmd);
       return [header, ...lines];
     });
+  }
+
+  /**
+   * The device starts a new subscription (`subscribe on` is about to be
+   * sent): its blocks are numbered from 0 again.
+   */
+  restartStream(): void {
+    this.monitor.restart();
+  }
+
+  /**
+   * The device's subscription state is unknown (a `subscribe on` / `off` went
+   * unconfirmed): the next block is accepted whatever its number.
+   */
+  resyncStream(): void {
+    this.monitor.resync();
   }
 
   /** Close the underlying port. */
@@ -191,14 +231,18 @@ export class Transport extends EventEmitter<TransportEvents> {
     await this.writeLine(cmd);
     const header = await this.recvOrDesync();
     const response = this.classify(header);
-    if (response.kind !== "ok") return { header, lines: [] };
-
+    // `OK ... count=N` and `ERR NAME count=N` are both followed by N lines.
+    const announced = response.kind === "ok" ? response.data : response.kind === "err" ? response.code : "";
     let count: number | null;
     try {
-      count = parseCountField(response.data);
+      count = parseCountField(announced);
     } catch (err) {
       this.desync = true; // the number of lines that follow is unknown
       throw err;
+    }
+    if (count !== null && count > this.countLimit) {
+      this.desync = true;
+      throw SdkError.parse(`count=${count} exceeds the ${this.countLimit} line limit: ${header}`);
     }
     const lines: string[] = [];
     for (let i = 0; count !== null && i < count; i++) {
@@ -212,6 +256,19 @@ export class Transport extends EventEmitter<TransportEvents> {
       lines.push(line);
     }
     return { header, lines };
+  }
+
+  /** The `OK` data of a response; an `ERR` becomes its typed error, with the continuation lines attached. */
+  private okDataOf(header: string, lines: readonly string[]): string {
+    const response: Response = parseResponse(header);
+    switch (response.kind) {
+      case "ok":
+        return response.data;
+      case "err":
+        throw SdkError.fromErrorLines(response.code, lines);
+      case "push":
+        throw SdkError.parse(`unexpected push event in response position: ! ${response.payload}`);
+    }
   }
 
   private classify(line: string): ReturnType<typeof parseResponse> {
@@ -277,21 +334,36 @@ export class Transport extends EventEmitter<TransportEvents> {
   /**
    * Parse and emit one push line. An unknown or malformed event is logged as
    * an error and discarded: it is never delivered to a subscriber and never
-   * queued as a response.
+   * queued as a response. A `! TS` line is different: one that does not decode
+   * is a loss (the events in it are gone), delivered as a `loss` event; a
+   * block of another version is valid traffic this SDK does not read and is
+   * dropped without a word.
    */
   private dispatchEvent(payload: string): void {
     let event: ReturnType<typeof parsePushEvent>;
     try {
       event = parsePushEvent(payload);
     } catch (err) {
-      this.logError(
-        `discarded malformed event "! ${payload}": ${err instanceof Error ? err.message : err}`,
-      );
+      const reason = err instanceof Error ? err.message : String(err);
+      const trimmed = payload.trim();
+      if (trimmed === "TS" || trimmed.startsWith("TS ")) {
+        this.emit("push-event", {
+          type: "loss",
+          ...this.monitor.observeCorrupt(trimmed.slice(2).trim(), reason),
+        });
+        return;
+      }
+      this.logError(`discarded malformed event "! ${payload}": ${reason}`);
       return;
     }
     if (event.type === "unknown") {
-      this.logError(`discarded unknown event "! ${event.raw}"`);
+      if (event.reason !== "block_version") this.logError(`discarded unknown event "! ${event.raw}"`);
       return;
+    }
+    if (event.type === "events") {
+      const { type: _type, ...block } = event;
+      const loss = this.monitor.observe(block);
+      if (loss !== null) this.emit("push-event", { type: "loss", ...loss });
     }
     this.emit("push-event", event);
   }

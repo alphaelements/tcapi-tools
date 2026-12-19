@@ -1,9 +1,11 @@
 /**
- * Replays the golden safety exchanges (`protocol/golden/*.txt`) through the
- * typed `Connection` methods (mirrors `sdk/rust/src/golden_api.rs`, restricted
- * to the safety commands).
+ * Replays the golden exchanges (`protocol/golden/*.txt`) through the typed
+ * `Connection` methods (mirrors `sdk/rust/src/golden_api.rs`, restricted to the
+ * commands of the digital I/O device: the safety commands and the ones of the
+ * pin map, patterns, timestamps and sync; the function instance and bus
+ * commands have no method here).
  *
- * For every `>` request a safety method can express, the method is called
+ * For every `>` request a method can express, the method is called
  * against a fake device that answers with the transcript's recorded response,
  * and the test checks that
  *
@@ -20,6 +22,7 @@
 import { describe, expect, it } from "vitest";
 import { Connection } from "../src/connection.js";
 import { ErrorCode, SdkError } from "../src/errors.js";
+import type { EdgeMode } from "../src/types.js";
 import { FakePort } from "./helpers/fake-port.js";
 import { GOLDEN_FILES, goldenCase, goldenResponse, loadGolden } from "./helpers/golden.js";
 
@@ -69,6 +72,66 @@ function dispatch(conn: Connection, request: string): Call | undefined {
     return values.every((v) => v !== undefined) ? (values as number[]) : undefined;
   };
   const [a, b, ...rest] = words;
+  if (a === "version" && b === undefined) return ["version", () => conn.version()];
+  if (a === "caps" && b === undefined) return ["caps", () => conn.caps()];
+  if (a === "info" && b === undefined) return ["info", () => conn.info()];
+  if (a === "ping" && rest.length === 0 && b !== undefined && num(b) !== undefined) {
+    return ["ping", () => conn.ping(num(b) as number)];
+  }
+  if (a === "devnum" && rest.length === 0 && b !== undefined && num(b) !== undefined) {
+    return ["setDeviceNumber", () => conn.setDeviceNumber(num(b) as number)];
+  }
+  if (a === "read" && b === undefined) return ["read", () => conn.read()];
+  if (a === "state" && b === undefined) return ["state", () => conn.state()];
+  if (a === "write" && b !== undefined && rest.length === 1) {
+    const v = num(b);
+    const m = num(rest[0]);
+    return v === undefined || m === undefined ? undefined : ["write", () => conn.write(v, m)];
+  }
+  if (a === "map" && b === "get" && rest.length === 0) return ["mapGet", () => conn.mapGet()];
+  if (a === "map" && b === "save" && rest.length === 0) return ["mapSave", () => conn.mapSave()];
+  if (a === "map" && b === "default" && rest.length === 0) return ["mapDefault", () => conn.mapDefault()];
+  if (a === "pattern" && b === "status" && rest.length === 0) return ["patternStatus", () => conn.patternStatus()];
+  if (a === "pattern" && b === "stop" && rest.length === 0) return ["patternStop", () => conn.patternStop()];
+  if (a === "pattern" && b === "reset" && rest.length === 0) return ["patternReset", () => conn.patternReset()];
+  if (a === "pattern" && b === "run" && rest[0] === "once" && rest.length === 1) {
+    return ["patternRun", () => conn.patternRun("once")];
+  }
+  if (a === "pattern" && b === "run" && rest[0] === "loop" && rest.length === 2) {
+    const n = num(rest[1]);
+    return n === undefined ? undefined : ["patternRun", () => conn.patternRun("loop", n)];
+  }
+  if (a === "ts" && b === "arm" && rest.length === 2 && ["rising", "falling", "both"].includes(rest[1])) {
+    const mask = num(rest[0]);
+    return mask === undefined ? undefined : ["tsArm", () => conn.tsArm(mask, rest[1] as EdgeMode)];
+  }
+  if (a === "ts" && b === "get" && rest.length === 1 && num(rest[0]) !== undefined) {
+    return ["tsGet", () => conn.tsGet(num(rest[0]) as number)];
+  }
+  if (a === "ts" && b === "status" && rest.length === 0) return ["tsStatus", () => conn.tsStatus()];
+  if (a === "ts" && b === "disarm" && rest.length === 0) return ["tsDisarm", () => conn.tsDisarm()];
+  if (a === "sync" && b === "arm" && rest.length === 0) return ["syncArm", () => conn.syncArm()];
+  if (a === "sync" && b === "master" && rest.length === 0) return ["syncMaster", () => conn.syncMaster()];
+  if (a === "sync" && b === "master" && rest.length === 1 && num(rest[0]) !== undefined) {
+    return ["syncMaster", () => conn.syncMaster(num(rest[0]) as number)];
+  }
+  if (a === "sync" && b === "start" && rest.length === 0) return ["syncStart", () => conn.syncStart()];
+  if (a === "sync" && b === "stop" && rest.length === 0) return ["syncStop", () => conn.syncStop()];
+  if (a === "sync" && b === "disarm" && rest.length === 0) return ["syncDisarm", () => conn.syncDisarm()];
+  if (a === "sync" && b === "status" && rest.length === 0) return ["syncStatus", () => conn.syncStatus()];
+  if (a === "sync" && b === "period" && rest.length === 0) return ["syncPeriod", () => conn.syncPeriod()];
+  if (a === "sync" && b === "period" && rest.length === 1 && num(rest[0]) !== undefined) {
+    return ["syncSetPeriod", () => conn.syncSetPeriod(num(rest[0]) as number)];
+  }
+  if (a === "sync" && b === "start_at" && /^\d+$/.test(rest[0] ?? "")) {
+    const t = BigInt(rest[0]);
+    if (rest.length === 1) return ["syncStartAt", () => conn.syncStartAt(t)];
+    if (rest.length === 3 && rest[1] === "loop" && num(rest[2]) !== undefined) {
+      return ["syncStartAt", () => conn.syncStartAt(t, "loop", num(rest[2]) as number)];
+    }
+  }
+  if (a === "reset" && b === undefined) return ["reset", () => conn.reset()];
+  if (a === "bootsel" && b === undefined) return ["bootsel", () => conn.bootsel()];
   if (a === "wdog" && b !== undefined && rest.length === 0) {
     const ms = num(b);
     return ms === undefined ? undefined : ["wdog", () => conn.wdog(ms)];
@@ -139,6 +202,36 @@ describe("golden safety exchanges through the typed Connection methods", () => {
       await conn.close();
     }
     for (const method of [
+      "version",
+      "caps",
+      "info",
+      "ping",
+      "setDeviceNumber",
+      "read",
+      "state",
+      "write",
+      "mapGet",
+      "mapSave",
+      "mapDefault",
+      "patternStatus",
+      "patternStop",
+      "patternReset",
+      "patternRun",
+      "tsArm",
+      "tsGet",
+      "tsStatus",
+      "tsDisarm",
+      "syncArm",
+      "syncMaster",
+      "syncStart",
+      "syncStop",
+      "syncDisarm",
+      "syncStatus",
+      "syncPeriod",
+      "syncSetPeriod",
+      "syncStartAt",
+      "reset",
+      "bootsel",
       "wdog",
       "safety",
       "failsafeClear",

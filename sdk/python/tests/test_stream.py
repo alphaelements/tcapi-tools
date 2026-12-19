@@ -235,8 +235,36 @@ class TestMonitor:
         assert m.observe(mk(3)) == SeqGapLoss(expected=1, got=3, missing=2)
         # Counting resumes after the block that revealed the gap.
         assert m.observe(mk(4)) is None
-        # A gap across the wrap: expected 5, got 2 -> 65533 missing.
-        assert m.observe(mk(2)) == SeqGapLoss(expected=5, got=2, missing=65533)
+        # A gap across the wrap: expected 65530, got 2 -> 8 missing.
+        m.expected = 65530
+        assert m.observe(mk(2)) == SeqGapLoss(expected=65530, got=2, missing=8)
+        assert m.expected == 3
+
+    def test_a_duplicate_or_backward_seq_is_not_a_loss_and_does_not_move_the_count(
+        self,
+    ):
+        m = StreamMonitor()
+        for seq in range(5):
+            assert m.observe(mk(seq)) is None
+        # A repeat of the last block, and an older one.
+        assert m.observe(mk(4)) is None
+        assert m.expected == 5
+        assert m.observe(mk(2)) is None
+        assert m.expected == 5
+        # The stream goes on where it was.
+        assert m.observe(mk(5)) is None
+        # A duplicate across the wrap.
+        m.expected = 1
+        assert m.observe(mk(65535)) is None
+        assert m.expected == 1
+
+    def test_a_jump_of_half_the_number_space_or_more_is_a_gap_not_a_duplicate(self):
+        m = StreamMonitor()
+        m.expected = 100
+        # 100 - 32768 mod 65536 = 32868 behind: ahead by 32768, a gap.
+        assert m.observe(mk(32868)) == SeqGapLoss(
+            expected=100, got=32868, missing=32768
+        )
 
     def test_seq_0_is_expected_after_a_restart_and_after_end(self):
         m = StreamMonitor()
@@ -256,6 +284,15 @@ class TestMonitor:
         m.observe_corrupt("!!!", "x")
         assert m.expected is None
         assert m.observe(mk(9)) is None
+
+    def test_a_corrupt_end_block_leaves_the_next_block_expected_at_seq_0(self):
+        m = StreamMonitor()
+        # head 0x12 = version 1 + END, seq 7, then cut.
+        assert isinstance(m.observe_corrupt("EgcAAA==", "x"), CorruptLoss)
+        assert m.expected == 0
+        # A corrupt block without END still counts on from its seq.
+        m.observe_corrupt("EAcAAA==", "x")
+        assert m.expected == 8
 
     def test_dropping_any_block_of_a_golden_subscription_reports_the_gap(self):
         best: list[str] = []

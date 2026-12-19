@@ -11,7 +11,6 @@ import {
   chToGp,
   discoverDetailed,
   hasSync,
-  timestampNs,
 } from "../dist/index.js";
 
 function assert(cond, msg) {
@@ -49,11 +48,11 @@ try {
   const caps = await conn.caps();
   console.log("caps:", caps, "hasSync:", hasSync(caps));
   assert(caps.dio === 25, "dio");
-  assert(caps.tsResNs === 40 && caps.tickNs === 200, "resolutions");
+  assert(caps.tickHz === 150_000_000, "tick_hz");
   const info = await conn.info();
   assert(info.uid === device.uid, "uid mismatch");
 
-  const originalMap = await conn.mapGet();
+  const originalMap = (await conn.mapGet()).pins;
   console.log("original map:", originalMap);
 
   // GP0-GP3 outputs (ch0-ch3), everything else input with pull-down
@@ -69,7 +68,7 @@ try {
     edge: 0x0c7fffff & ~outputs,
   });
   const active = await conn.mapGet();
-  assert(active.direction === outputs, "map set");
+  assert(active.pins.direction === outputs, "map set");
 
   // write / read / state
   await conn.write(0x05, outputs);
@@ -101,10 +100,10 @@ try {
 
   // ts arm/get/disarm (count=0 counted read path)
   await conn.tsArm(0x07f0, "both");
-  const result = await conn.tsGet(85);
+  const result = await conn.tsGet(63);
   console.log(
     `ts events without stimulus: ${result.events.length}`,
-    result.events.map((e) => timestampNs(e, caps.tsResNs)),
+    result.events.map((e) => `${e.ticks} ticks (${e.kind})`),
   );
   await conn.tsDisarm();
   await conn.read(); // connection healthy after counted read
@@ -117,11 +116,9 @@ try {
   if (hasSync(caps)) {
     await conn.syncMaster();
     await conn.syncStart();
-    const c1 = await conn.syncCount();
-    await new Promise((r) => setTimeout(r, 10));
-    const c2 = await conn.syncCount();
-    console.log(`sync counts: ${c1} -> ${c2}`);
-    assert(c2 > c1, "sync clock not advancing");
+    const status = await conn.syncStatus();
+    console.log("sync status:", status);
+    assert(status.periodTick === (await conn.syncPeriod()), "sync period");
     await conn.syncStop();
     await conn.syncDisarm();
   }
@@ -134,7 +131,7 @@ try {
   await conn.mapSet(originalMap);
   await conn.mapSave();
   const restored = await conn.mapGet();
-  assert(restored.direction === originalMap.direction, "map restore");
+  assert(restored.pins.direction === originalMap.direction, "map restore");
 
   console.log("hw-smoke: all steps passed");
 } finally {

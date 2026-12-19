@@ -40,6 +40,17 @@ public class TransportTests : IDisposable
             .First(s => s.Kind == GoldenStepKind.Event
                 && s.Text.StartsWith(kind, StringComparison.Ordinal)).Text;
 
+    /// <summary>The first block of stream_event_leaves_with_the_timer: seq 0, pin 0 rises
+    /// at tick 750 (a `! TS` line).</summary>
+    internal static string StreamBlockLine() =>
+        "! " + GoldenCorpus.Case("stream", "stream_event_leaves_with_the_timer").Steps
+            .First(s => s.Kind == GoldenStepKind.Event).Text;
+
+    /// <summary>The same block with <paramref name="seq"/> as its number: valid, no
+    /// events (hand-built; the golden files carry only the numbers of real subscriptions).</summary>
+    internal static string EmptyBlockLine(int seq) =>
+        "! TS " + Convert.ToBase64String([0x10, (byte)(seq & 0xff), (byte)(seq >> 8), 0, 0, 0, 0, 0, 0]);
+
     private static void WaitFor(Func<bool> condition)
     {
         var deadline = Environment.TickCount64 + 2000;
@@ -132,19 +143,19 @@ public class TransportTests : IDisposable
     // --- R-H1: counted responses (count=N) ---
 
     private static IReadOnlyList<string> GoldenTsGetResponse() =>
-        GoldenCorpus.Case("timestamp", "ts under sync").Steps
+        GoldenCorpus.Case("timestamp", "ts both: every edge is recorded").Steps
             .Last(s => s.Text.StartsWith("ts get", StringComparison.Ordinal)).Response;
 
     [Fact]
     public void CountedReadsExactlyNLines()
     {
         var response = GoldenTsGetResponse();
-        Assert.Equal("OK count=4 overflow=0", response[0]);
+        Assert.Equal("OK count=3 overflow=0", response[0]);
         _port.OnCommand = _ => _port.Feed(response.ToArray());
         var (data, lines) = _transport.CommandCounted("ts get 10");
-        Assert.Equal("count=4 overflow=0", data);
+        Assert.Equal("count=3 overflow=0", data);
         Assert.Equal(response.Skip(1), lines);
-        Assert.Equal("  in=0x00000001 c=2 p=12 s=1", lines[0]); // continuation keeps its 2 spaces
+        Assert.Equal("  in=0x00000001 t=1500 k=0", lines[0]); // continuation keeps its 2 spaces
     }
 
     [Fact]
@@ -155,7 +166,7 @@ public class TransportTests : IDisposable
         var next = G("OK pong=1");
         _port.OnCommand = line => FeedTsGetThenLeftover(line, response, next);
         var (_, lines) = _transport.CommandCounted("ts get 10");
-        Assert.Equal(4, lines.Count);
+        Assert.Equal(3, lines.Count);
         WaitFor(() => _transport.PendingResponses == 1); // left queued, not consumed
         // The queued line is stale for the next command, which resyncs first.
         Assert.Equal("pong=1", _transport.Command("ping 1"));
@@ -202,10 +213,10 @@ public class TransportTests : IDisposable
     [Fact]
     public void SingleLineCommandIsNotReadAsCounted()
     {
-        // `sync count` answers one line (clocks=), never a counted response.
-        _port.OnCommand = _ => _port.Feed(G("OK clocks=1000"));
+        // `sync period` answers one line (period_tick=), never a counted response.
+        _port.OnCommand = _ => _port.Feed(G("OK period_tick=150000"));
         var sw = Stopwatch.StartNew();
-        Assert.Equal("clocks=1000", _transport.Command("sync count"));
+        Assert.Equal("period_tick=150000", _transport.Command("sync period"));
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1));
     }
 
@@ -214,7 +225,7 @@ public class TransportTests : IDisposable
     {
         var response = GoldenTsGetResponse();
         _transport.CommandTimeout = TimeSpan.FromMilliseconds(150);
-        _port.OnCommand = _ => _port.Feed(response.Take(3).ToArray()); // header + 2 of 4 lines
+        _port.OnCommand = _ => _port.Feed(response.Take(3).ToArray()); // header + 2 of 3 lines
         TestHelpers.AssertSdkThrows(ErrorCode.Timeout, () => _transport.CommandCounted("ts get 10"));
         Assert.True(_transport.IsDesynced);
     }
@@ -384,7 +395,7 @@ public class TransportTests : IDisposable
     {
         var response = GoldenTsGetResponse();
         _transport.CommandTimeout = TimeSpan.FromMilliseconds(150);
-        _port.OnCommand = _ => _port.Feed(response.Take(2).ToArray()); // header + 1 of 4 lines
+        _port.OnCommand = _ => _port.Feed(response.Take(2).ToArray()); // header + 1 of 3 lines
         TestHelpers.AssertSdkThrows(ErrorCode.Timeout, () => _transport.CommandCounted("ts get 10"));
 
         _transport.CommandTimeout = TimeSpan.FromSeconds(2);
@@ -428,12 +439,12 @@ public class TransportTests : IDisposable
         Assert.Throws<SdkException>(() => _transport.Command("read"));
 
         _transport.CommandTimeout = TimeSpan.FromSeconds(2);
-        DeviceWithStaleLines([GoldenEvent("INPUT"), G("OK total=2")], G("OK in=0x00000001"));
+        DeviceWithStaleLines([StreamBlockLine(), G("OK total=2")], G("OK in=0x00000001"));
         Assert.Equal("in=0x00000001", _transport.Command("read"));
         WaitFor(() => { lock (events) { return events.Count == 1; } });
         lock (events)
         {
-            Assert.IsType<InputChangeEvent>(events[0]);
+            Assert.IsType<EventBlock>(events[0]);
         }
     }
 
@@ -486,28 +497,30 @@ public class TransportTests : IDisposable
     {
         var events = new List<PushEvent>();
         _transport.SetEventCallback(e => { lock (events) { events.Add(e); } });
-        _port.OnCommand = _ => _port.Feed(GoldenEvent("INPUT"), G("OK in=0x00000000"));
+        _port.OnCommand = _ => _port.Feed(StreamBlockLine(), G("OK in=0x00000000"));
         Assert.Equal("in=0x00000000", _transport.Command("read"));
         WaitFor(() => { lock (events) { return events.Count == 1; } });
         lock (events)
         {
-            Assert.Equal(
-                Protocol.ParsePushEvent(GoldenEvent("INPUT")[2..]), events[0]);
+            Assert.Equal(Protocol.ParsePushEvent(StreamBlockLine()[2..]), events[0]);
         }
     }
 
     [Fact]
-    public void AllThreeEventKindsAreDelivered()
+    public void EveryEventKindIsDelivered()
     {
         var events = new List<PushEvent>();
         _transport.SetEventCallback(e => { lock (events) { events.Add(e); } });
-        _port.Feed(GoldenEvent("INPUT"), GoldenEvent("PATTERN_DONE"), GoldenEvent("PATTERN_TIMEOUT"));
-        WaitFor(() => { lock (events) { return events.Count == 3; } });
+        _port.Feed(
+            StreamBlockLine(), GoldenEvent("PATTERN_DONE"), GoldenEvent("PATTERN_TIMEOUT"),
+            GoldenEvent("FAILSAFE"));
+        WaitFor(() => { lock (events) { return events.Count == 4; } });
         lock (events)
         {
-            Assert.IsType<InputChangeEvent>(events[0]);
+            Assert.IsType<EventBlock>(events[0]);
             Assert.IsType<PatternDoneEvent>(events[1]);
             Assert.IsType<PatternTimeoutEvent>(events[2]);
+            Assert.IsType<FailsafeEvent>(events[3]);
         }
     }
 
@@ -551,7 +564,7 @@ public class TransportTests : IDisposable
     {
         var events = new List<PushEvent>();
         _transport.SetEventCallback(e => { lock (events) { events.Add(e); } });
-        _port.Feed("! INPUT garbage");
+        _port.Feed("! PATTERN_DONE garbage");
         WaitFor(() => { lock (_errors) { return _errors.Count == 1; } });
         lock (events)
         {
@@ -605,6 +618,200 @@ public class TransportTests : IDisposable
         Assert.True(done.Wait(2000));
         Assert.IsType<InvalidOperationException>(caught);
         Assert.Empty(_port.Written);
+    }
+
+    // --- stream loss detection ---
+
+    private List<PushEvent> CollectEvents()
+    {
+        var events = new List<PushEvent>();
+        _transport.SetEventCallback(e => { lock (events) { events.Add(e); } });
+        return events;
+    }
+
+    private static void WaitForCount(List<PushEvent> events, int count) =>
+        WaitFor(() => { lock (events) { return events.Count >= count; } });
+
+    [Fact]
+    public void AGapIsDeliveredAheadOfTheBlockThatShowedIt()
+    {
+        var events = CollectEvents();
+        _port.Feed(StreamBlockLine(), EmptyBlockLine(3));
+        WaitForCount(events, 3);
+        lock (events)
+        {
+            Assert.IsType<EventBlock>(events[0]);
+            Assert.Equal(new SeqGapLoss(Expected: 1, Got: 3, Missing: 2), events[1]);
+            Assert.Equal<ushort>(3, Assert.IsType<EventBlock>(events[2]).Seq);
+        }
+    }
+
+    [Fact]
+    public void ARepeatedBlockIsDeliveredWithoutALoss()
+    {
+        var events = CollectEvents();
+        _port.Feed(StreamBlockLine(), StreamBlockLine(), EmptyBlockLine(1));
+        WaitForCount(events, 3);
+        lock (events)
+        {
+            Assert.All(events, e => Assert.IsType<EventBlock>(e));
+        }
+    }
+
+    [Fact]
+    public void RestartStreamExpectsSeq0Again()
+    {
+        var events = CollectEvents();
+        _port.Feed(StreamBlockLine());
+        WaitForCount(events, 1);
+        _transport.RestartStream();
+        _port.Feed(StreamBlockLine());
+        WaitForCount(events, 2);
+        lock (events)
+        {
+            Assert.All(events, e => Assert.IsType<EventBlock>(e));
+        }
+    }
+
+    [Fact]
+    public void ResyncStreamTakesTheNextBlockWhateverItsNumber()
+    {
+        var events = CollectEvents();
+        _transport.ResyncStream();
+        _port.Feed(EmptyBlockLine(40), EmptyBlockLine(41));
+        WaitForCount(events, 2);
+        lock (events)
+        {
+            Assert.All(events, e => Assert.IsType<EventBlock>(e));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", Negative)]
+    public void AnUndecodableTsLineIsALossAndWhenItsNumberCanBeReadTheCountStaysInStep()
+    {
+        var events = CollectEvents();
+
+        // seq 0 readable (head + seq), the rest cut: a loss, and block 1 is then in step.
+        _port.Feed("! TS EAAAAA==", EmptyBlockLine(1));
+        WaitForCount(events, 2);
+        lock (events)
+        {
+            Assert.IsType<CorruptLoss>(events[0]);
+            Assert.IsType<EventBlock>(events[1]);
+        }
+
+        // Unreadable: the next block is accepted whatever its number.
+        _port.Feed("! TS ####", EmptyBlockLine(9));
+        WaitForCount(events, 4);
+        lock (events)
+        {
+            Assert.Contains("corrupt ! TS block", Assert.IsType<CorruptLoss>(events[2]).Reason);
+            Assert.IsType<EventBlock>(events[3]);
+        }
+
+        lock (_errors)
+        {
+            Assert.Empty(_errors);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", Negative)]
+    public void ADamagedEndBlockLeavesTheNextBlockExpectedAtSeq0()
+    {
+        var events = CollectEvents();
+
+        // head 0x12 = version 1 + END, seq 7, then cut.
+        _port.Feed("! TS EgcAAA==", EmptyBlockLine(0));
+        WaitForCount(events, 2);
+        lock (events)
+        {
+            Assert.IsType<CorruptLoss>(events[0]);
+            Assert.IsType<EventBlock>(events[1]);
+        }
+    }
+
+    [Fact]
+    public void ABlockOfAnotherVersionIsDroppedWithoutALossALogLineOrAGap()
+    {
+        var events = CollectEvents();
+        _port.Feed("! TS IAAAAAA=", StreamBlockLine());
+        WaitForCount(events, 1);
+        Thread.Sleep(50);
+        lock (events)
+        {
+            Assert.Equal(Protocol.ParsePushEvent(StreamBlockLine()[2..]), Assert.Single(events));
+        }
+
+        lock (_errors)
+        {
+            Assert.Empty(_errors);
+        }
+    }
+
+    // --- ERR with continuation lines, bounded counts ---
+
+    [Fact]
+    public void ErrWithACountReadsItsLinesAndAttachesThem()
+    {
+        _port.OnCommand = _ => _port.Feed(
+            "ERR NO_RESOURCE count=2",
+            "  fn=a resource=pio need=1 have=0 reason=x",
+            "  fn=b resource=dma need=1 have=0 reason=y");
+        var ex = Assert.IsType<NoResourceException>(
+            Assert.ThrowsAny<SdkException>(() => _transport.Command("map commit")));
+        Assert.Equal(2, ex.Details.Count);
+        Assert.Equal("b", ex.Details[1].Get("fn"));
+
+        // The lines were consumed: the next response is not shifted.
+        _port.OnCommand = _ => _port.Feed(G("OK"));
+        Assert.Equal("", _transport.Command("map save"));
+    }
+
+    [Fact]
+    public void RawReturnsTheLinesOfAnErrWithACountToo()
+    {
+        _port.OnCommand = _ => _port.Feed("ERR BAD_MAP count=1", "  pin=7 owner=fn.pwm0");
+        Assert.Equal(
+            ["ERR BAD_MAP count=1", "  pin=7 owner=fn.pwm0"], _transport.Raw("map commit"));
+    }
+
+    [Fact]
+    [Trait("Category", Negative)]
+    public void AHeaderAboveTheRequestedMaximumIsRefusedBeforeAnyLineIsWaitedFor()
+    {
+        _transport.CommandTimeout = TimeSpan.FromMilliseconds(200);
+        _port.OnCommand = _ => _port.Feed("OK count=11 overflow=0");
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Parse, () => _transport.CommandCounted("ts get 10", 10));
+
+        // The stream is out of step: the next command resynchronises first.
+        _port.OnCommand = line => _port.Feed(
+            line.StartsWith("ping ", StringComparison.Ordinal)
+                ? $"OK pong={PingToken(line)}"
+                : G("OK fw=0.1.3 proto=2"));
+        Assert.Equal("fw=0.1.3 proto=2", _transport.Command("version"));
+        Assert.Equal("ts get 10", _port.Written[0]);
+        Assert.StartsWith("ping ", _port.Written[1], StringComparison.Ordinal);
+        Assert.Equal("version", _port.Written[2]);
+    }
+
+    [Fact]
+    [Trait("Category", Negative)]
+    public void AnAbsurdCountIsRefusedWhateverTheCallerAskedFor()
+    {
+        _transport.CommandTimeout = TimeSpan.FromMilliseconds(200);
+        _port.OnCommand = _ => _port.Feed("OK count=4000000000");
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => _transport.CommandCounted("help"));
+    }
+
+    [Fact]
+    public void ACountEqualToTheMaximumIsReadInFull()
+    {
+        _port.OnCommand = _ => _port.Feed("OK count=2 overflow=0", "  in=0x1 t=1 k=0", "  in=0x0 t=2 k=0");
+        var (_, lines) = _transport.CommandCounted("ts get 2", 2);
+        Assert.Equal(2, lines.Count);
     }
 
     // --- concurrency and lifecycle ---

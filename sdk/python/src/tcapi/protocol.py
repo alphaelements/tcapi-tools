@@ -436,9 +436,14 @@ def parse_ts_status(data: str) -> TsStatus:
 
 def parse_ts_get_header(data: str) -> tuple[int, bool]:
     """Parse the header of a ``ts get`` response, ``count=3 overflow=0``,
-    into the number of event lines that follow and the ring-overflow flag."""
+    into the number of event lines that follow and the ring-overflow flag.
+    A count above :data:`TS_GET_MAX_EVENTS` cannot be a legal response (the
+    caller also checks it against the ``max`` it asked for)."""
     f = _Fields("ts get", data, ("count", "overflow"))
-    return f.dec("count", _U32), f.flag("overflow")
+    count = f.dec("count", _U32)
+    if count > TS_GET_MAX_EVENTS:
+        raise f._invalid("count")
+    return count, f.flag("overflow")
 
 
 def parse_ts_event_line(line: str) -> TimestampEvent:

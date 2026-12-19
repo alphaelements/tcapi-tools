@@ -100,7 +100,7 @@ def main() -> None:
         assert conn.pattern_status().state is not PatternState.RUNNING
 
         conn.ts_arm(inputs & 0x0FFF_F000, EdgeMode.BOTH)
-        result = conn.ts_get(85)
+        result = conn.ts_get(63)
         print(f"ts events without stimulus: {len(result.events)}")
         conn.ts_disarm()
         conn.read()  # connection healthy after counted read
@@ -122,7 +122,7 @@ def main() -> None:
 
         conn.map_set(original_map)
         conn.map_save()
-        assert conn.map_get() == original_map
+        assert conn.map_get().pins == original_map
 
         print("hw_smoke: all steps passed")
 

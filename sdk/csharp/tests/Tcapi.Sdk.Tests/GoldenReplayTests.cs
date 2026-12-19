@@ -47,9 +47,9 @@ public class GoldenCorpusTests
             "~ advance us=1",
             "> ts get 2",
             "< OK count=2 overflow=0",
-            "<   in=0x00000001 c=1 p=0 s=0",
-            "<   in=0x00000000 c=2 p=0 s=0",
-            "< ! INPUT in=0x00000001 t=5",
+            "<   in=0x00000001 t=1 k=0",
+            "<   in=0x00000000 t=2 k=0",
+            "< ! TS AAAA",
             "> ping 1",
             "< OK pong=1",
             "",
@@ -64,9 +64,9 @@ public class GoldenCorpusTests
                 GoldenStepKind.Request],
             steps.Select(s => s.Kind));
         Assert.Equal(
-            ["OK count=2 overflow=0", "  in=0x00000001 c=1 p=0 s=0", "  in=0x00000000 c=2 p=0 s=0"],
+            ["OK count=2 overflow=0", "  in=0x00000001 t=1 k=0", "  in=0x00000000 t=2 k=0"],
             steps[1].Response);
-        Assert.Equal("INPUT in=0x00000001 t=5", steps[2].Text);
+        Assert.Equal("TS AAAA", steps[2].Text);
         Assert.Equal(["OK pong=1"], steps[3].Response);
         Assert.Equal(5, cases[0].FirstLine);
     }
@@ -132,6 +132,7 @@ public class GoldenReplayTests
             total.Requests += stats.Requests;
             total.Typed += stats.Typed;
             total.RawFallback += stats.RawFallback;
+            total.RawMapDraft += stats.RawMapDraft;
             total.LocalRejects += stats.LocalRejects;
             total.RepeatedSubscribe += stats.RepeatedSubscribe;
             total.Events += stats.Events;
@@ -169,9 +170,10 @@ public class GoldenReplayTests
     {
         // The safety transcript is mostly safety commands, all with typed methods.
         var safety = ReplayFile("safety", ReplayMode.Typed);
+        var commands = safety.Requests - safety.RawMapDraft;
         Assert.True(
-            safety.Typed > safety.Requests / 2,
-            $"the typed API replayed {safety.Typed} of {safety.Requests} safety requests");
+            safety.Typed > commands / 2,
+            $"the typed API replayed {safety.Typed} of {commands} safety requests");
         Assert.True(safety.LocalRejects > 5, "host-side validation never refused a safety command");
     }
 
@@ -206,10 +208,139 @@ public class GoldenReplayTests
         // The corpus is large and the typed API carries most of it.
         Assert.True(raw.Requests > 900, $"raw replayed {raw.Requests} requests");
         Assert.Equal(raw.Requests, typed.Requests);
-        Assert.True(typed.Typed > raw.Requests / 2, $"typed API replayed {typed.Typed} requests");
+        Assert.True(
+            typed.Typed > (raw.Requests - typed.RawMapDraft) / 2,
+            $"typed API replayed {typed.Typed} requests");
         Assert.True(raw.Events > 20, $"{raw.Events} events replayed");
         Assert.True(typed.Events > 10, $"{typed.Events} subscribed events replayed");
         Assert.True(typed.LocalRejects > 20, "host-side validation never refused anything");
         Assert.True(typed.RepeatedSubscribe > 0);
     }
+}
+
+// The loader itself: it must read every transcript of protocol/golden at collection
+// time, keep a push line that sits between a request and its response header, and keep
+// every harness directive as a step instead of failing on a name it does not know.
+
+public class GoldenLoaderTests
+{
+    public static IEnumerable<object[]> AllFiles() =>
+        GoldenCorpus.AllFiles().Select(f => new object[] { f });
+
+    [Fact]
+    public void FindsEveryTranscriptOfTheDirectory()
+    {
+        var files = GoldenCorpus.AllFiles();
+        Assert.True(files.Count >= 25, $"{files.Count} files");
+        Assert.Contains("stream", files);
+        Assert.Contains("timestamp", files);
+    }
+
+    [Theory]
+    [MemberData(nameof(AllFiles))]
+    public void EveryFileIsReadWithoutFailingAndHasCases(string file) =>
+        Assert.NotEmpty(GoldenCorpus.Load(file));
+
+    [Fact]
+    public void EveryDirectiveOfEveryTranscriptIsOneTheHarnessKnows()
+    {
+        var unknown = GoldenCorpus.AllFiles()
+            .SelectMany(GoldenCorpus.Load)
+            .SelectMany(c => c.Steps)
+            .Where(s => s.Kind == GoldenStepKind.Directive && !GoldenCorpus.IsKnownDirective(s.Name))
+            .Select(s => s.Name)
+            .Distinct()
+            .ToList();
+        Assert.Empty(unknown);
+    }
+
+    [Fact]
+    public void StreamTxtKeepsItsPushLinesAndItsStreamLossAndHostReadSteps()
+    {
+        var steps = GoldenCorpus.Load("stream").SelectMany(c => c.Steps).ToList();
+        Assert.Contains(steps, s => s.Kind == GoldenStepKind.Event);
+        var names = steps.Where(s => s.Kind == GoldenStepKind.Directive).Select(s => s.Name).ToHashSet();
+        Assert.Contains("stream_loss", names);
+        Assert.Contains("host_read", names);
+    }
+
+    [Fact]
+    public void ASubscribeOffPairsWithItsOkAndTheEndBlockIsAPushLineAheadOfIt()
+    {
+        var offs = GoldenCorpus.Load("stream").SelectMany(c => c.Steps)
+            .Where(s => s.Kind == GoldenStepKind.Request && s.Text == "subscribe off").ToList();
+        Assert.NotEmpty(offs);
+        Assert.All(offs, s =>
+        {
+            Assert.Equal(["OK"], s.Response);
+            Assert.All(s.PreEvents, e => Assert.StartsWith("TS ", e, StringComparison.Ordinal));
+        });
+        Assert.Contains(offs, s => s.PreEvents.Count == 1);
+    }
+
+    [Fact]
+    public void ARequestPairsWithTheOkThatFollowsPushLines()
+    {
+        var c = Assert.Single(GoldenCorpus.Parse("x", ["> subscribe off", "< ! TS AAAA", "< OK"]));
+        var step = Assert.Single(c.Steps);
+        Assert.Equal(GoldenStepKind.Request, step.Kind);
+        Assert.Equal("subscribe off", step.Text);
+        Assert.Equal(["OK"], step.Response);
+        Assert.Equal(["TS AAAA"], step.PreEvents);
+    }
+
+    [Fact]
+    public void PushLinesWithNoResponseHeaderAfterThemStayEventsOfTheCase()
+    {
+        var c = Assert.Single(GoldenCorpus.Parse("x", ["> ping 1", "< ! TS AAAA", "~ advance us=5"]));
+        Assert.Equal(
+            [GoldenStepKind.Request, GoldenStepKind.Event, GoldenStepKind.Directive],
+            c.Steps.Select(s => s.Kind));
+        Assert.Empty(c.Steps[0].PreEvents);
+        Assert.Empty(c.Steps[0].Response);
+    }
+
+    [Fact]
+    public void ADirectiveKeepsItsNameAndTheRestOfItsLine()
+    {
+        var c = Assert.Single(GoldenCorpus.Parse(
+            "x", ["~ stream_loss torn=2 stall", "~ in=0x00000001", "~ advance"]));
+        Assert.Equal(
+            [("stream_loss", "torn=2 stall"), ("in=0x00000001", ""), ("advance", "")],
+            c.Steps.Select(s => (s.Name, s.Args)));
+    }
+
+    [Fact]
+    public void AnUnknownDirectiveIsReadAndFailsTheReplayOfThatCaseNamingIt()
+    {
+        var c = Assert.Single(GoldenCorpus.Parse("x", [
+            "> version", "< OK fw=0.1.3 proto=2", "~ future_directive x=1",
+            "> ping 1", "< OK pong=1",
+        ]));
+        Assert.Equal(3, c.Steps.Count);
+        var fw = new GoldenFw(c);
+        using var conn = fw.Connect(); // the handshake is outside the script
+        _ = conn.Raw("version");
+        _ = conn.Raw("ping 1");
+        Assert.Contains(
+            fw.Mismatches, m => m.Contains("future_directive", StringComparison.Ordinal)
+                && m.Contains("not known to this harness", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ACodecVectorOfXferEventsIsReadAsAVectorStep()
+    {
+        var vectors = GoldenCorpus.Load("xfer-events").SelectMany(c => c.Steps)
+            .Where(s => s.Kind == GoldenStepKind.Vector).ToList();
+        Assert.True(vectors.Count >= 8);
+        Assert.All(vectors, v =>
+        {
+            Assert.StartsWith("! TS ", v.Text, StringComparison.Ordinal);
+            Assert.Single(v.Response);
+        });
+    }
+
+    [Fact]
+    public void AResponseLineWithNoRequestIsAnError() =>
+        Assert.Throws<FormatException>(() => GoldenCorpus.Parse("x", ["< OK"]));
 }

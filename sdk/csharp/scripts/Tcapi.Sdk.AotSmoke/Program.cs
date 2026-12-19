@@ -22,7 +22,14 @@ var json = WireJson.Serialize(info);
 Check(json == "{\"uid\":\"AABBCCDD11223344\",\"device_number\":null,"
     + "\"port\":\"/dev/ttyACM0\",\"version\":\"0.1.3\"}", "wire JSON serialize");
 Check(WireJson.Deserialize<DeviceInfo>(json) == info, "wire JSON round trip");
-Check(WireJson.Serialize(SyncState.MasterArmed) == "\"master_armed\"", "wire JSON enum");
+Check(WireJson.Serialize(StartDropReason.PatternRefused) == "\"pattern_refused\"", "wire JSON enum");
+
+// 1b. A `! TS` block (xfer-events.txt one_event_rise) decodes and serializes.
+var block = StreamCodec.DecodeTsPayload("EAEAAQAA6AcAAPQDAQ==");
+Check(block is { Seq: 1, Kind: TimeKind.Local } && block.Events.Count == 1
+    && block.Events[0] == new InputEvent(1500, 1), "! TS block decode");
+Check(WireJson.Serialize(block!) == "{\"seq\":1,\"stall\":false,\"end\":false,\"lost\":0,"
+    + "\"kind\":\"local\",\"events\":[{\"ticks\":1500,\"inputs\":1}]}", "event block wire JSON");
 
 // 2. TOML configuration (hand-written parser).
 var safety = Config.ParseSafety(

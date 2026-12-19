@@ -8,14 +8,25 @@
 import { describe, expect, it } from "vitest";
 import { Connection } from "../src/connection.js";
 import { ErrorCode, SdkError } from "../src/errors.js";
-import { groupEvents, reconcile } from "../src/reconcile.js";
-import { hasReset, hasSync, pinLabel, timestampNs, type PushEvent } from "../src/types.js";
+import { BadMapError, errorDetailGet } from "../src/errors.js";
+import {
+  Feature,
+  FEATURE_MASK,
+  defaultPinMap,
+  hasFeature,
+  hasReset,
+  hasSync,
+  type PinMap,
+  type PushEvent,
+  pinMapToStageCommands,
+} from "../src/types.js";
 import { FakePort } from "./helpers/fake-port.js";
 import {
   GoldenPort,
   goldenCase,
   goldenRequest,
   goldenResponse,
+  emptyTsLine,
   handshakeItems,
   type GoldenItem,
 } from "./helpers/golden.js";
@@ -43,7 +54,23 @@ async function expectCode(promise: Promise<unknown>, code: ErrorCode): Promise<v
   throw new Error(`expected SdkError ${code}`);
 }
 
-const MAP_FULL = {
+/**
+ * Send the `map stage` / `map commit` requests the golden case expects next, as
+ * raw lines exactly as the transcript has them (`Connection.mapSet` always
+ * states every pin, the firmware's own tests stage only the pins they care
+ * about). Returns the response of the commit.
+ */
+async function goldenMap(conn: Connection, port: GoldenPort): Promise<string[]> {
+  let response: string[] = [];
+  for (let next = port.nextRequest(); next !== undefined; next = port.nextRequest()) {
+    if (!next.startsWith("map stage") && next !== "map commit") break;
+    response = await conn.raw(next);
+    if (next === "map commit") break;
+  }
+  return response;
+}
+
+const MAP_FULL: PinMap = {
   flags: 0,
   direction: 0x0f,
   pullUp: 0xf0,
@@ -93,30 +120,25 @@ describe("device information", () => {
   it("caps follows the direction mask", async () => {
     const c = goldenCase("version-info", "caps follows the direction mask");
     const { conn, port } = await open(c.items);
-    await conn.mapSet({
-      flags: 0,
-      direction: 3,
-      pullUp: 0,
-      pullDown: 0x0c7ffffc,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0x0c7ffffc,
-    });
+    await goldenMap(conn, port);
     const caps = await conn.caps();
     // The feature mask is the one of the transcript's firmware revision: not pinned here.
     expect(caps).toEqual({
       dio: 25,
       out: 2,
       in: 23,
-      tsResNs: 40,
-      tickNs: 200,
+      tickHz: 150_000_000,
+      patternTickHz: 5_000_000,
       patternMax: 256,
-      ring: 256,
+      ring: 16384,
+      syncPeriodMin: 1000,
+      syncPeriodMax: 1_500_000_000,
       features: expect.any(Number),
+      evbuf: 16384,
+      warpMax: 1_500_000_000,
     });
-    expect(caps.features & ~0xff).toBe(0);
-    expect(hasSync(caps) && hasReset(caps)).toBe(true);
+    expect(caps.features & ~FEATURE_MASK).toBe(0);
+    expect(hasSync(caps) && hasReset(caps) && hasFeature(caps, Feature.StartAt)).toBe(true);
     expect(port.remainingRequests()).toBe(0);
   });
 
@@ -176,33 +198,15 @@ describe("digital I/O", () => {
 
   it("read without input pins is NoResource", async () => {
     const c = goldenCase("io", "read: no input pins configured");
-    const { conn } = await open(c.items);
-    await conn.mapSet({
-      flags: 0,
-      direction: 0x0c7fffff,
-      pullUp: 0,
-      pullDown: 0,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0,
-    });
+    const { conn, port } = await open(c.items);
+    await goldenMap(conn, port);
     await expectCode(conn.read(), ErrorCode.NoResource);
   });
 
   it("write only changes masked pins; state reports both words", async () => {
     const c = goldenCase("io", "write: only the masked pins change");
     const { conn, port } = await open(c.items);
-    await conn.mapSet({
-      flags: 0,
-      direction: 0x0f,
-      pullUp: 0,
-      pullDown: 0x0c7ffff0,
-      outDefault: 5,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0x0c7ffff0,
-    });
+    await goldenMap(conn, port);
     await conn.write(0x2, 0x3);
     expect(await conn.state()).toEqual({ inputs: 0, outputs: 6 });
     expect(port.remainingRequests()).toBe(0);
@@ -217,11 +221,32 @@ describe("digital I/O", () => {
 });
 
 describe("pin map", () => {
-  it("mapSet then mapGet echoes the map", async () => {
-    const c = goldenCase("map", "map set: full map, then get echoes it");
-    const { conn, port } = await open(c.items);
+  it("mapSet stages every pin and commits; mapGet reads the map back", async () => {
+    const stage = pinMapToStageCommands(MAP_FULL);
+    const port = new FakePort();
+    const lines: string[] = [];
+    port.onCommand = (cmd) => {
+      lines.push(cmd);
+      if (cmd === "version") port.feed(...goldenResponse(goldenCase("version-info", "version"), "version"));
+      else if (cmd === "map commit") port.feed("OK count=0");
+      else port.feed("OK");
+    };
+    const conn = await Connection.fromPort(port);
     await conn.mapSet(MAP_FULL);
-    expect(await conn.mapGet()).toEqual(MAP_FULL);
+    expect(lines).toEqual(["version", ...stage, "map commit"]);
+    expect(lines).not.toContain("map set");
+    expect(lines.some((l) => l.startsWith("map set"))).toBe(false);
+    expect(stage[0]).toBe(`map stage count=${stage.length - 1}`);
+    expect(stage[1]).toMatch(/^map stage row=0 of=\d+ data=version=3;\[pins\];GP0=/);
+  });
+
+  it("mapGet returns the pins and the function instance count", async () => {
+    const c = goldenCase("map", "map stage+commit: full map, then get echoes it");
+    const { conn, port } = await open(c.items);
+    await goldenMap(conn, port);
+    const view = await conn.mapGet();
+    expect(view.pins).toEqual(MAP_FULL);
+    expect(view.fnCount).toBe(0);
     expect(port.remainingRequests()).toBe(0);
   });
 
@@ -235,28 +260,23 @@ describe("pin map", () => {
   it("mapSave and mapDefault", async () => {
     const c = goldenCase("map", "map default then map save erases the saved map");
     const { conn, port } = await open(c.items);
-    await conn.mapSet(MAP_FULL);
+    await goldenMap(conn, port);
     await conn.mapSave();
     await conn.mapDefault();
     await conn.mapSave();
-    expect(port.remainingRequests()).toBe(
-      c.items.filter((i) => i.kind === "request").length - 4,
-    );
+    // The saved map was erased: after a restart the device has the default map.
+    await conn.reset();
+    expect((await conn.mapGet()).pins).toEqual(defaultPinMap());
+    expect(port.remainingRequests()).toBe(0);
   });
 
-  it("mapSet and mapDefault are Busy while a pattern runs", async () => {
-    const c = goldenCase("map", "map set and map default are refused while a pattern is running");
+  it("mapDefault is Busy while a pattern runs; so is a commit", async () => {
+    const c = goldenCase(
+      "map",
+      "map stage+commit and map default are refused while a pattern is running",
+    );
     const { conn, port } = await open(c.items);
-    await conn.mapSet({
-      flags: 0,
-      direction: 3,
-      pullUp: 0,
-      pullDown: 0x0c7ffffc,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0x0c7ffffc,
-    });
+    expect(await goldenMap(conn, port)).toEqual(["OK count=0"]);
     await conn.patternAdd([
       { outBits: 1, holdTicks: 100 },
       { outBits: 0, holdTicks: 100 },
@@ -264,11 +284,39 @@ describe("pin map", () => {
     await conn.patternRun("loop", 1000);
     await expectCode(conn.mapSet(MAP_FULL), ErrorCode.Busy);
     await expectCode(conn.mapDefault(), ErrorCode.Busy);
-    expect((await conn.mapGet()).direction).toBe(3);
+    expect((await conn.mapGet()).pins.direction).toBe(3); // map get is still served
     await conn.patternStop();
     await conn.mapSet(MAP_FULL);
-    expect(await conn.mapGet()).toEqual(MAP_FULL);
+    expect((await conn.mapGet()).pins).toEqual(MAP_FULL);
     expect(port.remainingRequests()).toBe(0);
+  });
+
+  it("a device that rejects the draft is a typed error with its word", async () => {
+    const c = goldenCase("map", "map stage+commit rejected: the first item must be version=3");
+    const { conn, port } = await open(c.items);
+    expect(await goldenMap(conn, port)).toEqual(["ERR BAD_MAP version"]);
+    expect(port.remainingRequests()).toBe(0);
+  });
+
+  it("a commit rejected with a pin list is typed, keeps the lines, and the connection stays usable (negative)", async () => {
+    const port = new FakePort();
+    port.onCommand = (cmd) => {
+      if (cmd === "version") port.feed("OK fw=0.1.3 proto=2");
+      else if (cmd === "map commit") port.feed("ERR BAD_MAP count=1", "  pin=7 owner=fn.pwm0");
+      else if (cmd.startsWith("ping")) port.feed(`OK pong=${cmd.slice(5)}`);
+      else port.feed("OK");
+    };
+    const conn = await Connection.fromPort(port);
+    const err = await conn.mapSet(defaultPinMap()).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(BadMapError);
+    const bad = err as BadMapError;
+    expect(bad.word).toBeUndefined();
+    expect(bad.details.map((d) => errorDetailGet(d, "owner"))).toEqual(["fn.pwm0"]);
+    // The continuation line was consumed: the next command is answered in step.
+    expect(await conn.ping(1)).toBe(1);
   });
 
   it("a device that reports an invalid map is a parse error (negative)", async () => {
@@ -277,7 +325,20 @@ describe("pin map", () => {
       port.feed(
         cmd === "version"
           ? "OK fw=0.1.3 proto=2"
-          : "OK v=2 flags=0x01 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 " +
+          : "OK v=3 fn_count=0 flags=0x01 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 " +
+              "opol=0x00000000 ipol=0x00000000 edge=0x00000000",
+      );
+    const conn = await Connection.fromPort(port);
+    await expectCode(conn.mapGet(), ErrorCode.Parse);
+  });
+
+  it("the old v=2 map get response is a parse error (negative)", async () => {
+    const port = new FakePort();
+    port.onCommand = (cmd) =>
+      port.feed(
+        cmd === "version"
+          ? "OK fw=0.1.3 proto=2"
+          : "OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 " +
               "opol=0x00000000 ipol=0x00000000 edge=0x00000000",
       );
     const conn = await Connection.fromPort(port);
@@ -289,16 +350,7 @@ describe("pattern", () => {
   it("patternAdd returns the running total", async () => {
     const c = goldenCase("pattern", "pattern add: totals accumulate over calls");
     const { conn, port } = await open(c.items);
-    await conn.mapSet({
-      flags: 0,
-      direction: 3,
-      pullUp: 0,
-      pullDown: 0x0c7ffffc,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0x0c7ffffc,
-    });
+    await goldenMap(conn, port);
     expect(
       await conn.patternAdd([
         { outBits: 1, holdTicks: 5 },
@@ -353,16 +405,7 @@ describe("pattern", () => {
   it("run once, status, stop, reset", async () => {
     const c = goldenCase("pattern", "pattern stop: running pattern stops, steps stay loaded");
     const { conn, port } = await open(c.items);
-    await conn.mapSet({
-      flags: 0,
-      direction: 3,
-      pullUp: 0,
-      pullDown: 0x0c7ffffc,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0x0c7ffffc,
-    });
+    await goldenMap(conn, port);
     await conn.patternAdd([
       { outBits: 1, holdTicks: 5 },
       { outBits: 0, holdTicks: 10 },
@@ -376,17 +419,8 @@ describe("pattern", () => {
 
   it("patternStop on an idle engine is NotRunning", async () => {
     const c = goldenCase("pattern", "pattern stop: not running is refused");
-    const { conn } = await open(c.items);
-    await conn.mapSet({
-      flags: 0,
-      direction: 3,
-      pullUp: 0,
-      pullDown: 0x0c7ffffc,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0x0c7ffffc,
-    });
+    const { conn, port } = await open(c.items);
+    await goldenMap(conn, port);
     await expectCode(conn.patternStop(), ErrorCode.NotRunning);
   });
 
@@ -415,137 +449,272 @@ describe("timestamp", () => {
     const c = goldenCase("timestamp", "ts arm then status, get with no events returns count=0");
     const { conn, port } = await open(c.items);
     await conn.tsArm(1, "rising");
-    expect(await conn.tsStatus()).toEqual({ armed: true, pending: 0, overflow: false });
+    expect(await conn.tsStatus()).toEqual({ armed: true, pending: 0, overflow: false, maxused: 0 });
     expect(await conn.tsGet(5)).toEqual({ events: [], overflow: false });
     await conn.tsDisarm();
     expect((await conn.tsStatus()).armed).toBe(false);
     expect(port.remainingRequests()).toBe(0);
   });
 
-  it("tsGet returns typed events with no ns field", async () => {
+  it("tsGet returns ticks and the time kind; the status keeps the peak", async () => {
+    const c = goldenCase("timestamp", "ts rising: only logical rising edges are recorded");
+    const { conn, port } = await open(c.items);
+    await conn.tsArm(1, "rising");
+    const st = await conn.tsStatus();
+    expect([st.pending, st.maxused]).toEqual([2, 2]);
+    const result = await conn.tsGet(10);
+    expect(result.events).toEqual([
+      { inputs: 1, ticks: 150_000n, kind: "local" },
+      { inputs: 1, ticks: 225_000n, kind: "local" },
+    ]);
+    expect(result.overflow).toBe(false);
+    expect(Object.keys(result).sort()).toEqual(["events", "overflow"]);
+    const after = await conn.tsStatus();
+    expect([after.pending, after.maxused]).toEqual([0, 2]); // the peak stays
+    expect(port.remainingRequests()).toBe(0);
+  });
+
+  it("ts get consumes events: max limits the batch and the rest stays pending", async () => {
     const c = goldenCase("timestamp", "ts get consumes events: max limits the batch");
     const { conn, port } = await open(c.items);
     await conn.tsArm(1, "both");
     const first = await conn.tsGet(2);
-    expect(first.events).toEqual([
-      { inputs: 1, rawCount: 1, rawPhase: 0, syncActive: false },
-      { inputs: 0, rawCount: 2, rawPhase: 0, syncActive: false },
-    ]);
-    expect(first.overflow).toBe(false);
-    expect(first).not.toHaveProperty("reconciled");
+    expect(first.events).toHaveLength(2);
     expect((await conn.tsStatus()).pending).toBe(1);
     expect((await conn.tsGet(2)).events).toHaveLength(1);
     expect((await conn.tsGet(2)).events).toEqual([]);
     expect(port.remainingRequests()).toBe(0);
   });
 
-  it("tsGet reports ring overflow", async () => {
-    const c = goldenCase("timestamp", "ts ring overflow: the oldest events are overwritten");
-    const first = c.items.find((i) => i.kind === "request" && i.text.startsWith("ts get"));
-    if (first?.kind !== "request") throw new Error("no ts get in case");
-    expect(first.response[0]).toContain("overflow=1");
-    const arm = c.items.find((i) => i.kind === "request" && i.text.startsWith("ts arm"));
-    if (arm === undefined) throw new Error("no ts arm in case");
-    const { conn } = await open([arm, first]);
+  it("overflow is reported once and the oldest events come first", async () => {
+    const c = goldenCase("timestamp", "ts ring overflow: newest events are dropped, overflow is reported once");
+    const { conn, port } = await open(c.items);
     await conn.tsArm(1, "both");
-    const result = await conn.tsGet(Number(first.text.slice("ts get ".length)));
-    expect(result.overflow).toBe(true);
-    expect(result.events.length).toBe(first.response.length - 1);
+    expect(await conn.tsStatus()).toEqual({
+      armed: true,
+      pending: 16384,
+      overflow: true,
+      maxused: 16384,
+    });
+    const first = await conn.tsGet(5);
+    expect(first.overflow).toBe(true);
+    expect(first.events.map((e) => e.ticks)).toEqual([1500n, 3000n, 4500n, 6000n, 7500n]);
+    const st = await conn.tsStatus();
+    expect([st.pending, st.overflow]).toEqual([16379, false]);
+    const second = await conn.tsGet(2);
+    expect(second.overflow).toBe(false);
+    expect(second.events.map((e) => e.ticks)).toEqual([9000n, 10500n]);
+    expect(port.remainingRequests()).toBe(0);
   });
 
-  it("tsGet outside 1-85 and tsArm with a bad mask are rejected locally", async () => {
+  it("events carry the time kind of the servo", async () => {
+    for (const [title, kind, ticks] of [
+      ["events carry global time, k=1, once the servo is locked", "global", 9_000_000n],
+      ["events carry the local time, k=0, before the servo locks", "local", 150_000n],
+    ] as const) {
+      const { conn, port } = await open(goldenCase("sync", title).items);
+      await conn.syncArm();
+      await conn.tsArm(1, "rising");
+      const { events } = await conn.tsGet(10);
+      expect(events.map((e) => [e.ticks, e.kind])).toEqual([[ticks, kind]]);
+      expect(port.remainingRequests()).toBe(0);
+      await conn.close();
+    }
+  });
+
+  it("tsGet outside 1-63 and tsArm with a bad mask are rejected locally", async () => {
     const { conn, port } = await open([]);
-    for (const bad of [0, 86, 1.5]) await expectCode(conn.tsGet(bad), ErrorCode.InvalidArgument);
+    for (const bad of [0, 64, 85, 86, 1.5, -1, 65535]) {
+      await expectCode(conn.tsGet(bad), ErrorCode.InvalidArgument);
+    }
     await expectCode(conn.tsArm(0, "both"), ErrorCode.InvalidArgument);
     await expectCode(conn.tsArm(1 << 23, "both"), ErrorCode.InvalidArgument);
     expect(port.written).toEqual(["version"]);
   });
 
+  it("tsGet 63 is sent", async () => {
+    const port = new FakePort();
+    port.onCommand = (cmd) =>
+      port.feed(cmd === "version" ? "OK fw=0.1.3 proto=2" : "OK count=0 overflow=0");
+    const conn = await Connection.fromPort(port);
+    expect(await conn.tsGet(63)).toEqual({ events: [], overflow: false });
+    expect(port.written).toEqual(["version", "ts get 63"]);
+  });
+
+  it("negative: a header announcing more events than asked for is refused before any line is waited for", async () => {
+    for (const [max, header] of [
+      [10, "OK count=11 overflow=0"],
+      [5, "OK count=500 overflow=0"],
+      [63, "OK count=64 overflow=0"],
+    ] as const) {
+      const port = new FakePort();
+      port.onCommand = (cmd) => port.feed(cmd === "version" ? "OK fw=0.1.3 proto=2" : header);
+      const conn = await Connection.fromPort(port);
+      conn.setTimeout(100);
+      await expectCode(conn.tsGet(max), ErrorCode.Parse);
+    }
+  });
+
+  it("negative: a count that is not digits only is a parse error", async () => {
+    for (const header of ["OK count=+3 overflow=0", "OK count=3x overflow=0", "OK count=0x3 overflow=0"]) {
+      const port = new FakePort();
+      port.onCommand = (cmd) => port.feed(cmd === "version" ? "OK fw=0.1.3 proto=2" : header);
+      const conn = await Connection.fromPort(port);
+      conn.setTimeout(100);
+      await expectCode(conn.tsGet(10), ErrorCode.Parse);
+    }
+  });
+
   it("tsGet without arm is NotArmed", async () => {
     const c = goldenCase("timestamp", "ts get: not armed");
-    const { conn } = await open(c.items);
+    const { conn, port } = await open(c.items);
     await expectCode(conn.tsGet(1), ErrorCode.NotArmed);
-  });
-});
-
-describe("timestamps with reconcile (caps.tsResNs is the argument)", () => {
-  it("ts under sync: ns from tsResNs, then reconcile / groupEvents", async () => {
-    const c = goldenCase(
-      "timestamp",
-      "ts under sync: s=1, c counts sync clocks, p is the 40 ns phase 0..24, s returns to 0 after sync stop",
-    );
-    const caps = request("version-info", "caps (example, values are device-dependent)", "caps");
-    const { conn, port } = await open([caps, ...c.items]);
-    const { tsResNs } = await conn.caps();
-    await conn.syncMaster();
-    await conn.syncStart();
     await conn.tsArm(1, "both");
-    await conn.syncStop();
-    const result = await conn.tsGet(10);
+    await conn.tsDisarm();
+    await expectCode(conn.tsGet(1), ErrorCode.NotArmed);
     expect(port.remainingRequests()).toBe(0);
-    expect(result).toEqual({
-      events: [
-        { inputs: 1, rawCount: 2, rawPhase: 12, syncActive: true },
-        { inputs: 0, rawCount: 3, rawPhase: 24, syncActive: true },
-        { inputs: 1, rawCount: 4, rawPhase: 0, syncActive: true },
-        { inputs: 0, rawCount: 107, rawPhase: 0, syncActive: false },
-      ],
-      overflow: false,
-    });
-    expect(result.events.map((e) => timestampNs(e, tsResNs))).toEqual([2480, 3960, 4000, 107000]);
-
-    const pairs = result.events.slice(0, 2).map((e): [number, number] => [e.rawCount, e.rawPhase]);
-    // The raw pair straddles a microsecond: shifting the first by +1000 ns gives the smaller spread.
-    expect(reconcile(pairs, tsResNs)).toEqual([3480, 3960]);
-    const groups = groupEvents(
-      result.events.map((e) => ({
-        device: "local",
-        channel: pinLabel(0),
-        inputs: e.inputs,
-        rawCount: e.rawCount,
-        rawPhase: e.rawPhase,
-        syncActive: e.syncActive,
-      })),
-      tsResNs,
-    );
-    expect(groups.map((g) => g.events.length)).toEqual([2, 1, 1]); // a count gap of 2 starts a group
-    expect(groups[0].reconciledNs).toEqual([3480, 3960]);
   });
 });
 
 describe("sync", () => {
-  it("master -> start -> count -> stop; count is a single OK line (clocks=)", async () => {
-    const c = goldenCase("sync", "sync master -> start -> count -> stop");
+  it("master cycle and status", async () => {
+    const c = goldenCase(
+      "sync",
+      "sync master -> start -> the master hears its own pulses and locks on them",
+    );
     const { conn, port } = await open(c.items);
-    await conn.syncMaster();
+    await conn.syncMaster(150_000);
     await conn.syncStart();
-    expect(await conn.syncCount()).toBe(0);
-    expect(await conn.syncCount()).toBe(1000);
-    expect(await conn.syncCount()).toBe(1000);
-    expect(await conn.syncCount()).toBe(1001);
-    await conn.syncStop();
-    await expectCode(conn.syncCount(), ErrorCode.SyncState);
+    const st = await conn.syncStatus();
+    expect([st.state, st.periodTick, st.seenTick]).toEqual(["acquiring", 150_000, 0]);
+    expect(st.start).toEqual({ state: "idle" });
+    expect((await conn.syncStatus()).seenTick).toBe(150_000);
+    const locked = await conn.syncStatus();
+    expect([locked.state, locked.generation, locked.residualTick, locked.freqPpm]).toEqual([
+      "locked",
+      1,
+      0,
+      0,
+    ]);
     expect(port.remainingRequests()).toBe(0);
   });
 
   it("arm / disarm", async () => {
-    const c = goldenCase("sync", "sync disarm leaves slave-armed state");
+    const c = goldenCase("sync", "sync disarm leaves the acquiring state");
     const { conn, port } = await open(c.items);
     await conn.syncArm();
     await conn.syncDisarm();
-    await conn.syncMaster();
+    const st = await conn.syncStatus();
+    expect([st.state, st.generation]).toEqual(["unsynced", 1]); // the generation is kept
+    await conn.syncMaster(150_000);
     expect(port.remainingRequests()).toBe(0);
   });
 
-  it("wrong-state calls are SyncState", async () => {
-    const c = goldenCase("sync", "sync arm: slave-armed state, every other transition is refused");
-    const { conn } = await open(c.items);
+  it("a slave refuses every other transition with SyncState", async () => {
+    const c = goldenCase("sync", "sync arm: acquiring state, every other transition is refused");
+    const { conn, port } = await open(c.items);
     await conn.syncArm();
     await expectCode(conn.syncArm(), ErrorCode.SyncState);
-    await expectCode(conn.syncMaster(), ErrorCode.SyncState);
+    await expectCode(conn.syncMaster(150_000), ErrorCode.SyncState);
     await expectCode(conn.syncStart(), ErrorCode.SyncState);
     await expectCode(conn.syncStop(), ErrorCode.SyncState);
-    await expectCode(conn.syncCount(), ErrorCode.SyncState);
+    await expectCode(conn.syncStartAt(1), ErrorCode.SyncState);
+    await expectCode(conn.syncSetPeriod(15_000), ErrorCode.SyncState);
+    expect((await conn.syncStatus()).state).toBe("acquiring");
+    expect(port.remainingRequests()).toBe(0);
+  });
+
+  it("period reads and sets", async () => {
+    const c = goldenCase("sync", "sync period: reads the period, sets it while unsynced");
+    const { conn, port } = await open(c.items);
+    expect(await conn.syncPeriod()).toBe(150_000);
+    expect(await conn.syncSetPeriod(15_000)).toBe(15_000);
+    expect(await conn.syncPeriod()).toBe(15_000);
+    for (const bad of [999, 1_500_000_001, 0, 4_294_967_295]) {
+      await expectCode(conn.syncSetPeriod(bad), ErrorCode.BadParam);
+    }
+    expect(await conn.syncSetPeriod(1000)).toBe(1000);
+    expect(await conn.syncSetPeriod(1_500_000_000)).toBe(1_500_000_000);
+    await conn.syncArm();
+    await expectCode(conn.syncSetPeriod(999), ErrorCode.BadParam);
+    await expectCode(conn.syncSetPeriod(15_000), ErrorCode.SyncState);
+    expect(await conn.syncPeriod()).toBe(1_500_000_000);
+    expect(port.remainingRequests()).toBe(0);
+  });
+
+  it("the sync commands send the documented text", async () => {
+    const port = new FakePort();
+    port.onCommand = (cmd) =>
+      port.feed(
+        cmd === "version"
+          ? "OK fw=0.1.3 proto=2"
+          : cmd.startsWith("sync period")
+            ? "OK period_tick=15000"
+            : "OK",
+      );
+    const conn = await Connection.fromPort(port);
+    await conn.syncMaster();
+    await conn.syncMaster(15_000);
+    await conn.syncStartAt(900);
+    await conn.syncStartAt(900, "loop", 3);
+    await conn.syncStartAt(0xffffffffffffffffn, "once", 7); // the repeat is not sent
+    await conn.syncPeriod();
+    await conn.syncSetPeriod(15_000);
+    expect(port.written.slice(1)).toEqual([
+      "sync master",
+      "sync master 15000",
+      "sync start_at 900",
+      "sync start_at 900 loop 3",
+      "sync start_at 18446744073709551615",
+      "sync period",
+      "sync period 15000",
+    ]);
+  });
+
+  it("sync start_at in the past is typed; bad arguments are refused locally", async () => {
+    const c = goldenCase("sync", "sync start_at: a time that has passed, or is closer than 1 ms");
+    const { conn, port } = await open(c.items);
+    await conn.syncMaster(150_000);
+    await conn.syncStart();
+    for (const past of [1, 7_500_000, 7_649_999]) {
+      await expectCode(conn.syncStartAt(past), ErrorCode.SyncStartPast);
+    }
+    expect(port.remainingRequests()).toBe(0);
+    const before = port.written.length;
+    for (const bad of [
+      () => conn.syncStartAt(1, "loop", 0),
+      () => conn.syncStartAt(1, "loop", 65536),
+      () => conn.syncStartAt(-1),
+      () => conn.syncStartAt(0x1_0000_0000_0000_0000n),
+      () => conn.syncMaster(-1),
+      () => conn.syncMaster(2 ** 32),
+      () => conn.syncSetPeriod(2 ** 32),
+    ]) {
+      await expectCode(bad(), ErrorCode.InvalidArgument);
+    }
+    expect(port.written).toHaveLength(before);
+  });
+
+  it("a dropped start names its reason", async () => {
+    const c = goldenCase(
+      "sync",
+      "sync status: a start whose pattern could not start at the arming is dropped",
+    );
+    const { conn, port } = await open(c.items);
+    const statuses = [];
+    for (let next = port.nextRequest(); next !== undefined; next = port.nextRequest()) {
+      if (next === "sync status") statuses.push(await conn.syncStatus());
+      else await conn.raw(next);
+    }
+    const last = statuses[statuses.length - 1];
+    expect(last?.start.state).toBe("dropped");
+    expect(last?.start).toHaveProperty("reason");
+    expect(port.remainingRequests()).toBe(0);
+  });
+
+  it("sync count is gone", () => {
+    expect(Connection.prototype).not.toHaveProperty("syncCount");
+    expect(Connection.prototype).toHaveProperty("syncStatus");
   });
 });
 
@@ -617,10 +786,28 @@ describe("raw", () => {
 });
 
 describe("R-H4: subscription ownership", () => {
-  const on = (): GoldenItem =>
-    request("events", "INPUT: events are not sent before subscribe on", "subscribe on");
-  const off = (): GoldenItem =>
-    request("events", "INPUT: events are not sent before subscribe on", "subscribe off");
+  // `subscribe on` / `subscribe off` as the firmware answers them; the `off`
+  // of an idle stream is preceded by its empty END block.
+  const IDLE = "stream_subscribe_off_while_idle_sends_an_empty_end_block";
+  const on = (): GoldenItem => request("stream", "stream_idle_sends_nothing", "subscribe on");
+  const off = (): GoldenItem => request("stream", IDLE, "subscribe off");
+  /** The `! TS` line of the first block of stream_event_leaves_with_the_timer: seq 0, pin 0 rises at tick 750. */
+  const BLOCK_LINE = (): string => {
+    const item = goldenCase("stream", "stream_event_leaves_with_the_timer").items.find(
+      (i) => i.kind === "event",
+    );
+    if (item?.kind !== "event") throw new Error("golden case changed");
+    return item.wire;
+  };
+  const BLOCK = {
+    type: "events",
+    seq: 0,
+    stall: false,
+    end: false,
+    lost: 0,
+    kind: "local",
+    events: [{ ticks: 750n, inputs: 1 }],
+  } as const;
 
   it("has no public subscribe(bool)", async () => {
     const { conn } = await open([]);
@@ -634,12 +821,9 @@ describe("R-H4: subscription ownership", () => {
     const stopA = await conn.subscribeEvents((e) => a.push(e));
     const stopB = await conn.subscribeEvents((e) => b.push(e));
     expect(port.written).toEqual(["version", "subscribe on"]); // second subscriber: no command
-    port.feed("! INPUT in=0x00000001 t=5", "! PATTERN_DONE loops=1");
+    port.feed(BLOCK_LINE(), "! PATTERN_DONE loops=1");
     expect(a).toEqual(b);
-    expect(a).toEqual([
-      { type: "input_change", inputs: 1, timestampUs: 5 },
-      { type: "pattern_done", loops: 1 },
-    ]);
+    expect(a).toEqual([BLOCK, { type: "pattern_done", loops: 1 }]);
     await stopA();
     expect(port.written).toEqual(["version", "subscribe on"]); // one subscriber left
     port.feed("! PATTERN_TIMEOUT loops=0");
@@ -658,32 +842,112 @@ describe("R-H4: subscription ownership", () => {
     expect(port.written).toEqual(["version", "subscribe on", "subscribe off"]);
   });
 
-  it("delivers the golden INPUT event stream to a subscriber", async () => {
-    const c = goldenCase("events", "INPUT: events are not sent before subscribe on");
+  it("delivers the golden `! TS` stream to a subscriber, and the END block ends it", async () => {
+    const c = goldenCase("stream", "stream_subscribe_off_sends_the_last_block_before_ok");
     const { conn, port } = await open(c.items);
     const seen: PushEvent[] = [];
+    // The listener is registered before `subscribe on` is answered: the block
+    // the transcript sends right behind the OK reaches it.
     const stop = await conn.subscribeEvents((e) => seen.push(e));
-    expect(seen).toEqual([{ type: "input_change", inputs: 0, timestampUs: 2 }]);
+    expect(seen).toEqual([]); // the block leaves with the timer, after the `~ in=`
     await stop();
     expect(port.remainingRequests()).toBe(0);
   });
 
+  it("a block is decoded: time, kind and loss count; END and no loss across a new subscription", async () => {
+    const c = goldenCase("stream", "stream_a_new_subscription_starts_at_seq_0");
+    const { conn, port } = await open(c.items);
+    const seen: PushEvent[] = [];
+    const listener = (e: PushEvent): void => {
+      seen.push(e);
+    };
+    const first = await conn.subscribeEvents(listener);
+    expect(seen.map((e) => e.type)).toEqual(["events"]);
+    expect(seen[0]).toMatchObject({ seq: 0, end: false, kind: "local" });
+    await first(); // `subscribe off`: the END block comes ahead of the OK, after the listener left
+    seen.length = 0;
+    const second = await conn.subscribeEvents(listener); // a new subscription numbers from 0 again
+    expect(seen.map((e) => e.type)).toEqual(["events"]);
+    expect(seen[0]).toMatchObject({ seq: 0 });
+    expect(second).toBeTypeOf("function");
+    expect(port.remainingRequests()).toBe(0); // the transcript ends with the second `subscribe on`
+  });
+
+  it("a gap in the block numbers is delivered as a loss ahead of the block that showed it", async () => {
+    const { conn, port } = await open([on(), off()]);
+    const seen: PushEvent[] = [];
+    await conn.subscribeEvents((e) => seen.push(e));
+    port.feed(BLOCK_LINE(), emptyTsLine(3));
+    expect(seen.map((e) => e.type)).toEqual(["events", "loss", "events"]);
+    expect(seen[1]).toEqual({ type: "loss", kind: "seq_gap", expected: 1, got: 3, missing: 2 });
+    expect(seen[2]).toMatchObject({ seq: 3 });
+  });
+
+  it("a repeated block is delivered without a loss", async () => {
+    const { conn, port } = await open([on(), off()]);
+    const seen: PushEvent[] = [];
+    await conn.subscribeEvents((e) => seen.push(e));
+    port.feed(BLOCK_LINE(), BLOCK_LINE());
+    expect(seen.map((e) => e.type)).toEqual(["events", "events"]);
+  });
+
+  it("a `! TS` line that does not decode is a loss, not a discarded line", async () => {
+    const { conn, port } = await open([on(), off()]);
+    const seen: PushEvent[] = [];
+    await conn.subscribeEvents((e) => seen.push(e));
+    port.feed("! TS ####");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ type: "loss", kind: "corrupt" });
+    expect((seen[0] as { reason: string }).reason).toContain("corrupt ! TS block");
+  });
+
+  it("a command is answered while the stream delivers", async () => {
+    const c = goldenCase("stream", "stream_event_leaves_with_the_timer");
+    const port = new FakePort();
+    port.onCommand = (cmd) => {
+      if (cmd === "version") port.feed("OK fw=0.1.3 proto=2");
+      else if (cmd === "subscribe on" || cmd === "subscribe off") port.feed("OK");
+      else if (cmd === "ts status") {
+        // A block arrives between the request and its response.
+        port.feed(BLOCK_LINE(), "OK armed=0 pending=0 overflow=0 maxused=0");
+      }
+    };
+    expect(c.title).toContain("stream_event");
+    const conn = await Connection.fromPort(port);
+    const seen: PushEvent[] = [];
+    await conn.subscribeEvents((e) => seen.push(e));
+    expect(await conn.tsStatus()).toEqual({ armed: false, pending: 0, overflow: false, maxused: 0 });
+    expect(seen).toEqual([BLOCK]);
+  });
+
+  it("an unconfirmed subscribe on leaves the numbering open: the next block is taken as it comes", async () => {
+    const port = new FakePort();
+    let answerOn = false;
+    port.onCommand = (cmd) => {
+      if (cmd === "version") port.feed("OK fw=0.1.3 proto=2");
+      else if (cmd === "subscribe on" && answerOn) port.feed("OK");
+      else if (cmd.startsWith("ping ")) port.feed(`OK pong=${cmd.slice(5)}`);
+      // The first `subscribe on` is not answered.
+    };
+    const conn = await Connection.fromPort(port);
+    conn.setTimeout(50);
+    await expectCode(conn.subscribeEvents(() => undefined), ErrorCode.Timeout);
+    answerOn = true;
+    const seen: PushEvent[] = [];
+    await conn.subscribeEvents((e) => seen.push(e));
+    port.feed(emptyTsLine(40));
+    expect(seen.map((e) => e.type)).toEqual(["events"]); // no loss for a device that kept its numbering
+  });
+
   it("a failed subscribe on is reported and not counted", async () => {
     const c = goldenCase("errors", "ERR NO_RESOURCE");
+    const mapItems = c.items.filter(
+      (i) => i.kind === "request" && (i.text.startsWith("map stage") || i.text === "map commit"),
+    );
     const subscribe = c.items.find((i) => i.kind === "request" && i.text === "subscribe on");
-    const mapSet = c.items.find((i) => i.kind === "request" && i.text.startsWith("map set"));
-    if (subscribe === undefined || mapSet === undefined) throw new Error("golden case changed");
-    const { conn, port } = await open([mapSet, subscribe, on(), off()]);
-    await conn.mapSet({
-      flags: 0,
-      direction: 0x0c7fffff,
-      pullUp: 0,
-      pullDown: 0,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0,
-    });
+    if (subscribe === undefined) throw new Error("golden case changed");
+    const { conn, port } = await open([...mapItems, subscribe, on(), off()]);
+    await goldenMap(conn, port);
     await expectCode(conn.subscribeEvents(() => undefined), ErrorCode.NoResource);
     const stop = await conn.subscribeEvents(() => undefined); // counted from 0 again: sends on
     await stop();
@@ -694,59 +958,65 @@ describe("R-H4: subscription ownership", () => {
     ]);
   });
 
-  it("the input-change listener count drives the subscription", async () => {
+  it("the events listener count drives the subscription", async () => {
     const { conn, port } = await open([on(), off()]);
     const seen: number[] = [];
-    const listener = (e: { inputs: number }): void => {
-      seen.push(e.inputs);
+    const listener = (block: { seq: number }): void => {
+      seen.push(block.seq);
     };
-    conn.on("input-change", listener);
+    conn.on("events", listener);
     await conn.subscriptionSettled();
     expect(port.written).toEqual(["version", "subscribe on"]);
-    port.feed("! INPUT in=0x00000003 t=1");
-    expect(seen).toEqual([3]);
-    conn.off("input-change", listener);
+    port.feed(BLOCK_LINE());
+    expect(seen).toEqual([0]);
+    conn.off("events", listener);
     await conn.subscriptionSettled();
     expect(port.written).toEqual(["version", "subscribe on", "subscribe off"]);
   });
 
+  it("the loss listener gets the losses and does not subscribe by itself", async () => {
+    const { conn, port } = await open([on(), off()]);
+    const losses: string[] = [];
+    conn.on("loss", (l) => losses.push(l.kind));
+    await conn.subscriptionSettled();
+    expect(port.written).toEqual(["version"]);
+    const listener = (): void => undefined;
+    conn.on("events", listener);
+    await conn.subscriptionSettled();
+    port.feed(BLOCK_LINE(), emptyTsLine(5), "! TS ####");
+    expect(losses).toEqual(["seq_gap", "corrupt"]);
+  });
+
   it("a failing background subscribe on is emitted as an error and the listener is dropped", async () => {
     const c = goldenCase("errors", "ERR NO_RESOURCE");
+    const mapItems = c.items.filter(
+      (i) => i.kind === "request" && (i.text.startsWith("map stage") || i.text === "map commit"),
+    );
     const subscribe = c.items.find((i) => i.kind === "request" && i.text === "subscribe on");
-    const mapSet = c.items.find((i) => i.kind === "request" && i.text.startsWith("map set"));
-    if (subscribe === undefined || mapSet === undefined) throw new Error("golden case changed");
-    const { conn, port } = await open([mapSet, subscribe, on(), off()]);
-    await conn.mapSet({
-      flags: 0,
-      direction: 0x0c7fffff,
-      pullUp: 0,
-      pullDown: 0,
-      outDefault: 0,
-      outPolarity: 0,
-      inPolarity: 0,
-      edge: 0,
-    });
+    if (subscribe === undefined) throw new Error("golden case changed");
+    const { conn, port } = await open([...mapItems, subscribe, on(), off()]);
+    await goldenMap(conn, port);
     const errors: SdkError[] = [];
     conn.on("error", (e) => errors.push(e));
     const listener = (): void => undefined;
-    conn.on("input-change", listener);
+    conn.on("events", listener);
     await conn.subscriptionSettled();
     expect(errors.map((e) => e.code)).toEqual([ErrorCode.NoResource]);
-    conn.off("input-change", listener); // already dropped: must not send subscribe off
+    conn.off("events", listener); // already dropped: must not send subscribe off
     await conn.subscriptionSettled();
     expect(port.written.filter((l) => l.startsWith("subscribe"))).toEqual(["subscribe on"]);
 
     // The failed listener was not counted, so the count is still 0: a later
     // listener sends `subscribe on` again (a count of -1 would never send it).
     const later = (): void => undefined;
-    conn.on("input-change", later);
+    conn.on("events", later);
     await conn.subscriptionSettled();
     expect(errors).toHaveLength(1);
     expect(port.written.filter((l) => l.startsWith("subscribe"))).toEqual([
       "subscribe on",
       "subscribe on",
     ]);
-    conn.off("input-change", later);
+    conn.off("events", later);
     await conn.subscriptionSettled();
     expect(port.written.filter((l) => l.startsWith("subscribe"))).toEqual([
       "subscribe on",
@@ -776,5 +1046,18 @@ describe("R-H4: subscription ownership", () => {
     await conn.subscribeEvents((e) => seen.push(e));
     port.feed("! SYNC_DONE status=ready devnum=1 ts=42", "! NEW_THING");
     expect(seen).toEqual([]);
+  });
+
+  it("a block of another version is dropped without a loss, a log line or a gap", async () => {
+    const port = new FakePort();
+    port.onCommand = (cmd) => port.feed(cmd === "version" ? "OK fw=0.1.3 proto=2" : "OK");
+    const conn = await Connection.fromPort(port);
+    const logged: string[] = [];
+    conn.logError = (m) => logged.push(m);
+    const seen: PushEvent[] = [];
+    await conn.subscribeEvents((e) => seen.push(e));
+    port.feed("! TS IAAAAAA=", BLOCK_LINE());
+    expect(seen).toEqual([BLOCK]);
+    expect(logged).toEqual([]);
   });
 });

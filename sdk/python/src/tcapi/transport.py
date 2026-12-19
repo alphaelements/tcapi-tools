@@ -119,6 +119,9 @@ class Transport:
         self._shutdown = threading.Event()
         self._disconnected = threading.Event()
         self._desynced = False
+        # Most continuation lines the next counted response may announce
+        # (``None``: no bound); set by ``command_counted(max_count=...)``.
+        self._count_limit: int | None = None
         # The block-number monitor, fed by the reader thread and restarted by
         # the caller at `subscribe on`.
         self._monitor = StreamMonitor()
@@ -169,7 +172,9 @@ class Transport:
             )
         return data
 
-    def command_counted(self, cmd: str) -> tuple[str, list[str]]:
+    def command_counted(
+        self, cmd: str, max_count: int | None = None
+    ) -> tuple[str, list[str]]:
         """Send a command whose response is ``OK count=N ...`` followed by
         exactly N continuation lines (``ts get``, ``help``). Returns the
         header data and the continuation lines (with their two leading
@@ -177,8 +182,18 @@ class Transport:
 
         Each continuation line gets its own ``self.timeout`` budget: large
         captures stream many lines and the USB CDC scheduler may pace them
-        slower than a single command-level timeout allows."""
-        data, lines = self._exchange(cmd)
+        slower than a single command-level timeout allows.
+
+        ``max_count`` is a tighter bound: a header announcing more lines is a
+        protocol violation (``ts get <max>`` answers at most ``max`` events),
+        refused before any line is waited for; the stream is then out of
+        step and resynchronises before the next command."""
+        with self._command_lock:
+            self._count_limit = max_count
+            try:
+                data, lines = self._exchange(cmd)
+            finally:
+                self._count_limit = None
         if lines is None:
             raise ParseError(
                 f"{cmd!r} was answered without a count= header, expected a "
@@ -251,6 +266,10 @@ class Transport:
         except ParseError:
             self._desynced = True
             raise
+        limit = self._count_limit
+        if limit is not None and count > limit:
+            self._desynced = True
+            raise ParseError(f"count={count} exceeds the {limit} line limit: {data}")
         lines: list[str] = []
         for _ in range(count):
             line = self._read_line()

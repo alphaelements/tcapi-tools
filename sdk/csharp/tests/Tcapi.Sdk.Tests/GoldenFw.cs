@@ -54,8 +54,9 @@ internal sealed class GoldenFw
     }
 
     /// <summary>Push every recorded event that precedes the next request
-    /// (skipping directives, which drive the simulated device). Returns the
-    /// event payloads that were pushed.</summary>
+    /// (skipping directives, which drive the simulated device: a known one is
+    /// skipped, an unknown one fails the replay of the case with its name).
+    /// Returns the event payloads that were pushed.</summary>
     public List<string> PumpEvents()
     {
         var fed = new List<string>();
@@ -66,6 +67,13 @@ internal sealed class GoldenFw
             {
                 Port.Feed("! " + step.Text);
                 fed.Add(step.Text);
+            }
+            else if (step.Kind == GoldenStepKind.Directive
+                && !GoldenCorpus.IsKnownDirective(step.Name))
+            {
+                Mismatches.Add(
+                    $"{_case}: golden line {step.Line}: directive \"~ {step.Name}\" is not "
+                        + "known to this harness; the case cannot be replayed");
             }
         }
 
@@ -107,6 +115,13 @@ internal sealed class GoldenFw
             return;
         }
 
-        Port.Feed(step.Response.ToArray());
+        Port.Feed(step.PreEvents.Select(e => "! " + e).Concat(step.Response).ToArray());
+        _lastPreEvents = step.PreEvents;
     }
+
+    private IReadOnlyList<string> _lastPreEvents = [];
+
+    /// <summary>The payloads of the push lines the last answered request sent ahead
+    /// of its response (the END block of a <c>subscribe off</c>).</summary>
+    public IReadOnlyList<string> LastPreEvents => _lastPreEvents;
 }

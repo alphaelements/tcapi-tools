@@ -66,8 +66,10 @@ internal sealed class WireEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
         typeof(WireEnumConverter<PatternMode>),
         typeof(WireEnumConverter<PatternState>),
         typeof(WireEnumConverter<EdgeMode>),
-        typeof(WireEnumConverter<SyncRole>),
-        typeof(WireEnumConverter<SyncState>),
+        typeof(WireEnumConverter<TimeKind>),
+        typeof(WireEnumConverter<SyncServo>),
+        typeof(WireEnumConverter<SyncStartState>),
+        typeof(WireEnumConverter<StartDropReason>),
     ])]
 [JsonSerializable(typeof(DeviceInfo))]
 [JsonSerializable(typeof(VersionInfo))]
@@ -78,21 +80,31 @@ internal sealed class WireEnumConverter<TEnum> : JsonStringEnumConverter<TEnum>
 [JsonSerializable(typeof(Pads))]
 [JsonSerializable(typeof(SafetyConfig))]
 [JsonSerializable(typeof(PinMap))]
+[JsonSerializable(typeof(MapView))]
 [JsonSerializable(typeof(PatternStep))]
 [JsonSerializable(typeof(PatternStatus))]
 [JsonSerializable(typeof(TsStatus))]
 [JsonSerializable(typeof(TimestampEvent))]
 [JsonSerializable(typeof(TimestampResult))]
-[JsonSerializable(typeof(SourceEvent))]
-[JsonSerializable(typeof(ReconcileGroup))]
-[JsonSerializable(typeof(PairStats))]
+[JsonSerializable(typeof(SyncStatus))]
+[JsonSerializable(typeof(SyncStart))]
+[JsonSerializable(typeof(InputEvent))]
+[JsonSerializable(typeof(EventBlock))]
+[JsonSerializable(typeof(SeqGapLoss))]
+[JsonSerializable(typeof(CorruptLoss))]
+[JsonSerializable(typeof(OverflowLoss))]
+[JsonSerializable(typeof(PatternDoneEvent))]
+[JsonSerializable(typeof(PatternTimeoutEvent))]
+[JsonSerializable(typeof(FailsafeEvent))]
 [JsonSerializable(typeof(FailsafeCause))]
 [JsonSerializable(typeof(ResetCause))]
 [JsonSerializable(typeof(PatternMode))]
 [JsonSerializable(typeof(PatternState))]
 [JsonSerializable(typeof(EdgeMode))]
-[JsonSerializable(typeof(SyncRole))]
-[JsonSerializable(typeof(SyncState))]
+[JsonSerializable(typeof(TimeKind))]
+[JsonSerializable(typeof(SyncServo))]
+[JsonSerializable(typeof(SyncStartState))]
+[JsonSerializable(typeof(StartDropReason))]
 internal sealed partial class WireJsonContext : JsonSerializerContext
 {
 }

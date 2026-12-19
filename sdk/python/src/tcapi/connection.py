@@ -409,7 +409,7 @@ class Connection:
         ring overwrote events since the last ``ts get``. While
         ``subscribe on`` is in effect the device answers ``ERR BUSY``."""
         command = protocol.ts_get_command(max_events)
-        data, lines = self._transport.command_counted(command)
+        data, lines = self._transport.command_counted(command, max_events)
         count, overflow = protocol.parse_ts_get_header(data)
         if count != len(lines):
             raise ParseError(

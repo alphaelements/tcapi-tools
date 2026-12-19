@@ -41,7 +41,14 @@ from tcapi.types import (
 )
 
 from .fake_port import FakePort
-from .golden import ReplayPort, Request, find_case, first_response, parse_file
+from .golden import (
+    ReplayPort,
+    Request,
+    empty_ts_line,
+    find_case,
+    first_response,
+    parse_file,
+)
 
 
 def replay(file: str, title_part: str, *, exact: bool = False):
@@ -512,6 +519,17 @@ class TestTimestamp:
                 conn.ts_get(bad)
         assert port.written == ["version"]
 
+    def test_ts_get_refuses_more_events_than_asked_for(self):
+        # NEGATIVE: a header that announces more than `max` is a protocol
+        # violation, whatever lines follow.
+        port = FakePort()
+        port.on_command = lambda cmd: port.feed(
+            "OK fw=0.1.3 proto=2" if cmd == "version" else "OK count=11 overflow=0"
+        )
+        conn = Connection.from_port(port)
+        with pytest.raises(tcapi.ParseError):
+            conn.ts_get(10)
+
     def test_ts_arm_mask_outside_dio_is_refused_locally(self):
         port = ReplayPort(None)
         conn = Connection.from_port(port)
@@ -890,11 +908,11 @@ class TestSubscriptions:
         )
         port.feed(*two)
         assert [sub.get(timeout=1).seq for _ in range(2)] == [0, 1]
-        # Block 0 again where block 2 is due: a hole (wrapped round the u16).
-        port.feed(two[0])
+        # Block 5 where block 2 is due: a hole of three blocks.
+        port.feed(empty_ts_line(5))
         loss = sub.get(timeout=1)
         assert isinstance(loss, tcapi.SeqGapLoss)
-        assert (loss.expected, loss.got, loss.missing) == (2, 0, 65534)
+        assert (loss.expected, loss.got, loss.missing) == (2, 5, 3)
         assert isinstance(sub.get(timeout=1), EventBlock)
 
     def test_an_undecodable_ts_line_is_a_loss(self):
