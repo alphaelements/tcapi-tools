@@ -1,18 +1,26 @@
 # Tcapi-DIO CDC Text Protocol Reference (proto=2)
 
-Self-contained reference for the v2 CDC text command protocol used to
+Self-contained reference for the CDC text command protocol used to
 communicate with Tcapi-DIO devices. It covers everything SDK developers need
-to implement a host-side driver.
+to implement a host-side driver for the main wire of the Tcapi-DIO firmware
+(timestamps in device ticks, `! TS` event blocks, the `sync status` family,
+the `map stage` / `map check` / `map commit` map sequence, function instances
+and the virtual bus).
 
 This document describes protocol version **2** only. There is no other
 version, no compatibility mode and no fallback: a host accepts `proto=2` and
-nothing else.
+nothing else. A firmware that speaks an older wire (a `caps` answer without
+`tick_hz`, a `map get` answer with `v=2`) is refused with an explicit error
+and never parsed leniently (section 2, "Opening the Port").
 
 The firmware is the source of truth. Every request/response example below is
 quoted from the golden transcripts in `protocol/golden/` (`*.txt`), which are
 replayed against the firmware and against every host implementation. When this
 document and a golden transcript disagree, the transcript wins and this
-document is wrong.
+document is wrong. The firmware specification is `docs/30-usb-protocol.md` in
+the `tcapi-dio` repository (section 11 is the text protocol); sections 13 to 16
+of that file are the normative description of the function-instance and
+virtual-bus commands that this reference lists in section 5 only.
 
 Notation used in examples (the golden notation):
 
@@ -38,7 +46,8 @@ mixes text and binary within one connection.
   - single line: `OK[ <key>=<value>...]` or `ERR <NAME>`
   - counted multi-line: a header containing `count=<N>` followed by exactly N
     continuation lines
-- Receive asynchronous push events: `! <EVENT> <key>=<value>...`
+- Receive asynchronous push events: `! <EVENT> <key>=<value>...`, or
+  `! TS <base64>` / `! BD <base64>` for the data-carrying events (section 7)
 
 ## 2. Connection
 
@@ -65,6 +74,13 @@ transfer). Any baud rate value will work. The host must:
 3. Send `version` and require `proto=2`. Any other value fails the connection
    with an explicit "unsupported protocol" error. This is the final check;
    the USB filter alone never proves a device is usable.
+
+   `proto` is the same on every wire revision, so a firmware that predates the
+   current wire is told apart by its answers: its `caps` answer has no
+   `tick_hz` and its `map get` answer starts `v=2`. A host parses every response with the exact key set
+   of this document: a missing key, an unknown key and a `map get` version
+   other than `v=3` are errors, so the old wire stops the host with an error
+   message and no value is ever shown from it.
 4. Set a read timeout (recommended: 1000 ms for commands, longer for
    event-driven operations).
 
@@ -175,46 +191,67 @@ Only the keys listed in this document are ever sent.
 |---|---|---|
 | Masks and bit values | `0x` + 8 lower-case hex digits | `0x0c7fffff` |
 | `map` flags | `0x` + 2 lower-case hex digits | `0x00` |
-| Feature bits | `0x` + 8 lower-case hex digits | `0x000000ff` |
-| Counts, quantities, times | unitless decimal; the unit is part of the key name (`ts_res_ns`, `tick_ns`, `t=` in microseconds) | `total=2` |
+| Feature bits | `0x` + 8 lower-case hex digits | `0x000001ff` |
+| Counts, quantities, times | unitless decimal; the unit is part of the key name (`tick_hz`, `period_tick`, `holdover_ms`) or, for `t=`, device ticks (section 8) | `total=2` |
 
 ### Counted multi-line responses
 
 A response whose header contains `count=<N>` is followed by **exactly N**
 continuation lines, each starting with two spaces. `count=` is reserved for
-this form: no single-line response uses it. A multi-line response without a
+this form (the one exception is `i2c scan`, a single line that reports the
+number of addresses found as `count=<n>`). A multi-line response without a
 `count=` header does not exist. With `count=0`, no continuation line follows.
 
-Three commands answer in this form: `ts get`, `excl get` and `help`.
+The counted commands are `ts get`, `excl get`, `help`, `map check`,
+`map commit`, `map usage`, `caps fn` and `shift read` (the last two are listed
+in section 5). The header of `ts get` and `shift read` carries further keys next
+to `count=`; the header of `caps fn` may end with `next=<n>`.
 
 ```
 > ts arm 0x1 both
 < OK
-> ts get 85
+> ts get 63
 < OK count=0 overflow=0
 > ping 5
 < OK pong=5
 ```
 
-`sync count` is **not** a counted response: it is the single line
-`OK clocks=<n>`.
+`sync status` is **not** a counted response: it is one line (section 4,
+"Multi-Device Clock Synchronization").
 
 ### Error Response
 
 ```
 ERR <NAME>
+ERR <NAME> <key>=<value>...
+ERR <NAME> <word>
+ERR <NAME> count=<N>
+  <key>=<value>...      (N continuation lines)
 ```
 
-The error names are listed in section 6. One error, `EXCLUSIVE`, carries
-data after its name as `key=value` tokens: `ERR EXCLUSIVE group=<i>
-mask=0x%08x`. A host takes the first token after `ERR` as the name and must
-accept (and may read) further `key=value` tokens; it never fails to parse
-such a line.
+The error names are listed in section 6. Four forms exist:
+
+- a bare name (`ERR BUSY`);
+- a name followed by `key=value` tokens that the error defines: `ERR EXCLUSIVE
+  group=<i> mask=0x%08x`, `ERR BUSY fn=<id>`, `ERR OWNED_BY_FN owner=fn.<id>`,
+  `ERR NAK at=<addr|addr_r|data<i>>`, `ERR BUS_STUCK lines=<sda|scl|sda_scl>`;
+- a name followed by one reason word: `ERR BAD_MAP <word>` for a staged map
+  that fails to parse or to validate (`version`, `syntax`, `section`, `pin`,
+  `key`, `value`, `kind`, `id`, `duplicate`, `too_many`, `pins`, `excl`);
+- a counted form for a check that finds several violations: `ERR BAD_MAP
+  count=<N>` (continuation lines `pin=<n> owner=<dio|fn.sig>`) and `ERR
+  NO_RESOURCE count=<N>` (continuation lines `fn=<name> resource=<..> need=<n>
+  have=<n> reason=<..>`).
+
+A host takes the first token after `ERR` as the name and must accept (and may
+read) what follows; it never fails to parse such a line.
 
 ### Push Events
 
 ```
 ! <EVENT> <key>=<value>...
+! TS <base64>
+! BD <base64>
 ```
 
 Events are sent asynchronously and never inside a response, including the
@@ -248,17 +285,23 @@ Response fields:
 
 ```
 > caps
-< OK dio=25 out=0 in=25 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x000000ff
+< OK dio=25 out=0 in=25 tick_hz=150000000 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x000001ff evbuf=16384 warp_max=1500000000
 ```
 
-Response fields:
+Response fields, in this order (a host requires exactly these keys):
 - `dio=<n>` -- number of DIO channels (always 25: ch0-ch24, see section 10)
 - `out=<n>` -- number of output channels in the active pin map
 - `in=<n>` -- number of input channels in the active pin map
-- `ts_res_ns=<n>` -- timestamp phase resolution in nanoseconds (40)
-- `tick_ns=<n>` -- pattern tick length in nanoseconds (200)
+- `tick_hz=<n>` -- the unit of every timestamp and of every sync time, in ticks
+  per second (150000000 by default). Nanoseconds are derived from it
+  (section 8); it is a parameter, never a constant
+- `pattern_tick_hz=<n>` -- the unit of the pattern step hold time, ticks per
+  second (5000000: one pattern tick is 200 ns). This is a different quantity
+  from `tick_hz`
 - `pattern=<n>` -- maximum number of pattern steps
 - `ring=<n>` -- timestamp ring buffer capacity (events)
+- `sync_period_min=<n>`, `sync_period_max=<n>` -- the range of the sync pulse
+  period that `sync master` and `sync period` accept, in `tick_hz` ticks
 - `feat=0x<hex>` -- feature bits:
   - bit 0 (`FEAT_SYNC = 0x1`) -- multi-device clock sync
   - bit 1 (`FEAT_RESET = 0x2`) -- reset commands
@@ -268,20 +311,35 @@ Response fields:
   - bit 5 (`FEAT_RSTINFO = 0x20`) -- `rstinfo`
   - bit 6 (`FEAT_USBSAFE = 0x40`) -- `usbsafe`
   - bit 7 (`FEAT_PADS = 0x80`) -- `pads`
+  - bit 8 (`FEAT_SYNC_START_AT = 0x100`) -- `sync start_at`
+- `evbuf=<n>` -- capacity of the event buffer behind the `! TS` stream (events)
+- `warp_max=<n>` -- the longest pattern duration, in `tick_hz` ticks, for which
+  the firmware guarantees alignment to the global time (`sync start_at`)
 
 A bit is set only when its feature is in the firmware. A host sends a command
 only when its bit is set (an older firmware answers `ERR UNKNOWN_CMD`). New
 features are added to `proto=2` and announced by a feature bit; `proto` changes
-only when the meaning of an existing command changes.
+only when the meaning of an existing command changes. A full firmware reports
+`feat=0x000001ff`.
 
-`out` and `in` follow the direction mask:
+`out` and `in` follow the direction mask. After a map is committed with GP0
+and GP1 as outputs:
 
 ```
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
-< OK
 > caps
-< OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x000000ff
+< OK dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x000001ff evbuf=16384 warp_max=1500000000
 ```
+
+#### `caps fn`
+
+`caps fn [<from>]` reports what each kind of function instance can do (kind
+version, signal names, usable pins, parameter ranges and units, safety state,
+time base). One answer holds as many kinds as fit one payload, so the answer is
+paged: `OK count=<rows> [next=<kind number>]` followed by the rows; the host
+repeats `caps fn <next>` until no `next=` is given. A `from` that is out of
+range is `ERR BAD_PARAM`. A host reads every page and keeps a row of a kind it
+does not know (it does not fail on it). Details: `20-pin-map.md` section 7.1 in
+the `tcapi-dio` repository.
 
 #### `info`
 
@@ -329,81 +387,173 @@ Echo a number. Hosts use it only to resynchronise (section 3).
 
 ### Pin Map
 
-The pin map is described by eight values (section 10 explains the bit
-convention and the validity rules). Masks are **physical GP bit positions**.
+The pin map has three layers (the device-side rules are `20-pin-map.md` in the
+`tcapi-dio` repository): the digital I/O pins (`[pins]`), the function
+instances (`[fn.<id>]`: PWM, servo, clock output, shift register, SPI, I2C,
+UART) and the target wiring. A map is applied in three steps: **`map stage`**
+sends a draft, **`map check`** validates it without changing anything, and
+**`map commit`** applies it all or nothing. The old
+single-command form that replaced the whole map in one line no longer exists:
+the device answers it with `ERR UNKNOWN_CMD`. Masks are **physical GP bit
+positions** (section 10 explains the bit convention and the validity rules).
 
 #### `map get`
 
 ```
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 ```
 
-Response fields: `v=2` followed by the eight map keys of the table below.
-Everything after `OK ` can be pasted back into `map set` and yields the same
-map (round trip).
+Response fields, in this order: `v=3` (the map version; any other value is an
+error for the host), `fn_count=<n>` (the number of function instances), and
+the eight digital I/O values of the table below. The answer is always one
+line. The pins an instance owns are 0 in every mask. The eight values are
+**display only**: they cannot be pasted back into any command. No command
+lists the instances (their names, kinds and pins): a host reads the state of
+an instance whose name it already knows with the commands of its kind (for
+example `servo state <id>`), and `map usage` gives the resources left per
+kind, not the contents of each instance.
 
-#### `map set [v=2] <key>=<value> ...`
-
-Set the pin map. **All eight keys are required**, in any order, each exactly
-once; a leading `v=2` is optional. Values are decimal or hex; zero padding is
-not needed.
-
-```
-> map set flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-< OK
-> map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-```
-
-| Key | Field | Constraint |
+| Key | Field | Meaning |
 |---|---|---|
-| `flags` | flags (u8) | reserved, all bits must be 0 |
-| `dir` | direction mask | subset of `VALID_DIO_MASK`; 1 = output |
-| `pu` | pull-up mask | subset of `VALID & ~dir`; `pu & pd == 0` |
-| `pd` | pull-down mask | subset of `VALID & ~dir` |
-| `def` | output default | subset of `dir` |
-| `opol` | output polarity (1 = inverted) | subset of `dir` |
-| `ipol` | input polarity (1 = inverted) | subset of `VALID & ~dir` |
-| `edge` | input-change event mask | subset of `VALID & ~dir` |
+| `flags` | flags (u8) | reserved, always 0 |
+| `dir` | direction mask | 1 = output |
+| `pu` | pull-up mask | inputs with a pull-up |
+| `pd` | pull-down mask | inputs with a pull-down |
+| `def` | output default | initial logical level of the outputs |
+| `opol` | output polarity | 1 = inverted |
+| `ipol` | input polarity | 1 = inverted |
+| `edge` | input-capture mask | inputs whose changes are captured (`! TS`, `ts arm`) |
 
-Errors:
-- `ERR BAD_MAP` -- a constraint above is violated (one transcript per rule):
-  ```
-  > map set flags=0x01 dir=0x00000000 pu=0x00000000 pd=0x00000000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x00000000
-  < ERR BAD_MAP
-  ```
-- `ERR BAD_PARAM` -- missing, duplicate or unknown key, `v=` other than 2, a
-  value that is not a number or does not fit in u32, no arguments, or any
-  other form (including a bare hex string and a single `dir=` key):
-  ```
-  > map set dir=0x00000003
-  < ERR BAD_PARAM
-  > map set v=3 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0
-  < ERR BAD_PARAM
-  ```
-- `ERR BUSY` -- a pattern is running.
+#### `map stage count=<N>` / `map stage row=<i> of=<N> data=<draft>`
 
-A failed `map set` changes nothing. A successful `map set` (and
-`map default`) returns the pattern engine to idle, erasing the loaded steps,
-and disarms the timestamp recorder.
+Send the draft map as `N` rows. The first command declares the number of rows;
+each row is a line of at most 256 bytes. `map stage` only fills the draft area:
+the pins, the pattern engine, the timestamp recorder and every running
+function instance are untouched.
 
 ```
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+> map stage count=1
 < OK
-> pattern add 0x1:5 0x0:10
-< OK total=2
+> map stage row=0 of=1 data=version=3;[pins];GP1=dir=in,pull=up,edge=false;GP0=dir=out,default=1,invert=1
+< OK
+```
+
+The `data=` value is a `;`-separated list of items. The first is `version=3`
+(anything else, or no version, is `ERR BAD_MAP version` at `map check` or
+`map commit`). Section headers `[pins]` and `[fn.<id>]` follow, each followed
+by its `key=value` items; the items are read as one list across row
+boundaries. A pin is one item `GP<n>=<attribute>[,<attribute>...]`:
+
+| Attribute | Values | Default (an unlisted pin is an input) |
+|---|---|---|
+| `dir` | `out`, `in` | `in` |
+| `def` (alias `default`) | `true`, `false` (`1`, `0`) | `false` (outputs only) |
+| `invert` | `true`, `false` (`1`, `0`) | `false` |
+| `pull` | `up`, `down`, `none` (inputs only) | `down` |
+| `edge` | `true`, `false` (inputs only) | `true` |
+
+Pins may be listed in any order. A function instance is a section such as
+`[fn.pwm0];kind=pwm;pin=GP7`; the keys of each kind are in the `tcapi-dio`
+documents (`20-pin-map.md` and the function chapters of `30-usb-protocol.md`).
+The `map.toml` file format that the host tools read is in
+[`config-files.md`](config-files.md); the tools convert it to these rows.
+
+A row count that does not match `count=` is found by `map check` and
+`map commit` (`ERR BAD_PARAM`).
+
+#### `map check`
+
+Validate the staged draft: pins, resources, pin combinations and safety. It
+changes no state.
+
+```
+> map check
+< OK count=0
+```
+
+A draft that does not pass is answered with `ERR BAD_MAP` (a pin conflict, or a
+reason word) or `ERR NO_RESOURCE` (not enough PIO or DMA resources), in the
+counted form with one continuation line per violation (section 3, "Error
+Response"):
+
+```
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   pin=7 owner=fn.pwm0
+```
+
+#### `map commit [force]`
+
+Apply the staged draft, all or nothing. A draft that does not pass the same
+checks changes nothing. The answer is a counted response with one line per
+function instance that the commit touches:
+
+```
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+```
+
+`state=` is `added`, `changed`, `unchanged` or `removed`. Digital I/O and the
+instances that do not change keep running. A commit that would change a running
+instance is refused with `ERR BUSY fn=<id>` unless `force` is given.
+
+```
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP1=dir=in,pull=up,edge=false;GP0=dir=out,default=1,invert=1
+< OK
+> map commit
+< OK count=0
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000001 pu=0x00000002 pd=0x0c7ffffc def=0x00000001 opol=0x00000001 ipol=0x00000000 edge=0x0c7ffffc
+```
+
+Failures (the map and the device state stay as they were):
+- `ERR BAD_MAP <word>` -- the draft is not valid; the word names the first
+  violation (`pins`: an output with a pull, `pin`: not a DIO pin, `key`: unknown
+  key, `version`, `excl`: an exclusive group would lose a pin, and the others of
+  section 3, "Error Response"):
+  ```
+  > map stage count=1
+  < OK
+  > map stage row=0 of=1 data=version=3;[pins];GP0=dir=out,pull=up
+  < OK
+  > map commit
+  < ERR BAD_MAP pins
+  ```
+- `ERR BUSY` -- a pattern is running, or a running instance would change
+  (`ERR BUSY fn=<id>`).
+- `ERR FAILSAFE` -- the failsafe latch is set (see "Safety").
+
+A successful `map commit` (and `map default`) returns the pattern engine to
+idle, erasing the loaded steps, and disarms the timestamp recorder. This holds
+also when the commit changes no instance.
+
+```
 > pattern status
 < OK state=loaded step=0 loops=0 total=2
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
-< OK
+> map commit
+< OK count=0
 > pattern status
 < OK state=idle step=0 loops=0 total=0
 ```
 
+(A full map was staged between the two `pattern status` lines.)
+
 #### `map save`
 
-Save the current RAM map to flash. It is applied again after every reset.
+Save the current RAM map, with its function instances, to flash. It is applied
+again after every reset.
 
 ```
 > map save
@@ -414,13 +564,34 @@ Errors: `ERR FLASH` (flash write failed).
 
 #### `map default`
 
-Reset the RAM map to the default map (section 10). The saved map in flash is
-untouched, so it returns after `reset`; run `map save` after `map default` to
-erase it. Refused with `ERR BUSY` while a pattern is running.
+Reset the RAM map to the default map (section 10; no function instance). The
+saved map in flash is untouched, so it returns after `reset`; run `map save`
+after `map default` to erase it. Refused with `ERR BUSY` while a pattern is
+running and with `ERR BUSY fn=<id>` while a function instance runs.
 
 ```
 > map default
 < OK
+```
+
+#### `map usage`
+
+How many more instances of each kind the current map accepts, and the buffer
+budget (in KB):
+
+```
+> map usage
+< OK count=10
+<   kind=spi left=3 buf_used=0 buf_total=192
+<   kind=i2c left=1 buf_used=0 buf_total=192
+<   kind=pwm left=8 buf_used=0 buf_total=192
+<   kind=servo left=8 buf_used=0 buf_total=192
+<   kind=clk left=3 buf_used=0 buf_total=192
+<   kind=clk_count left=3 buf_used=0 buf_total=192
+<   kind=shift_in left=2 buf_used=0 buf_total=192
+<   kind=shift_in_per left=1 buf_used=0 buf_total=192
+<   kind=shift_out left=2 buf_used=0 buf_total=192
+<   kind=uart left=1 buf_used=0 buf_total=192
 ```
 
 ### Digital I/O
@@ -462,7 +633,8 @@ Arguments:
 
 Errors: `ERR NO_RESOURCE` (no output pins configured; takes precedence),
 `ERR BAD_PARAM` (mask covers a pin that is not an output, or a bit that is not
-a DIO pin; malformed arguments).
+a DIO pin; malformed arguments), `ERR OWNED_BY_FN owner=fn.<id>` (the mask
+covers a pin that a function instance owns).
 
 ```
 > write 0x10 0x10
@@ -487,8 +659,9 @@ Response fields:
 
 #### `subscribe <on|off>`
 
-Enable or disable asynchronous input-change events (section 7). Repeating
-either form is accepted.
+Start or stop the push stream of input changes. While it is on, the device
+sends `! TS <base64>` event blocks (section 7). Repeating either form is
+accepted.
 
 ```
 > subscribe on
@@ -498,12 +671,34 @@ either form is accepted.
 ```
 
 Errors: `ERR NO_RESOURCE` (`on` with no input pins configured; `off` is
-always accepted), `ERR BAD_PARAM`.
+always accepted), `ERR BUSY` (`on` while the host has armed the recorder with
+`ts arm`), `ERR BAD_PARAM`.
+
+What is captured: the input pins of the map `edge` mask (outputs and the pins
+of function instances are never captured), both edges, logical levels. The
+stream owns the timestamp recorder while it is on: `ts arm`, `ts disarm` and
+`ts get` answer `ERR BUSY`; `ts status` keeps working:
+
+```
+> subscribe on
+< OK
+> ts arm 0x1 both
+< ERR BUSY
+> ts status
+< OK armed=1 pending=0 overflow=0 maxused=0
+> subscribe off
+< ! TS EgAAAAAAAAAA
+< OK
+```
+
+`subscribe off` sends the events that are still waiting as a last block with
+the `END` flag **before** its `OK` (an empty block when nothing waited, as
+above). `subscribe on` while it is on is `OK` and changes nothing. A reset or
+a DTR drop turns it off (a DTR drop sends no `END` block).
 
 Subscription is owned by the SDK, not by applications: it sends `subscribe on`
 when the first event subscriber attaches and `subscribe off` when the last one
 leaves. `subscribe` is rejected on the SDK's raw-command path.
-A reset or DTR drop turns it off.
 
 ### Pattern Playback
 
@@ -526,7 +721,9 @@ Step syntax: `<out_bits>:<hold_ticks>`, decimal or hex on both sides.
 - `out_bits` -- **logical** output levels (physical GP bits), a subset of the
   direction mask. `0` is valid (all low). The device XORs `opol` when driving
   the pins, exactly as for `write`.
-- `hold_ticks` -- u32, at least 1. One tick is 200 ns (`caps.tick_ns`).
+- `hold_ticks` -- u32, at least 1. One tick is `1 / pattern_tick_hz` of a
+  second (`caps`; 200 ns at the default 5000000 Hz). This is not the
+  timestamp tick (`tick_hz`).
 
 Rules:
 - Each call is **atomic**: either all its steps are appended or none.
@@ -547,7 +744,8 @@ Rules:
 ```
 
 Errors: `ERR BAD_PARAM` (step on a non-output pin, `hold_ticks` 0 or beyond u32,
-malformed step, no steps), `ERR BUSY`, `ERR TOO_LONG`.
+malformed step, no steps), `ERR BUSY`, `ERR TOO_LONG`, `ERR EXCLUSIVE` (see
+"Safety").
 
 #### `pattern run once [<repeat>]` / `pattern run loop <repeat>`
 
@@ -620,9 +818,14 @@ Response fields:
 
 One step takes `hold_ticks x 200 ns + 133 ns` (the PIO needs two extra
 instructions per step). Three one-tick steps therefore last 999 ns, and a
-single 1000-tick step 200133 ns. Hosts convert nanoseconds to ticks only when
-the value is a multiple of 200 ns, and report an error otherwise: they never
-round.
+single 1000-tick step 200133 ns (at the default `pattern_tick_hz`). Hosts
+convert nanoseconds to ticks only when the value is a multiple of the tick
+length, and report an error otherwise: they never round.
+
+A pattern that is started at a global time with `sync start_at` keeps its
+step lengths in the master's time: the device converts them to its own clock
+at each start. The `hold_ticks` and `pattern_tick_hz` the host sees do not
+change.
 
 Completion is reported once with `! PATTERN_DONE` (section 7). A run that does
 not finish within the firmware's safety budget (about twice the nominal
@@ -635,7 +838,7 @@ duration plus 100 ms) is forced to a safe state and reported with
 
 Reboot the device. It returns `OK`, then USB **re-enumerates**: the host must
 close the port and rediscover the device. RAM state returns to defaults (default
-map, idle pattern engine, timestamp disarmed, sync idle, `subscribe` off, and
+map, idle pattern engine, timestamp disarmed, sync unsynced, `subscribe` off, and
 all safety state: watchdog off, failsafe cleared, no exclusive group,
 `usbsafe` off); flash state (saved map, device number) survives. The outputs
 are set to their defaults before `OK` is sent, and the device restarts with the
@@ -664,7 +867,9 @@ and reappears as a USB drive; no further request reaches the firmware.
 
 Timestamps record edges of input pins into a ring of `caps.ring` events. The
 recorded `in=` value is the **logical** level (input polarity applied) of the
-armed pins; every other bit is 0. Rising and falling are logical edges.
+armed pins; every other bit is 0. Rising and falling are logical edges. Every
+event carries a 64-bit time in device ticks and the kind of that time
+(section 8).
 
 #### `ts arm <mask> <rising|falling|both>`
 
@@ -672,16 +877,17 @@ armed pins; every other bit is 0. Rising and falling are logical edges.
 > ts arm 0x1 rising
 < OK
 > ts status
-< OK armed=1 pending=0 overflow=0
+< OK armed=1 pending=0 overflow=0 maxused=0
 ```
 
 Arguments:
 - `<mask>` -- input pins to monitor (u32, non-zero, subset of the input pins)
 - `<mode>` -- `rising`, `falling` or `both`
 
-Errors: `ERR BUSY` (already armed; the first arm stays), `ERR NO_RESOURCE` (no
-input pins), `ERR BAD_PARAM` (empty mask, mask outside the DIO pins or on an
-output pin, bad mode, missing or extra argument).
+Errors: `ERR BUSY` (already armed, the first arm stays; or `subscribe on` is
+active), `ERR NO_RESOURCE` (no input pins), `ERR BAD_PARAM` (empty mask, mask
+outside the DIO pins or on an output pin, bad mode, missing or extra
+argument).
 
 ```
 > ts arm 0x0 rising
@@ -693,123 +899,240 @@ output pin, bad mode, missing or extra argument).
 #### `ts get <max>`
 
 Retrieve captured events (oldest first, removed from the ring). Counted
-multi-line response.
+multi-line response. In this transcript of the simulator, GP0 rises twice
+after the `ts arm` (1000 us and 1500 us after the start of the simulated
+clock):
 
 ```
-> ts arm 0x1 both
-< OK
-> ts get 1
-< OK count=1 overflow=0
-<   in=0x00000001 c=1 p=0 s=0
+> ts get 10
+< OK count=2 overflow=0
+<   in=0x00000001 t=150000 k=0
+<   in=0x00000001 t=225000 k=0
 ```
 
-Arguments: `<max>` -- 1 to 85. A single response is limited by the line buffer,
-so draining a full ring takes several calls. Other values are `ERR BAD_PARAM`.
+Arguments: `<max>` -- 1 to 63. 63 events of 16 bytes fill one response, so
+draining a full ring takes several calls. Any other value is `ERR BAD_PARAM`
+(also `-1` and numbers above 65535).
 
 ```
 > ts get 0
 < ERR BAD_PARAM
-> ts get 86
+> ts get 64
 < ERR BAD_PARAM
 ```
 
 Response:
-- Header: `OK count=<n> overflow=<0|1>`. `overflow=1` means the ring overwrote
-  its oldest events since the last `ts get`; the flag is reported once and
-  then cleared. An exactly full ring is not an overflow.
-- N continuation lines `  in=0x<hex> c=<u32> p=<0-24> s=<0|1>`:
+- Header: `OK count=<n> overflow=<0|1>`. `overflow=1` means events were lost
+  since the last `ts get` because the ring was full; the flag is reported once
+  and then cleared. An exactly full ring is not an overflow. A full ring keeps
+  the events it holds and drops the newest ones.
+- N continuation lines `  in=0x<hex> t=<u64> k=<0-2>`:
   - `in=` -- logical levels of the armed pins at the edge
-  - `c=` -- raw count (section 8)
-  - `p=` -- raw phase, 0-24 steps of `ts_res_ns`
-  - `s=` -- 1 when the sync clock was running at the edge, 0 for the
-    free-running timer
+  - `t=` -- the time of the edge, a 64-bit count of device ticks
+    (`caps.tick_hz` per second; section 8)
+  - `k=` -- the kind of that time: 0 local, 1 global, 2 holdover
 
 With `count=0` no continuation line follows. The host reads exactly N lines.
 
-Errors: `ERR NOT_ARMED`.
+Errors: `ERR NOT_ARMED`, `ERR BUSY` (`subscribe on` is active).
 
 #### `ts status`
 
 ```
 > ts status
-< OK armed=0 pending=0 overflow=0
+< OK armed=0 pending=0 overflow=0 maxused=0
 ```
 
 Response fields: `armed=<0|1>`, `pending=<n>` (events in the ring),
-`overflow=<0|1>`. `ts status` does not clear the overflow flag; the next
-`ts get` reports it and clears it.
+`overflow=<0|1>`, `maxused=<n>` (the largest number of events the ring has
+held since the restart, for sizing). `ts status` does not clear the overflow
+flag; the next `ts get` reports it and clears it. It works while `subscribe on`
+is active.
 
 ```
 > ts status
-< OK armed=1 pending=256 overflow=1
+< OK armed=1 pending=16384 overflow=1 maxused=16384
 > ts get 5
 < OK count=5 overflow=1
-<   in=0x00000000 c=20 p=0 s=0
-<   in=0x00000001 c=30 p=0 s=0
-<   in=0x00000000 c=40 p=0 s=0
-<   in=0x00000001 c=50 p=0 s=0
-<   in=0x00000000 c=60 p=0 s=0
 > ts status
-< OK armed=1 pending=251 overflow=0
+< OK armed=1 pending=16379 overflow=0 maxused=16384
 ```
 
 #### `ts disarm`
 
-Disarm and discard buffered events. A no-op when not armed.
+Disarm and discard buffered events and the overflow flag. A no-op when not
+armed.
 
 ```
 > ts disarm
 < OK
 ```
 
+#### `xfer diag`
+
+Counters of the event stream since the restart:
+
+```
+> xfer diag
+< OK maxcycle_us=0 maxused=1 lost=7 stalls=1 blocks=2
+```
+
+`maxcycle_us` is the longest firmware main-loop cycle, `maxused` the peak use
+of the event buffer, `lost` the events that were lost and counted, `stalls`
+the losses that could not be counted, `blocks` the blocks sent.
+
 ### Multi-Device Clock Synchronization
 
-The sync subsystem lets several Tcapi-DIO devices share a clock over GP28,
-giving zero-drift cross-device timestamps. State machine:
+Several Tcapi-DIO devices share a time base over GP28. One device is the
+master and sends a train of sync pulses; every device, the master included,
+latches the arrival time of each pulse in its own ticks, and an estimator
+inside the firmware computes the offset and the frequency difference to the
+master's time. From then on the device reports its timestamps and accepts
+start times in the **global time** (section 8). The host does no correction.
+Section 12 describes the procedure and the pulse; this section is the command
+reference.
+
+The sync state of a device is one of:
+
+| State | Meaning |
+|---|---|
+| `unsynced` | no sync in use; events carry local time (`k=0`) |
+| `acquiring` | pulses are being collected, the estimate has not converged |
+| `locked` | the estimate holds; events carry global time (`k=1`) |
+| `holdover` | the pulses stopped; the last estimate is used (`k=2`) for a guaranteed time |
+
+The command layer adds the master's own steps (prepared, sending, stopped).
+Every transition that is not listed is refused with `ERR SYNC_STATE`:
 
 ```
-idle --sync arm--> slave-armed --sync edge--> clocking (slave)
-idle --sync master--> master-armed --sync start--> clocking (master) --sync stop--> idle
-sync disarm: any state -> idle (always OK)
+unsynced --sync arm--> acquiring (slave)
+unsynced --sync master [<period_tick>]--> master prepared (GP28 is an output, low)
+master prepared --sync start--> sending (the master hears its own pulses and locks on them)
+master prepared | sending --sync stop--> stopped (a new cycle needs sync disarm)
+any state --sync disarm--> unsynced (always OK)
 ```
-
-Every other transition is refused with `ERR SYNC_STATE`.
 
 ```
 > sync arm
 < OK
 > sync arm
+< ERR SYNC_STATE
+> sync master 150000
 < ERR SYNC_STATE
 > sync disarm
 < OK
 ```
 
-- `sync arm` -- prepare as a slave (GP28 = input, wait for the sync pulse). A
-  slave that sees no sync edge for 5 seconds silently returns to idle.
-- `sync master` -- prepare as the master (GP28 = output).
-- `sync start` -- master only, from master-armed: output the sync pulse and a
-  1 MHz clock. All devices reset their counter at the sync edge.
-- `sync stop` -- master only, from clocking: stop the clock and go idle. A
-  slave leaves clocking with `sync disarm`.
-- `sync disarm` -- return to idle from any state; always `OK`.
-- `sync count` -- read the clock count; valid only while clocking.
+- `sync arm` -- prepare as a slave (GP28 = input, collect sync pulses).
+- `sync master [<period_tick>]` -- prepare as the master (GP28 = output, low).
+  `period_tick` is the pulse period in `caps.tick_hz` ticks; without it the
+  default 150000 ticks (1 ms at 150 MHz) is used. A period outside
+  `caps.sync_period_min` .. `caps.sync_period_max` is `ERR BAD_PARAM`, checked
+  before the state. The master expects the period it sends.
+- `sync start` -- master only, from prepared: start sending pulses. This
+  starts a new generation of the estimate.
+- `sync stop` -- master only, from prepared or sending: stop sending. The
+  master's own estimate is kept and then runs out through `holdover` like a
+  slave's; `sync disarm` returns it to `unsynced`.
+- `sync disarm` -- return to `unsynced` from any state; always `OK`.
+- `sync period [<ticks>]` -- without argument, read the period the device
+  expects; with one, set it, only while `unsynced` (`ERR SYNC_STATE`
+  otherwise). A slave expects the default period, so a slave must be given the
+  master's period before `sync arm` whenever the master does not use the
+  default. Out of range is `ERR BAD_PARAM`, checked before the state.
 
 ```
-> sync master
+> sync period
+< OK period_tick=150000
+> sync period 15000
+< OK period_tick=15000
+> sync period 999
+< ERR BAD_PARAM
+```
+
+A slave whose expected period does not match the pulses stays in `acquiring`
+without an error: compare `seen_tick` (the interval that arrives) with
+`period_tick` (the interval that is expected) in `sync status`. The firmware
+does not reject or warn about an expected period that is an integer fraction
+of the master's; making both periods equal is the user's responsibility.
+
+#### `sync status`
+
+Valid in every state; never an error.
+
+```
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+```
+
+Response fields:
+- `state=<unsynced|acquiring|locked|holdover>`
+- `gen=<n>` -- generation of the estimate: it counts the starts of an estimate
+  (`sync arm`, `sync start`, and a restart of the master's marker series seen
+  by a slave) and is kept by `sync disarm`. A host compares it to learn that
+  the time base restarted
+- `freq_ppm=<+-d.dddd>` -- global time advance over local time advance, minus
+  one, in ppm: a device whose clock runs 100 ppm fast reads about -100
+- `residual_tick=<+-n>` -- the prediction error of the latest pulse, in ticks
+- `holdover_ms=<n>` -- time since the last adopted pulse while `holdover`, else 0
+- `period_tick=<n>` -- the pulse period this device expects
+- `seen_tick=<n>` -- the interval of the latest two valid pulses (0 until two
+  arrived)
+- `start=<idle|scheduled|armed|started|dropped>` -- what became of the latest
+  `sync start_at` (below)
+- `start_reason=<not_locked|past|too_far|pattern_refused|engine_refused|lock_lost|early_fire>`
+  -- only with `start=dropped`
+
+The estimate locks after at least 32 pulses that fit the grid (33 ms at the
+default period) and goes to `holdover` when 4 periods pass without a pulse.
+The held estimate is guaranteed for about 222 ms after the last pulse; then
+the device is `unsynced` again and its events are local time (`k=0`).
+
+```
+> sync master 150000
 < OK
 > sync start
 < OK
-> sync count
-< OK clocks=0
-> sync stop
-< OK
-> sync count
-< ERR SYNC_STATE
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
 ```
 
-Response of `sync count`: `OK clocks=<u64>` -- sync clock edges (microseconds)
-since the sync edge, identical on every device on the bus. This is a single
-line, not a counted response.
+(After about 33 ms of pulses the same command answers `state=locked`.)
+
+#### `sync start_at <time> [once [<repeat>]|loop <repeat>]`
+
+Start the loaded pattern at a global time (`feat` bit 8). `<time>` is a u64
+in `tick_hz` ticks of the global time; the optional mode is the same as
+`pattern run` (`once` is the default).
+
+```
+> sync start_at 9000000
+< OK
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=scheduled
+```
+
+The command answers `OK` when it accepts the start. What becomes of it
+afterwards is read in `sync status`: `scheduled`, then `armed` (the start is
+loaded into the hardware and waits for the pulse that carries the time), then
+`started`; or `dropped` with a `start_reason`. A cancelled start is `idle`
+again. While a start waits, `pattern status` is `loaded`, and `pattern run`,
+`pattern add`, `write` and `map commit` answer `ERR BUSY`; `pattern stop`
+cancels the start; a second `sync start_at` replaces it; `sync disarm`, the
+failsafe and a loss of the lock cancel it.
+
+Errors, in the order checked: `ERR BAD_PARAM` (malformed arguments: no time,
+a mode other than `once` or `loop`, a repeat above 65535), `ERR SYNC_STATE`
+(not `locked`; `holdover` is refused too), `ERR SYNC_START_PAST` (the time, or
+the pulse that carries it, is in the past or less than 1 ms ahead) or
+`ERR BAD_PARAM` (a time too far away for the hardware to count pulses to), then
+the errors of `pattern run` (`ERR BAD_PARAM` when no pattern is loaded,
+`ERR BUSY`, `ERR FAILSAFE`, `ERR EXCLUSIVE`).
+
+```
+> sync start_at 1
+< ERR SYNC_START_PAST
+```
 
 `reset` drops the sync state.
 
@@ -827,6 +1150,13 @@ restart, and it is what a watchdog trip, a USB loss (with `usbsafe`) and
 `outputs reset` produce. There is no separate "off polarity": a pin that must be
 OFF in the safe state has its `def` on the OFF side. A pin whose `def` is ON
 is ON in the safe state.
+
+The same trips also put every function instance (clock output, PWM, servo,
+shift-register output) in its own safety state, which is `stop_low` for every
+kind today (output stopped and low; a shift register's output-enable signal is
+disabled). The pins an instance owns are not part of
+the `def` rule: `outputs reset` leaves them where the instance has them, and
+`write` to such a pin is `ERR OWNED_BY_FN`.
 
 The transcripts of this section are in `protocol/golden/safety.txt`.
 
@@ -898,7 +1228,7 @@ A trip sets the **latch** (`failsafe=1`). It stays set until `failsafe clear`;
 the device never clears it by itself. The watchdog setting is kept.
 
 While the latch is set the device answers `ERR FAILSAFE` to: a `write` that puts
-any target pin at a value other than its `def`, `pattern run`, `map set` and
+any target pin at a value other than its `def`, `pattern run`, `map commit` and
 `map default`. It accepts everything else, in particular a `write` that only
 writes `def` values, `outputs reset`, `pattern add`, `state`, `safety`, `ping`
 and `failsafe clear`.
@@ -984,13 +1314,14 @@ if two or more pins of a group would be ON, the whole instruction is refused,
 with `ERR EXCLUSIVE group=<i> mask=0x%08x` (the first violating group), and
 nothing changes. Switching one pin OFF and another ON in a single `write` is
 therefore allowed. This applies to `write`, to every step of `pattern add` (one
-violating step adds none), and to `map set` (its `def`). A map whose `def`
+violating step adds none), and to `map commit` (its `def`). A map whose `def`
 would put two pins of a group ON is refused at definition time, because the safe
 state and `outputs reset` are applied without a check.
 
 `map default` is `ERR BAD_MAP` while groups exist (the default map has no output
-pins); `map set` is `ERR BAD_MAP` if a group has a pin that is not an output in
-the new `dir`. Send `excl clear` first.
+pins); `map commit` is `ERR BAD_MAP excl` if a group has a pin that is not an
+output in the new map. A pin of a group cannot be given to a function instance
+either. Send `excl clear` first.
 
 #### `usbsafe on|off`
 
@@ -1051,20 +1382,21 @@ device sends without a request. Nothing else is ever sent unasked.
 
 | Setting | Set by | Stored in flash | After every restart | Unsolicited line |
 |---|---|---|---|---|
-| Pin map (`dir` `pu` `pd` `def` `opol` `ipol` `edge`) | `map set` changes RAM only; **`map save` writes flash**; `map default` resets RAM only | Only what `map save` stored | The saved map, or the default map (all inputs, pull-down) if none or if it is invalid | None |
+| Pin map (digital I/O `dir` `pu` `pd` `def` `opol` `ipol` `edge`, and the function instances) | `map stage` + `map commit` change RAM only; **`map save` writes flash**; `map default` resets RAM only | Only what `map save` stored | The saved map, or the default map (all inputs, pull-down, no function instance) if none or if it is invalid | None |
 | Device number | **`devnum <n>` writes flash at once** | Yes | The saved number, or 255 (unassigned) | None |
 | Output levels (`write`, pattern, `outputs reset`) | `write`, `pattern ...` | No | Every output pin at its `def` of the saved map | `! PATTERN_DONE` or `! PATTERN_TIMEOUT` when a pattern run ends (always, `subscribe` is not needed) |
-| `subscribe` | `subscribe on\|off` | No | Off | `! INPUT` while on, for input pins in `edge` only; nothing for output pins |
+| `subscribe` | `subscribe on\|off` | No | Off | `! TS` blocks while on, for input pins in `edge` only; nothing for output pins (section 7) |
 | Pattern | `pattern add\|run\|stop\|reset` | No | Idle, no steps | See output levels |
 | Timestamp | `ts arm\|disarm` | No | Disarmed, ring empty | None (read with `ts get`) |
-| Multi-device sync | `sync ...` | No | Idle | None |
+| Multi-device sync | `sync ...` | No | Unsynced | None |
+| Function instances (PWM, servo, clock, shift register, buses) | `map commit`, then their own commands | The map part only (`map save`) | Configured and stopped, except an instance that the saved map marks `autostart` | `! SERVO_DONE`, `! CLK_DONE`, `! SHIFT_CHANGE`, `! SEQ_DONE`, `! BURST_DONE`, `! UART_RX`, `! UART_TX_DONE`, `! BD` (section 7) |
 | Watchdog | `wdog <ms>` | No | Disabled | `! FAILSAFE cause=wdog` when it trips |
 | Failsafe latch and `cause` | A trip; `failsafe clear` | No | Released | `! FAILSAFE` once per trip |
 | Exclusive groups | `excl set\|clear` | No | None | None (`ERR EXCLUSIVE` answers the offending command) |
 | `usbsafe` | `usbsafe on\|off` | No | Off | `cause=usb` is latched when the link is lost, so the event cannot be delivered; read `safety` after reconnecting |
 
 **Commands that write flash.** Exactly two: `map save` and `devnum <n>`. Every other
-command, including `map set`, `map default`, `write`, `reset`, `bootsel` and the
+command, including `map commit`, `map default`, `write`, `reset`, `bootsel` and the
 safety commands, leaves flash alone. Each write erases and programs one flash sector
 while the device processes no commands, and flash endurance is finite: do not call
 them periodically. **Bench measurement (2026-11-07, one device, 100 writes each): `map save` 34.5-37.8 ms, `devnum` 34.2-39.0 ms, median 35.5 ms.** That is the time the device is busy; it is a typical value, not a guaranteed maximum (erase time varies with the flash part, temperature and wear).
@@ -1117,23 +1449,27 @@ validation (`BAD_PARAM`, `BAD_MAP`); (3) state (`NO_RESOURCE`, `BUSY`, `NOT_RUNN
 ### `help`
 
 Counted multi-line response, one line per command family. Text mode only.
+The answer lists the commands of the digital I/O, map, timestamp, sync and
+safety families; it does not list every function-instance and bus command of
+section 5, which are all valid commands.
 
 ```
 > help
-< OK count=24
+< OK count=25
 <   version                                  Get firmware version
 <   caps                                     Get device capabilities
 <   info                                     Get device UID and number
 <   devnum <n>                               Set device number (0-254, 255=clear)
 <   ping <u32>                               Echo a number
-<   map get|set|save|default                 Pin map operations
+<   map get|save|default|stage|check|commit|usage  Pin map operations
 <   read                                     Read all inputs
 <   write <val> <mask>                       Set outputs
 <   state                                    Get inputs and outputs
 <   pattern add|run|stop|reset|status        Output pattern operations
 <   ts arm|disarm|get|status                 Timestamp operations
 <   subscribe on|off                         Input change events
-<   sync arm|master|start|stop|disarm|count  Multi-device clock sync
+<   sync arm|master|start|stop|disarm        Multi-device time sync
+<   sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time
 <   wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)
 <   safety                                   Get the safety state
 <   failsafe clear                           Release the failsafe latch
@@ -1149,16 +1485,24 @@ Counted multi-line response, one line per command family. Text mode only.
 
 ## 5. Complete Command Summary
 
+Digital I/O, map, pattern, timestamp, sync, safety and device commands. A
+command in the second table is CDC only and acts on a function instance named
+by `<id>`; `<id>` is the instance name in the map (`[fn.<id>]`).
+
 | Command | Arguments | Success response |
 |---|---|---|
 | `version` | -- | `OK fw=<maj>.<min>.<patch> proto=2` |
-| `caps` | -- | `OK dio=25 out=<n> in=<n> ts_res_ns=40 tick_ns=200 pattern=<max_steps> ring=<n> feat=0x%08x` |
+| `caps` | -- | `OK dio=25 out=<n> in=<n> tick_hz=<n> pattern_tick_hz=<n> pattern=<max_steps> ring=<n> sync_period_min=<n> sync_period_max=<n> feat=0x%08x evbuf=<n> warp_max=<n>` |
+| `caps fn [<from>]` | -- / kind number | `OK count=<rows> [next=<n>]` + rows (per kind: capabilities) |
 | `info` | -- | `OK uid=<16 hex> devnum=<0-255>` |
 | `devnum <n>` | 0-254, 255 = clear | `OK` |
 | `ping <u32>` | u32 | `OK pong=<u32>` |
-| `map get` | -- | `OK v=2 flags=0x%02x dir=0x%08x pu=0x%08x pd=0x%08x def=0x%08x opol=0x%08x ipol=0x%08x edge=0x%08x` |
-| `map set [v=2] <k=v ...>` | all 8 keys | `OK` |
+| `map get` | -- | `OK v=3 fn_count=<n> flags=0x%02x dir=0x%08x pu=0x%08x pd=0x%08x def=0x%08x opol=0x%08x ipol=0x%08x edge=0x%08x` |
+| `map stage count=<N>` / `map stage row=<i> of=<N> data=<draft>` | draft rows of at most 256 bytes | `OK` |
+| `map check` | -- | `OK count=0`, or `ERR BAD_MAP` / `ERR NO_RESOURCE` (counted) |
+| `map commit [force]` | -- | `OK count=<N>` + N lines `  fn=<id> state=<added\|changed\|unchanged\|removed>` |
 | `map save` / `map default` | -- | `OK` |
+| `map usage` | -- | `OK count=<N>` + N lines `  kind=<kind> left=<n> buf_used=<n> buf_total=<n>` |
 | `read` | -- | `OK in=0x%08x` |
 | `write <val> <mask>` | u32 u32 | `OK` |
 | `state` | -- | `OK in=0x%08x out=0x%08x` |
@@ -1168,11 +1512,16 @@ Counted multi-line response, one line per command family. Text mode only.
 | `pattern status` | -- | `OK state=<idle\|loaded\|running\|done> step=<n> loops=<n> total=<n>` |
 | `ts arm <mask> <rising\|falling\|both>` | u32 | `OK` |
 | `ts disarm` | -- | `OK` |
-| `ts get <max>` | 1-85 | `OK count=<N> overflow=<0\|1>` + N lines `  in=0x%08x c=<u32> p=<0-24> s=<0\|1>` |
-| `ts status` | -- | `OK armed=<0\|1> pending=<n> overflow=<0\|1>` |
-| `subscribe on\|off` | -- | `OK` |
-| `sync arm\|master\|start\|stop\|disarm` | -- | `OK` |
-| `sync count` | -- | `OK clocks=<u64>` |
+| `ts get <max>` | 1-63 | `OK count=<N> overflow=<0\|1>` + N lines `  in=0x%08x t=<u64> k=<0-2>` |
+| `ts status` | -- | `OK armed=<0\|1> pending=<n> overflow=<0\|1> maxused=<n>` |
+| `subscribe on\|off` | -- | `OK` (a `! TS` stream while on) |
+| `xfer diag` | -- | `OK maxcycle_us=<n> maxused=<n> lost=<n> stalls=<n> blocks=<n>` |
+| `sync arm` / `sync disarm` | -- | `OK` |
+| `sync master [<period_tick>]` | u32, optional | `OK` |
+| `sync start` / `sync stop` | -- | `OK` |
+| `sync status` | -- | `OK state=<unsynced\|acquiring\|locked\|holdover> gen=<n> freq_ppm=<+-d.dddd> residual_tick=<+-n> holdover_ms=<n> period_tick=<n> seen_tick=<n> start=<idle\|scheduled\|armed\|started\|dropped> [start_reason=<..>]` |
+| `sync period [<ticks>]` | none (read) / u32 (set, unsynced only) | `OK period_tick=<n>` |
+| `sync start_at <time> [once [<repeat>]\|loop <repeat>]` | u64 global time, run mode | `OK` |
 | `wdog <ms>` | 0 or 100-10000 (CDC only) | `OK` |
 | `safety` | -- | `OK wdog_ms=<n> remaining_ms=<n> failsafe=<0\|1> cause=<none\|wdog\|usb> usbsafe=<0\|1> excl=<n>` |
 | `failsafe clear` | -- (CDC only) | `OK` |
@@ -1186,16 +1535,36 @@ Counted multi-line response, one line per command family. Text mode only.
 | `bootsel` | -- | `OK`, then USB re-enumerates as BOOTSEL |
 | `help` | -- | `OK count=<N>` + N lines |
 
-Only the forms in this table exist. An unknown subcommand answers
+Function-instance and virtual-bus commands (all CDC only). The names of the
+keys and their ranges are in `30-usb-protocol.md` sections 13 and 16 of the
+`tcapi-dio` repository; the answers below are the success forms.
+
+| Command | Success response |
+|---|---|
+| `bus xfer <id> [addr=<a>\|cs=<n>] [tx=<hex>] [rx=<n>] [unstick=1]` | the answer of the matching `i2c ...` / `spi xfer` command |
+| `bus seq begin <id>` / `add <id> <ops>` / `run <id> [<ops>]` / `abort <id>` / `result <id> [offset=<n>] [len=<n>]` / `caps` | `run`: `OK ops=<n> est_us=<n> data=<n>`; `abort`: `OK step=<n>`; `result`: `OK state=.. step=<n> ops=<n> bytes=<n> [err=..] [cause=..] t0=<t> [t1=<t>] k=<kind> offset=<o> len=<l> [data=<hex>]`; ends with `! SEQ_DONE` |
+| `bus burst rx <id> ... len=<n>` / `tx <id> ... len=<n>` / `data <id> <hex>` / `abort <id>` / `stat <id>` / `caps` | `rx`: `OK len=<n> buf=<n>`; `tx`: `OK len=<n> free=<n>`; `data`: `OK free=<n>` (`ERR BUSY free=<n>` when it does not fit); `abort`: `OK bytes=<n>`; `stat`: `OK state=.. dir=<rx\|tx> len=<n> bytes=<n> lost=<n> blocks=<n> stalls=<n> buffered=<n> [err=..] [cause=..]`; received data as `! BD`, end as `! BURST_DONE` |
+| `spi caps` / `spi cfg <id> [key=value]...` / `spi xfer <id> [cs=<n>] [tx=<hex>] [rx=<n>]` | `OK freq_hz_min=.. freq_hz_max=.. ...` / `OK hz=<n> half_period_ns=<n> cs_setup_ns=<n> cs_hold_ns=<n>` / `OK len=<n>` [` data=<hex>`] |
+| `i2c caps` / `i2c cfg <id> [key=value]...` | `OK freq_hz_min=.. ...` / `OK hz=<n> scl_low_ns=<n> scl_high_ns=<n> setup_ns=<n> hold_ns=<n> pullup=<on\|off> stretch_ms=<n>` |
+| `i2c read <id> addr=<a> rx=<n> [unstick=1]` / `i2c write <id> addr=<a> tx=<hex> [unstick=1]` / `i2c write_read <id> addr=<a> tx=<hex> rx=<n> [unstick=1]` | `OK wrote=<n> len=<m> [data=<hex>]` (a NAK is `ERR NAK at=<addr\|addr_r\|data<i>>`) |
+| `i2c scan <id> [unstick=1]` | `OK count=<n> [addrs=<hex>,<hex>...]` |
+| `uart caps` / `uart cfg <id> [baud=<n>] [format=8n1]` / `uart send <id> tx=<hex>` / `uart rx <id> on\|off` | limits / the real baud rate and its error / `OK queued=<n>` / `OK`; received bytes as `! UART_RX`, end of a send as `! UART_TX_DONE` |
+| `pwm set <id> [freq_hz=<n>] [duty_pct=<d>\|pulse_us=<d>]` / `pwm start <id>[,<id>...]` / `pwm stop <id>[,<id>...]` / `pwm state <id>` | `OK requested=<..> actual=<..> error=<..> steps=<n> step_ns=<n> freq_hz=<d>` / `OK` / `OK` / `OK running=<0\|1> actual=<d>` |
+| `servo set <id> pulse_us=<d>\|angle_deg=<d>` / `servo move <id> (pulse_us=<d>\|angle_deg=<d>) (speed_us_per_s=<d>\|speed_deg_per_s=<d>)` / `servo release <id>` / `servo start\|stop <id>[,<id>...]` / `servo state <id>` | `OK requested=<..> actual=<..> error=<..>` / `OK`, later `! SERVO_DONE fn=<id>` / `OK` / `OK` / `OK running=<0\|1> actual=<us>` |
+| `clk set <id> [freq_hz=<f>] [duty_pct=<d>] [mode=nearest\|fractional]` / `clk start <id>[,<id>...] [pulses=<n>] [phase_deg=<d>[,<d>...]]` / `clk stop <id>[,<id>...]` / `clk state <id>` | `OK requested=<..> actual=<..> error_ppm=<..> jitter_cycles=<n>` / `OK`, a counted run ends with `! CLK_DONE fn=<id>` / `OK` / `OK running=<0\|1> actual=<f>` |
+| `shift cfg <id> [<key>=<value>...]` / `shift get <id>` / `shift set <id> [bits=<n>] value=0x<hex>` / `shift update <id> bit=<n> value=<0\|1>` / `shift start <id> [period_us=<n>] [notify_on_change=<bool>] [stable_reads=<n>]` / `shift stop <id>` / `shift read <id> [max=<n>]` | `OK bits=<n> ...` / `OK bits=<n> value=0x<hex> [source=shadow]` / `OK` / `OK` / `OK` / `OK` / `OK count=<n> overflow=<n> [fault=hw]` + lines `  bits=<n> value=0x<hex> t=<ticks> k=<n>` |
+
+Only the forms in these tables exist. An unknown subcommand answers
 `ERR UNKNOWN_CMD`, and a malformed argument list `ERR BAD_PARAM`. In
-particular, patterns are transferred only with `pattern add`, and `map set`
-takes only `key=value` pairs; a hex blob is refused:
+particular, patterns are transferred only with `pattern add`, and maps only
+with `map stage` / `map check` / `map commit`; the old one-line map command
+and the old `sync` verbs that returned a clock count are unknown commands:
 
 ```
 > pattern foo
 < ERR UNKNOWN_CMD
-> map set 010C0C0B02010000000000000000000000000000000000000000
-< ERR BAD_PARAM
+> sync fire
+< ERR UNKNOWN_CMD
 ```
 
 ## 6. Error Codes
@@ -1204,18 +1573,26 @@ takes only `key=value` pairs; a hex blob is refused:
 
 | Error name | Meaning |
 |---|---|
-| `BAD_PARAM` | Invalid, missing or extra argument, or a value out of range |
-| `BAD_MAP` | Pin map validation failed (section 10) |
-| `BUSY` | Operation refused in the current state (pattern running, timestamp already armed) |
+| `BAD_PARAM` | Invalid, missing or extra argument, or a value out of range. May carry `fn=<id>` when the named target is not (or not the right kind of) function instance |
+| `BAD_MAP` | A staged map fails to parse or validate (`ERR BAD_MAP <word>`, or the counted pin-conflict form; section 3 and `map commit`) |
+| `BUSY` | Operation refused in the current state (pattern running, timestamp already armed or owned by `subscribe on`, a running function instance `ERR BUSY fn=<id>`, a full burst buffer `ERR BUSY free=<n>`) |
 | `FLASH` | Flash write failed |
 | `TOO_LONG` | Payload exceeds its maximum (pattern buffer full) |
 | `NOT_ARMED` | `ts get` while the recorder is not armed |
 | `SYNC_STATE` | Sync command invalid in the current sync state |
-| `NO_RESOURCE` | The pin group the command needs is not configured (no outputs / no inputs) |
-| `NOT_RUNNING` | `pattern stop` while no pattern is running |
-| `FAILSAFE` | The failsafe latch is set and the command would move an output away from its `def` (`write`, `pattern run`, `map set`, `map default`) |
+| `SYNC_START_PAST` | `sync start_at`: the start time (or the pulse that carries it) has passed or is closer than 1 ms |
+| `NO_RESOURCE` | The pin group the command needs is not configured (no outputs / no inputs), or a map needs more resources than the device has (counted form with `fn=` `resource=` `need=` `have=` `reason=`) |
+| `NOT_RUNNING` | `pattern stop` while no pattern is running, or a command that needs a running function instance |
+| `FAILSAFE` | The failsafe latch is set and the command would move an output away from its `def` (`write`, `pattern run`, `map commit`, `map default`), or touches a function instance |
 | `EXCLUSIVE` | An exclusive group would be violated. Written `ERR EXCLUSIVE group=<i> mask=0x%08x`: the first violating group (0-based) and its mask |
-| `UNKNOWN_CMD` | Unrecognised command or subcommand |
+| `OWNED_BY_FN` | The pin belongs to a function instance: `ERR OWNED_BY_FN owner=fn.<id>` |
+| `OUT_OF_RANGE` | A value is outside what the function can do (for example a UART baud rate or format) |
+| `NAK` | An I2C target did not acknowledge: `ERR NAK at=<addr\|addr_r\|data<i>>` |
+| `TIMEOUT` | A bus step timed out (for example clock stretching beyond its limit) |
+| `ARB_LOST` | I2C arbitration was lost |
+| `BUS_STUCK` | A bus line is held low: `ERR BUS_STUCK lines=<sda\|scl\|sda_scl>` |
+| `INTERNAL` | The device could not encode its answer (text layer only) |
+| `UNKNOWN_CMD` | Unrecognised command or subcommand (this includes every removed command) |
 | `LINE_TOO_LONG` | Line longer than 256 bytes |
 
 ### Errors that exist only on other transports
@@ -1229,7 +1606,9 @@ A text host never sees these two. Status code 0x09 is reserved (no error is
 defined for it). Binary status codes of the text errors: `BAD_PARAM` 0x02,
 `BAD_MAP` 0x03, `BUSY` 0x04, `FLASH` 0x05, `TOO_LONG` 0x06, `NOT_ARMED` 0x07,
 `SYNC_STATE` 0x08, `NO_RESOURCE` 0x0A, `NOT_RUNNING` 0x0C, `FAILSAFE` 0x0D,
-`EXCLUSIVE` 0x0E (the only status with a response payload: `group:u8, mask:u32`).
+`EXCLUSIVE` 0x0E (a status with a response payload: `group:u8, mask:u32`),
+`SYNC_START_PAST` 0x0F, `NAK` 0x20, `TIMEOUT` 0x21, `BUS_STUCK` 0x22,
+`ARB_LOST` 0x23, `OUT_OF_RANGE` 0x2A.
 
 An unrecognised `ERR <NAME>` is itself an error for the host (nothing is
 mapped silently to a default).
@@ -1246,26 +1625,45 @@ normally:
 
 ## 7. Push Events
 
-Push events are asynchronous lines prefixed with `! `. There are exactly four.
+Push events are asynchronous lines prefixed with `! `. There are exactly
+twelve kinds; a line of any other kind is an error for the host.
 
-### `! INPUT`
+| Event | Line | Sent when |
+|---|---|---|
+| `TS` | `! TS <base64>` | `subscribe on` is active: one block of input events or of shift-register samples |
+| `BD` | `! BD <base64>` | a `bus burst rx` transfer delivers a numbered data block |
+| `BURST_DONE` | `! BURST_DONE fn=<id> state=<done\|error\|aborted> dir=<rx\|tx> bytes=<n> lost=<n> blocks=<n> stalls=<n>` | a `bus burst` transfer ends |
+| `PATTERN_DONE` | `! PATTERN_DONE loops=<n>` | a pattern run completes |
+| `PATTERN_TIMEOUT` | `! PATTERN_TIMEOUT loops=<n>` | the safety budget aborts a pattern run |
+| `FAILSAFE` | `! FAILSAFE cause=<wdog\|usb>` | the failsafe latch is set |
+| `SEQ_DONE` | `! SEQ_DONE fn=<id> state=<done\|error\|aborted>` | an on-board `bus seq` sequence ends |
+| `SERVO_DONE` | `! SERVO_DONE fn=<id>` | a speed-limited `servo move` reaches its target |
+| `CLK_DONE` | `! CLK_DONE fn=<id>` | a counted clock output (`clk start ... pulses=<n>`) sent its last pulse |
+| `SHIFT_CHANGE` | `! SHIFT_CHANGE fn=<id> value=0x<hex> changed=0x<hex> t=<ticks>` | a periodic shift-register input (`notify_on_change=true`) changed |
+| `UART_RX` | `! UART_RX fn=<id> len=<n> [data=<hex>] lost=<n> framing=<n> [err=FRAMING]` | a UART with `uart rx <id> on` received bytes, lost bytes or saw a framing error (`len=0` has no `data=`) |
+| `UART_TX_DONE` | `! UART_TX_DONE fn=<id>` | the last stop bit of a `uart send` is out |
 
-Sent when an input pin selected by the map `edge` mask changes, while
-`subscribe on` is active.
+The line of an input change is `! TS`, never one line per change; see
+section 8 for the block. The old one-line-per-change input event, the old
+timestamp push and the old sync transition and completion notes do not
+exist.
+
+### `! TS`
 
 ```
-< ! INPUT in=0x00000001 t=5
+< ! TS EAAAAQAAAAAA7gUB
 ```
 
-Fields:
-- `in=0x<hex>` -- logical levels of **all** input pins (input polarity
-  applied), not only the edge pins
-- `t=<n>` -- detection time in microseconds. The firmware polls the pins, so
-  `t` is when the change was noticed, not a captured edge time.
+One line carries one block (standard base64 with padding, at most 384 bytes
+of block, so at most 519 bytes per line; a host line buffer must hold that).
+A block of version 1 carries input events, a block of version 2 carries
+samples of a `shift_in_per` instance (`shift start`). The structure of both is
+in `30-usb-protocol.md` sections 14.2 and 14.12 of the `tcapi-dio` repository;
+section 8 summarises version 1.
 
-An event is sent only when `((in ^ previous_in) & edge) != 0`. Output pins
-never produce events, and an empty `edge` mask makes `subscribe` silent. The
-default map has `edge` set on every DIO pin.
+The device sends a block when 128 events wait or 2000 us after the last send
+(the start of the subscription counts as a send), whichever is first. With no
+event and no loss to report it sends nothing.
 
 ### `! PATTERN_DONE`
 
@@ -1302,103 +1700,105 @@ Sent once when the failsafe latch is set (section 4, "Safety").
 set; sent again after `failsafe clear` and a new trip. Like every event it is
 dropped when it cannot be delivered, so `safety` is the source of truth.
 
+### Function and bus events
+
+`SEQ_DONE`, `BURST_DONE`, `BD`, `SERVO_DONE`, `CLK_DONE`, `SHIFT_CHANGE`,
+`UART_RX` and `UART_TX_DONE` name the function instance in `fn=<id>` and are
+described with their commands in `30-usb-protocol.md` sections 13 and 16 of
+the `tcapi-dio` repository. A safety trip stops the instances without sending
+`SERVO_DONE`, `CLK_DONE` or the other completion events.
+
 ### Event delivery
 
 - Events are never inserted into a response, including a counted response.
 - Events are encoded in the form of the most recently completed CDC input;
-  after boot or reset that form is text.
-- While DTR is deasserted the device drops events immediately. When DTR
-  falls, `subscribe` is turned off and the device returns to text mode.
+  after boot or reset that form is text. A `! TS` line is always text.
+- While DTR is deasserted the device drops events immediately, except the
+  `! TS` stream, which waits (the events collect in the device buffer and the
+  overflow is counted as lost). When DTR falls, `subscribe` is turned off and
+  the device returns to text mode.
 - Hosts discard an unrecognised event with an error log entry and do not put
   it in the response queue.
 
 ## 8. Timestamp Format
 
-The device sends raw counter values; the host computes nanoseconds.
+The device sends a **64-bit time in device ticks** and the kind of that time.
+The host converts to nanoseconds and does no other correction: there is no
+count/phase pair to join, no wrap to extend, and no straddle to repair.
 
-### Raw Event Format
+### Time of an event
 
-Each continuation line of `ts get`:
-
-```
-  in=0x<inputs> c=<raw_count> p=<raw_phase> s=<sync_active>
-```
+`ts get` rows and the events of a `! TS` block carry:
 
 | Field | Type | Description |
 |---|---|---|
 | `in` | u32 (hex) | logical levels of the armed pins; other bits 0 |
-| `c` (raw_count) | u32 | sync-clock count when `s=1`; the free-running microsecond timer when `s=0` |
-| `p` (raw_phase) | 0-24 | sub-microsecond phase in steps of `ts_res_ns` (0 when `s=0`) |
-| `s` (sync_active) | 0 or 1 | 1 while the sync clock is running |
+| `t` | u64 | the time of the edge in ticks; 1 tick is `1 / caps.tick_hz` seconds |
+| `k` | 0, 1 or 2 | the kind of `t`: 0 local, 1 global, 2 holdover |
+
+- `k=0` (local): the device is not synchronised (or has never been); `t` is its
+  free-running 64-bit tick counter.
+- `k=1` (global): the sync estimate is locked; `t` is already converted to the
+  master's time base by the device, so the times of several devices compare
+  directly.
+- `k=2` (holdover): the pulses stopped and the device extends the last
+  estimate. The kind is that of the moment the event is **read**: an event
+  recorded while locked reads `k=2` when the host reads it in holdover.
+
+An event read after the estimate expired is local again (`k=0`).
 
 ### Nanosecond Calculation
 
 ```
-timestamp_ns = raw_count * 1000 + raw_phase * ts_res_ns
+timestamp_ns = t / tick_hz * 1e9
 ```
 
-`ts_res_ns` comes from `caps` (40). It is never a constant in host code.
-With `s=0` the phase is always 0, so the resolution is 1000 ns.
-
-Events recorded while the sync clock runs and after `sync stop`, from one
-device (`s` returns to 0 after `sync stop`, and `c` is then the free-running
-timer):
+`tick_hz` comes from `caps` (150000000 by default). It is never a constant in
+host code: another build may report another value. With the default, 150000
+ticks are 1 ms:
 
 ```
+> ts arm 0x1 rising
+< OK
 > ts get 10
-< OK count=4 overflow=0
-<   in=0x00000001 c=2 p=12 s=1
-<   in=0x00000000 c=3 p=24 s=1
-<   in=0x00000001 c=4 p=0 s=1
-<   in=0x00000000 c=107 p=0 s=0
+< OK count=1 overflow=0
+<   in=0x00000001 t=150000 k=0
 ```
 
-### 32-bit Count Extension
+The SDKs return the tick count and leave the conversion to the caller. Use
+integer arithmetic wide enough for `t * 1_000_000_000` (a 64-bit tick count
+times 1e9 can overflow 64 bits).
 
-`raw_count` is a 32-bit value that wraps after approximately 71.6 minutes.
-The host extends it to 64 bits:
+### Event block (`! TS`, version 1)
 
-```
-if raw_count < previous_raw_count:
-    high_bits += 1
-extended_count = (high_bits << 32) | raw_count
-```
+A block carries one or more events relative to a reference. The reference
+makes every block decodable by itself, so a host that starts mid-stream
+recovers full times and pin states from the next block:
 
-Keep a separate counter per device per source (sync vs. free-running).
+| Field | Meaning |
+|---|---|
+| `head` | block version (1) and flags: `STALL` (events were lost and the number is unknown) and `END` (the last block before `subscribe off`) |
+| `seq` | block number (u16, counted from 0 at each `subscribe on`, wraps at 65536) |
+| `count` | number of events in the block |
+| `lost` | number of events dropped before the first event of the block |
+| `time0`, `time_kind0`, `pins0` | reference time, its kind, and the pin snapshot at that time |
+| events | per event: the tick difference to the previous event, and either one pin change (pin number and new level) or a complete pin snapshot |
 
-### Reconcile (Straddle Correction)
+Times are rebuilt by adding the differences to `time0`. Integers use LEB128
+(7 bits per byte, low bytes first). Loss is detected in two ways and reported
+to the application, never repaired: a gap in `seq` and a block that cannot be
+decoded (invalid base64, a `count` that does not fit the length); `lost` and
+`STALL` report what the device dropped. After a loss the stream continues
+with correct times (the next reference is valid). The example block above
+(`EAAAAQAAAAAA7gUB`) is one event, a change of pin 0 to high, 750 ticks (5 us)
+after the reference time 0.
 
-The device captures three DMA channels (input snapshot, count, phase) via a
-shared DREQ trigger. The bus arbiter introduces a few tens of nanoseconds of
-skew between channels. When a capture straddles a microsecond boundary,
-`count` and `phase` may be inconsistent.
+### Precision
 
-**Algorithm** (all candidates use `ts_res_ns` from `caps`):
-
-1. For each event, generate 3 candidates:
-   - `as-is`: `count * 1000 + phase * ts_res_ns`
-   - `count-1`: `(count - 1) * 1000 + phase * ts_res_ns`
-   - `count+1`: `(count + 1) * 1000 + phase * ts_res_ns`
-2. Given K events from the same physical time (across channels or devices),
-   enumerate all 3^K combinations and select the one that minimizes the total
-   pairwise absolute difference.
-3. For K <= 8, search exhaustively (3^8 = 6,561 combinations). For larger K
-   the events are left as-is with a warning.
-
-**Grouping events for reconcile:**
-
-- Events with `raw_count` within +/-1 of each other belong to the same group;
-  a gap of 2 or more starts a new group.
-- A single event (K=1) cannot be corrected and uses the as-is value.
-- All events in a group must have the same `sync_active`.
-- Cross-device reconcile requires `sync_active=1` (shared clock). Events with
-  `sync_active=0` from different devices use independent timers and cannot be
-  compared.
-
-**Achieved precision:**
-- Same device, multiple channels: about 40 ns (DMA arbiter jitter only)
-- Cross-device, same channel: <= 500 ns (verified with 500+ events)
-- Cross-device, multiple channels: <= 500 ns
+The design goal for the same physical edge seen by two synchronised devices is
+10 ticks or less (about 67 ns at 150 MHz), 5 ticks or less for 95 % of the
+events (`30-usb-protocol.md` section 10.1). It is a goal of the firmware
+specification; the host adds nothing to it and the SDK does not measure it.
 
 ## 9. Device Discovery
 
@@ -1437,9 +1837,9 @@ Device numbers are user-assigned and can conflict. The host should:
 
 ### Channels and pins
 
-Every mask on the wire (the eight map values, `read`/`state`/`write`, pattern
-`out_bits`, `ts arm` masks, event and timestamp `in=` values) uses **physical
-GP bit positions**. Logical channels ch0-ch24 are a host display concept.
+Every mask on the wire (the eight values of `map get`, `read`/`state`/`write`,
+pattern `out_bits`, `ts arm` masks, event and timestamp `in=` values) uses
+**physical GP bit positions**. Logical channels ch0-ch24 are a host display concept.
 
 | Channel | GP pin | Bit |
 |---|---|---|
@@ -1450,7 +1850,7 @@ GP bit positions**. Logical channels ch0-ch24 are a host display concept.
 
 `VALID_DIO_MASK = 0x0c7fffff`. A mask that sets a bit outside it is rejected
 by the host before sending, and by the device (`ERR BAD_PARAM` for command
-masks, `ERR BAD_MAP` for map values).
+masks, `ERR BAD_MAP pin` for a staged map item on a pin that is not a DIO pin).
 
 Every SDK exposes the same helpers, and the CLI, GUI and VS Code extension use
 only these (never their own bit arithmetic):
@@ -1469,7 +1869,7 @@ only these (never their own bit arithmetic):
 | `def` | initial logical output level. It is also the **safe state** of the pin (section 4, "Safety") |
 | `opol` | output polarity: the pin is driven with `logical ^ opol` |
 | `ipol` | input polarity: the host sees `physical ^ ipol` |
-| `edge` | inputs that raise `! INPUT` events (section 7) |
+| `edge` | inputs whose changes are captured by `subscribe on` (`! TS`, section 7) |
 | `flags` | reserved, must be 0 |
 
 **Default map** (power-up when no map is saved, and after `map default`): every
@@ -1479,7 +1879,7 @@ DIO pin is an input with pull-down and edge enabled, no polarity inversion:
 > map default
 < OK
 > map get
-< OK v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
 ```
 
 ### Initial state after a restart
@@ -1494,26 +1894,31 @@ are not carried over. Before the firmware starts (boot ROM, BOOTSEL) the pins
 have the chip's own default state, which the firmware cannot control.
 
 **Declaring the initial state of each pin.** There is no separate setting: the
-initial state is the saved map. Use `map set`, check it with `map get`, and
-store it with `map save`. Example: GP0 is an active-high relay, GP1 is an
+initial state is the saved map. Stage and commit it, check it with `map get`,
+and store it with `map save`. Example: GP0 is an active-high relay, GP1 is an
 active-low relay, GP2 is an input with pull-up, GP3 is an input without pull,
 all other inputs have the default pull-down:
 
 ```
-> map set flags=0x00 dir=0x00000003 pu=0x00000004 pd=0x0c7ffff0 def=0x00000000 opol=0x00000002 ipol=0x00000000 edge=0x0c7ffffc
+> map stage count=1
 < OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=true;GP2=dir=in,pull=up;GP3=dir=in,pull=none
+< OK
+> map commit
+< OK count=0
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000003 pu=0x00000004 pd=0x0c7ffff0 def=0x00000000 opol=0x00000002 ipol=0x00000000 edge=0x0c7ffffc
 > map save
 < OK
 ```
 
 After every restart the pins are: GP0 low (relay OFF), GP1 high (relay OFF:
 logical 0 with `opol=1` is the high level), GP2 pulled up, GP3 floating, the
-other inputs pulled down. The reply of `map get` can be pasted back into
-`map set` unchanged. A `map set` that was not followed by `map save` is lost at
-the next restart, and the device returns to the default map (all pins inputs
-with pull-down). A saved map that fails validation (for example a damaged flash
-block) is ignored in the same way: the device starts with the default map and
-drives no output.
+other inputs pulled down. A map that was committed but not followed by
+`map save` is lost at the next restart, and the device returns to the default
+map (all pins inputs with pull-down, no function instance). A saved map that
+fails validation (for example a damaged flash block) is ignored in the same
+way: the device starts with the default map and drives no output.
 
 The same map as `map.toml` (see [`config-files.md`](config-files.md)):
 
@@ -1544,9 +1949,15 @@ the same value is applied on a failsafe trip.
 
 ### Persistence
 
-`map save` stores the map, with the device number, in a 42-byte flash block
-whose first four bytes are the ASCII magic `PCH2`. A block with any other
-magic is ignored: the device starts with the default map and device number 255.
+`map save` stores the device number and the map (the digital I/O part and
+every function instance) in one variable-length flash block that starts with
+the ASCII magic `TCM3` and ends with a CRC-16. At start-up the device checks
+the magic and the CRC and validates the map again before it applies it. A block
+with another magic (the older fixed-size block is one), a wrong CRC or an
+invalid map part is ignored: the device starts with the default map and device
+number 255. A block that is valid but holds a map that the device's resources
+no longer fit starts the default map (no function instance) and keeps the
+device number.
 
 ### TOML Format
 
@@ -1559,7 +1970,8 @@ to the `map stage` / `map check` / `map commit` sequence and to the
 ## 11. Pattern Summary
 
 - Step = `out_bits` (logical, physical GP bits, subset of `dir`) + `hold_ticks`
-  (u32, 1 tick = 200 ns, at least 1). Text form `<out_bits>:<hold_ticks>`.
+  (u32, 1 tick = `1 / pattern_tick_hz` s = 200 ns at the default, at least 1).
+  Text form `<out_bits>:<hold_ticks>`.
 - Capacity is `caps.pattern` (256). The 257th step is `ERR TOO_LONG`:
 
   ```
@@ -1570,7 +1982,7 @@ to the `map stage` / `map check` / `map commit` sequence and to the
   ```
 
 - `once` plays one pass, `loop <N>` plays N passes (1-65535).
-- One step lasts `hold_ticks x 200 ns + 133 ns`.
+- One step lasts `hold_ticks x 200 ns + 133 ns` at the default `pattern_tick_hz`.
 - A step on a non-output pin is refused (`ERR BAD_PARAM`), as is `hold_ticks`
   of 0.
 
@@ -1579,55 +1991,54 @@ to the `map stage` / `map check` / `map commit` sequence and to the
 ### Overview
 
 Multiple Tcapi-DIO devices share a common time base by connecting their GP28
-pins together on a single bus. One device acts as master (outputs the sync
-clock), and all others act as slaves (count the clock edges).
+pins together on a single bus. One device acts as master and sends a train of
+sync pulses at a fixed period; every device, the master included, latches the
+arrival time of each pulse in ticks. From the series of arrival times each
+device estimates, **inside the firmware**, its offset and its frequency
+difference to the master's time, and converts the times of its timestamp
+events to the master's time base (`k=1` in `ts get` and in `! TS` blocks).
+The host has no correction to make; the commands are in section 4.
 
 ### Sync Procedure
 
 ```
 Phase 1 -- Prepare
-  Host -> Slave1: sync arm     (GP28 = input, wait for sync pulse)
+  Host -> Slave1: sync arm           (GP28 = input, collect pulses)
   Host -> Slave2: sync arm
-  Host -> Master: sync master  (GP28 = output, ready to transmit)
+  Host -> Master: sync master [<period_tick>]   (GP28 = output, low)
+  (a slave that expects another period than the default: sync period <ticks> first)
 
 Phase 2 -- Start
-  Host -> Master: sync start   (output sync pulse + 1MHz clock)
-  (All devices reset counters at the sync edge, then count 1MHz edges)
+  Host -> Master: sync start         (send the pulse train)
+  Devices acquire the pulses and lock (about 33 ms at the default period)
+  Host -> each device: sync status   (state=locked)
 
 Phase 3 -- Operate
-  Host -> any device: sync count  (returns identical clock count)
-  (Timestamp capture works as normal, with s=1)
+  Timestamps carry k=1 (global time) and compare directly across devices.
+  Host -> any device: sync start_at <time> ...  (start a pattern at a global time)
 
 Phase 4 -- Stop
-  Host -> Master: sync stop    (stop clock output)
-  Host -> Slave1: sync disarm  (return to idle)
-  Host -> Slave2: sync disarm
-  Host -> Master: sync disarm
+  Host -> Master: sync stop          (stop sending)
+  Host -> every device: sync disarm  (back to unsynced)
 ```
 
-### Sync Pulse Waveform
+When the pulses stop (or the line is cut) a locked device goes to `holdover`
+after 4 missing periods and keeps converting for about 222 ms; after that its
+events are local time again. If the pulses resume on the same grid within the
+guarantee, the device locks again with the same `gen`.
 
-The master outputs a 3-pulse preamble to distinguish the sync signal from
-noise. Each preamble pulse is 5 us wide (10x wider than the 500 ns 1 MHz clock
-pulses). The 4th rising edge at 30 us is the sync point where all devices
-reset their counters to zero.
+### Sync Pulse
 
-```
-  Idle (Low)
-  -----+
-       |  P1      P2      P3      SYNC EDGE      1MHz Clock
-       +--+  +----+  +----+  +------------+ +-+ +-+ +-+ ...
-          +--+    +--+    +--+             +-+ +-+ +-+ +-+ +...
-          5us 5us 5us 5us 5us 5us  10us      500ns H/L = 1MHz
-                                    ^
-                               Zero point
-                               (all counters reset)
-```
+The master sends normal pulses 20 ticks wide (133 ns at 150 MHz) and, once in
+every 64 pulses, a marker pulse 40 ticks wide (267 ns) that gives the pulse
+numbering its origin. The default period is 150000 ticks (1 ms at 150 MHz);
+the range the device accepts is `caps.sync_period_min` to
+`caps.sync_period_max`. A pulse with another width is not adopted.
 
 ### Precision
 
-- **Drift**: zero. All devices count edges of the same physical clock.
-- **Cross-device accuracy**: <= 500 ns after host-side reconcile (verified
-  with 500+ events in hardware testing).
-- **Residual jitter** (about 480 ns max): caused by PIO sampling phase
-  differences between devices. It cannot be eliminated by reconcile alone.
+The firmware specification's goal for the same physical edge on two
+synchronised devices is a difference of 10 ticks or less (67 ns at 150 MHz),
+and 5 ticks or less for 95 % of the events. These are targets of
+`30-usb-protocol.md` section 10.1; they are not measurements of this
+repository. No host-side step improves them.
