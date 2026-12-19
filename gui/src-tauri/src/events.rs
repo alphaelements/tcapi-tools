@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 #[cfg(test)]
-use tcapi_sdk::{EventBlock, InputEvent, StreamLoss, TimeKind};
+use tcapi_sdk::{BlockStream, EventBlock, InputEvent, StreamLoss, TimeKind};
 use tcapi_sdk::{EventReceiver, Heartbeat, PushEvent, TrafficDirection, TrafficHook};
 
 /// One line of device traffic for the frontend command log.
@@ -226,12 +226,14 @@ mod tests {
     #[test]
     fn stream_loss_routes_with_its_kind() {
         let (name, payload) = route(&PushEvent::Loss(StreamLoss::SeqGap {
+            stream: BlockStream::Shift,
             expected: 1,
             got: 3,
             missing: 2,
         }));
         assert_eq!(name, "tcapi://stream-loss");
         assert_eq!(payload["kind"], "seq_gap");
+        assert_eq!(payload["stream"], "shift");
         assert_eq!(payload["missing"], 2);
     }
 

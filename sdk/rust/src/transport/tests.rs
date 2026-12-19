@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::testutil::{pong_for, FakeDevice};
-use crate::types::{EventBlock, InputEvent, TimeKind};
+use crate::types::{BlockStream, EventBlock, InputEvent, TimeKind};
 use assert_matches::assert_matches;
 use std::thread::JoinHandle;
 
@@ -716,6 +716,7 @@ fn a_gap_in_the_block_numbers_is_a_loss_ahead_of_the_block() {
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         PushEvent::Loss(StreamLoss::SeqGap {
+            stream: BlockStream::Inputs,
             expected: 1,
             got: 2,
             missing: 1
@@ -764,7 +765,7 @@ fn an_undecodable_block_is_a_loss_and_the_stream_goes_on() {
     dev.inject(&format!("! TS {TS_SEQ1}"));
     assert_matches!(
         rx.recv_timeout(WAIT).unwrap(),
-        PushEvent::Loss(StreamLoss::Corrupt { .. })
+        PushEvent::Loss(StreamLoss::Corrupt { stream: None, .. })
     );
     // The damaged block's number could not be read, so the next block is
     // taken as it comes (no second report for the same hole).
@@ -784,7 +785,10 @@ fn a_block_that_is_too_short_for_its_count_is_a_loss_not_a_drop() {
     dev.inject("! TS EAAAAQA=");
     assert_matches!(
         rx.recv_timeout(WAIT).unwrap(),
-        PushEvent::Loss(StreamLoss::Corrupt { .. })
+        PushEvent::Loss(StreamLoss::Corrupt {
+            stream: Some(BlockStream::Inputs),
+            ..
+        })
     );
 }
 
@@ -925,6 +929,7 @@ fn shift_blocks_are_delivered_with_a_numbering_of_their_own() {
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         PushEvent::Loss(StreamLoss::SeqGap {
+            stream: BlockStream::Shift,
             expected: 1,
             got: 3,
             missing: 2
@@ -947,7 +952,10 @@ fn a_corrupt_shift_block_is_a_loss_and_leaves_the_event_numbering_alone() {
     assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::Events(_));
     assert_matches!(
         rx.recv_timeout(WAIT).unwrap(),
-        PushEvent::Loss(StreamLoss::Corrupt { .. })
+        PushEvent::Loss(StreamLoss::Corrupt {
+            stream: Some(BlockStream::Shift),
+            ..
+        })
     );
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
@@ -974,11 +982,11 @@ fn the_new_instance_events_are_delivered_and_malformed_ones_are_losses() {
     assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::BurstDone(_));
     assert_matches!(
         rx.recv_timeout(WAIT).unwrap(),
-        PushEvent::Loss(StreamLoss::Corrupt { reason }) if reason.contains("SEQ_DONE")
+        PushEvent::Loss(StreamLoss::Corrupt { reason, .. }) if reason.contains("SEQ_DONE")
     );
     assert_matches!(
         rx.recv_timeout(WAIT).unwrap(),
-        PushEvent::Loss(StreamLoss::Corrupt { reason }) if reason.contains("BD")
+        PushEvent::Loss(StreamLoss::Corrupt { reason, .. }) if reason.contains("BD")
     );
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
@@ -1015,7 +1023,7 @@ fn a_malformed_failsafe_push_is_surfaced_as_a_loss() {
     dev.inject("! FAILSAFE cause=disk");
     assert_matches!(
         rx.recv_timeout(WAIT).unwrap(),
-        PushEvent::Loss(StreamLoss::Corrupt { reason }) if reason.contains("FAILSAFE")
+        PushEvent::Loss(StreamLoss::Corrupt { reason, .. }) if reason.contains("FAILSAFE")
     );
 }
 

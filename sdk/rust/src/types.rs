@@ -737,6 +737,18 @@ pub struct EventBlock {
     pub events: Vec<InputEvent>,
 }
 
+/// Which numbering of `! TS` blocks a loss was found in. The input event
+/// blocks (version 1) and the shift sample blocks (version 2) each count
+/// their `seq` from 0, so a gap means a different thing in each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockStream {
+    /// Input event blocks (`! TS` version 1).
+    Inputs,
+    /// Shift register sample blocks (`! TS` version 2).
+    Shift,
+}
+
 /// A loss the host found itself while receiving the stream (AC9). Losses the
 /// device counted travel in the block ([`EventBlock::lost`],
 /// [`EventBlock::stall`]).
@@ -744,15 +756,23 @@ pub struct EventBlock {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamLoss {
     /// Blocks are missing: `missing` blocks were expected between the last
-    /// block and the one with `seq == got`.
+    /// block and the one with `seq == got`, in the numbering of `stream`.
     SeqGap {
+        stream: BlockStream,
         expected: u16,
         got: u16,
         missing: u16,
     },
-    /// A `! TS` line could not be decoded (bad base64, a length that does not
-    /// match its `count`, reserved codes). Its events are lost.
-    Corrupt { reason: String },
+    /// A line could not be decoded (a `! TS` line with bad base64, a length
+    /// that does not match its `count`, reserved codes; a malformed
+    /// `! FAILSAFE` and the like; an over-long line). Its content is lost.
+    /// `stream` names the block numbering the damaged block belonged to when
+    /// its header still shows it (a `! TS` line whose version could be read),
+    /// and is `None` otherwise.
+    Corrupt {
+        stream: Option<BlockStream>,
+        reason: String,
+    },
     /// This subscriber did not take events fast enough and the SDK's queue was
     /// full: `pushes` events from the device were dropped for it, `events`
     /// input events among them.

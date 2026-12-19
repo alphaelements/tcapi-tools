@@ -815,6 +815,7 @@ fn bus(conn: &mut Connection, words: &[&str]) -> R<(&'static str, Call)> {
             "bus_seq_add",
             conn.bus_seq_add(id, &seq_ops(ops)?).map(drop),
         ),
+        ["bus", "seq", "run", id] => ("bus_seq_run_staged", conn.bus_seq_run_staged(id).map(drop)),
         ["bus", "seq", "run", id, ops @ ..] => (
             "bus_seq_run",
             conn.bus_seq_run(id, &seq_ops(ops)?).map(drop),

@@ -1185,10 +1185,12 @@ const BD_FLAG_END: u8 = 0x02;
 const BD_DATA_MAX: usize = 377;
 
 /// One `! BD <base64>` data block of a receive burst
-/// (docs/30-usb-protocol.md section 13.6a). The host judges the stream: a
-/// `seq` that does not follow, an `offset` that does not continue the
-/// previous block, a block after `end`, or a `! BURST_DONE` that disagrees
-/// is a loss.
+/// (docs/30-usb-protocol.md section 13.6a). Decoding a block checks only the
+/// block itself; it does not judge the stream. The host does that with a
+/// [`BurstReceiver`]: a `seq` that does not follow, an `offset` that does not
+/// continue the previous block, a block after `end`, or a `! BURST_DONE` that
+/// disagrees is a loss, and a caller that takes `PushEvent::BurstData` without
+/// a receiver can be handed a burst with holes in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BurstBlock {
     /// Block number, from 0 for each burst.
@@ -1241,6 +1243,190 @@ pub fn decode_burst_block(bytes: &[u8]) -> Result<BurstBlock> {
 /// Decode the text after `BD ` of a `! BD` push line (the base64).
 pub fn decode_burst_payload(base64: &str) -> Result<BurstBlock> {
     decode_burst_block(&base64_decode(base64.trim())?)
+}
+
+/// What a [`BurstReceiver`] found wrong with a receive burst: each one is a
+/// loss the host has to report (SPEC-P3-BURST-003 AC2). The words of
+/// [`BurstLoss::name`] are the ones `~ expect_burst loss=` uses in the golden
+/// transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BurstLoss {
+    /// A `! BD` line that did not decode: the block is lost.
+    Malformed,
+    /// The block number does not follow the one before: blocks are missing or
+    /// repeated.
+    SeqGap { expected: u16, got: u16 },
+    /// The block does not start where the one before ended.
+    OffsetGap { expected: u32, got: u32 },
+    /// A block after the one that said it was the last.
+    AfterEnd,
+    /// The `! BURST_DONE` tells more than arrived, or the last block (or the
+    /// notice itself) never came.
+    Incomplete { expected: u32, got: u32 },
+    /// The device itself could not deliver `bytes` bytes.
+    Lost { bytes: u32 },
+    /// The burst did not end `done`.
+    NotDone { state: JobState },
+}
+
+impl BurstLoss {
+    /// The word of the golden transcripts for this loss.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::SeqGap { .. } => "seq_gap",
+            Self::OffsetGap { .. } => "offset_gap",
+            Self::AfterEnd => "after_end",
+            Self::Incomplete { .. } => "incomplete",
+            Self::Lost { .. } => "lost",
+            Self::NotDone { .. } => "not_done",
+        }
+    }
+}
+
+/// The host side of one receive burst (docs/30-usb-protocol.md section 13.6a,
+/// SPEC-P3-BURST AC2). It takes the `! BD` blocks in the order they arrive and
+/// the `! BURST_DONE` notice after them, and says whether the burst arrived
+/// whole. A loss stays: after it no later block is accepted as data. The SDK
+/// does not feed it by itself; the code that starts a `bus burst rx` makes a
+/// new receiver and passes it every `PushEvent::BurstData` and the
+/// `PushEvent::BurstDone` that follow (one burst runs at a time on a device).
+///
+/// ```
+/// use tcapi_sdk::bus::{decode_burst_payload, BurstLoss, BurstReceiver};
+///
+/// let mut rx = BurstReceiver::new();
+/// // seq 0, offset 0, 2 bytes, not the last block.
+/// let first = decode_burst_payload("EAAAAAAAAAAB").unwrap();
+/// assert_eq!(rx.accept(&first), Ok(&[0u8, 1][..]));
+/// // A block that skips seq 1 is a loss, and so is everything after it.
+/// let mut skipped = first.clone();
+/// skipped.seq = 2;
+/// assert_eq!(rx.accept(&skipped), Err(BurstLoss::SeqGap { expected: 1, got: 2 }));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BurstReceiver {
+    next_seq: u16,
+    next_offset: u32,
+    blocks: u32,
+    ended: bool,
+    failed: Option<BurstLoss>,
+}
+
+impl Default for BurstReceiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BurstReceiver {
+    /// A receiver at the start of a burst.
+    pub fn new() -> Self {
+        Self {
+            next_seq: 0,
+            next_offset: 0,
+            blocks: 0,
+            ended: false,
+            failed: None,
+        }
+    }
+
+    /// Bytes accepted so far.
+    pub fn bytes(&self) -> u32 {
+        self.next_offset
+    }
+
+    /// The first loss found so far, if any. It does not include a missing
+    /// last block or notice: only [`BurstReceiver::finish`] can tell.
+    pub fn loss(&self) -> Option<BurstLoss> {
+        self.failed
+    }
+
+    fn fail<T>(&mut self, loss: BurstLoss) -> std::result::Result<T, BurstLoss> {
+        self.failed = Some(loss);
+        Err(loss)
+    }
+
+    /// A `! BD` line arrived but did not decode (the transport reports it as
+    /// a [`crate::StreamLoss::Corrupt`]): the burst has a hole. The first
+    /// loss stays the one reported.
+    pub fn malformed(&mut self) -> BurstLoss {
+        match self.failed {
+            Some(loss) => loss,
+            None => {
+                self.failed = Some(BurstLoss::Malformed);
+                BurstLoss::Malformed
+            }
+        }
+    }
+
+    /// Take the next block and return its data.
+    ///
+    /// # Errors
+    /// The loss this block shows, or the one found before: after a loss no
+    /// block is data.
+    pub fn accept<'a>(
+        &mut self,
+        block: &'a BurstBlock,
+    ) -> std::result::Result<&'a [u8], BurstLoss> {
+        if let Some(loss) = self.failed {
+            return Err(loss);
+        }
+        if self.ended {
+            return self.fail(BurstLoss::AfterEnd);
+        }
+        if block.seq != self.next_seq {
+            return self.fail(BurstLoss::SeqGap {
+                expected: self.next_seq,
+                got: block.seq,
+            });
+        }
+        if block.offset != self.next_offset {
+            return self.fail(BurstLoss::OffsetGap {
+                expected: self.next_offset,
+                got: block.offset,
+            });
+        }
+        // A block holds at most BD_DATA_MAX bytes, so the length fits.
+        let Some(next) = u32::try_from(block.data.len())
+            .ok()
+            .and_then(|len| self.next_offset.checked_add(len))
+        else {
+            return self.fail(BurstLoss::Malformed);
+        };
+        self.next_offset = next;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.blocks = self.blocks.saturating_add(1);
+        self.ended = block.end;
+        Ok(&block.data)
+    }
+
+    /// Judge the whole burst against its `! BURST_DONE`: every byte and every
+    /// block the device says it sent arrived, the last one said so, the device
+    /// lost nothing and the burst ended `done`. Returns the number of bytes.
+    /// Call it with the notice of a receive burst.
+    ///
+    /// # Errors
+    /// The loss.
+    pub fn finish(&self, done: &BurstDone) -> std::result::Result<u32, BurstLoss> {
+        if let Some(loss) = self.failed {
+            return Err(loss);
+        }
+        if done.state != JobState::Done {
+            return Err(BurstLoss::NotDone { state: done.state });
+        }
+        if done.lost != 0 {
+            return Err(BurstLoss::Lost { bytes: done.lost });
+        }
+        if done.bytes != self.next_offset || done.blocks != self.blocks || !self.ended {
+            return Err(BurstLoss::Incomplete {
+                expected: done.bytes,
+                got: self.next_offset,
+            });
+        }
+        Ok(self.next_offset)
+    }
 }
 
 // ----------------------------------------------------- Connection methods
@@ -1421,11 +1607,25 @@ impl Connection {
     }
 
     /// `bus seq run <id> <ops...>` — check the operations and start them as a
-    /// new sequence. With no operations it runs the ones collected with
-    /// [`Connection::bus_seq_begin`] and [`Connection::bus_seq_add`]. The end
-    /// is `! SEQ_DONE`.
+    /// new sequence. At least one operation is required; to run the ones
+    /// collected with [`Connection::bus_seq_begin`] and
+    /// [`Connection::bus_seq_add`], use [`Connection::bus_seq_run_staged`].
+    /// The end is `! SEQ_DONE`.
     pub fn bus_seq_run(&mut self, id: &str, ops: &[SeqOp]) -> Result<SeqStarted> {
+        if ops.is_empty() {
+            return Err(invalid(
+                "bus_seq_run needs at least one operation (bus_seq_run_staged runs the collected ones)",
+            ));
+        }
         let data = self.transport.command(&seq_command("run", id, ops)?)?;
+        parse_seq_started(&data)
+    }
+
+    /// `bus seq run <id>` — check and start the operations collected with
+    /// [`Connection::bus_seq_begin`] and [`Connection::bus_seq_add`]
+    /// (SPEC-P4-INST-004). The end is `! SEQ_DONE`.
+    pub fn bus_seq_run_staged(&mut self, id: &str) -> Result<SeqStarted> {
+        let data = self.transport.command(&seq_command("run", id, &[])?)?;
         parse_seq_started(&data)
     }
 
@@ -1561,6 +1761,30 @@ mod tests {
         ] {
             assert_matches!(parse_xfer_result(bad), Err(SdkError::Parse(_)), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_sequence_run_needs_operations_and_the_staged_run_sends_none() {
+        use crate::testutil::{pong_for, FakeDevice};
+        use crate::transport::Transport;
+        let (reader, writer, device) = FakeDevice::spawn(|cmd| match cmd {
+            "version" => vec!["OK fw=0.1.3 proto=2".to_string()],
+            // seq.txt: the run of the collected operations.
+            "bus seq run i0" => vec!["OK ops=256 est_us=256 data=0".to_string()],
+            other => pong_for(other).unwrap_or_else(|| vec!["ERR UNKNOWN_CMD".to_string()]),
+        });
+        let mut transport = Transport::from_io(Box::new(reader), Box::new(writer));
+        transport.set_timeout(std::time::Duration::from_millis(500));
+        let mut conn = Connection::establish(transport, "fake".into()).expect("open");
+        let sent_before = device.commands().len();
+        assert_matches!(
+            conn.bus_seq_run("i0", &[]),
+            Err(SdkError::InvalidArgument(_))
+        );
+        assert_eq!(device.commands().len(), sent_before, "nothing sent");
+        let started = conn.bus_seq_run_staged("i0").unwrap();
+        assert_eq!(started.ops, 256);
+        assert_eq!(device.commands()[sent_before..], ["bus seq run i0"]);
     }
 
     #[test]
@@ -1978,5 +2202,169 @@ mod tests {
         }
         assert_eq!(decode_burst_payload("EAAAAAAAAAAB").unwrap().data, [0, 1]);
         assert_matches!(decode_burst_payload("not base64"), Err(SdkError::Parse(_)));
+    }
+
+    fn bd(seq: u16, offset: u32, end: bool, data: &[u8]) -> BurstBlock {
+        BurstBlock {
+            seq,
+            offset,
+            stall: false,
+            end,
+            data: data.to_vec(),
+        }
+    }
+
+    fn done(state: JobState, bytes: u32, lost: u32, blocks: u32) -> BurstDone {
+        BurstDone {
+            function: "s0".into(),
+            state,
+            dir: BurstDir::Rx,
+            bytes,
+            lost,
+            blocks,
+            stalls: 0,
+        }
+    }
+
+    #[test]
+    fn a_burst_that_arrives_whole_is_accepted() {
+        let mut rx = BurstReceiver::new();
+        assert_eq!(
+            rx.accept(&bd(0, 0, false, &[1, 2, 3])),
+            Ok(&[1u8, 2, 3][..])
+        );
+        assert_eq!(rx.accept(&bd(1, 3, true, &[4])), Ok(&[4u8][..]));
+        assert_eq!(rx.bytes(), 4);
+        assert_eq!(rx.loss(), None);
+        assert_eq!(rx.finish(&done(JobState::Done, 4, 0, 2)), Ok(4));
+    }
+
+    #[test]
+    fn each_kind_of_loss_is_named() {
+        let mut rx = BurstReceiver::new();
+        assert_eq!(
+            rx.accept(&bd(1, 0, false, &[1])),
+            Err(BurstLoss::SeqGap {
+                expected: 0,
+                got: 1
+            })
+        );
+        let mut rx = BurstReceiver::new();
+        rx.accept(&bd(0, 0, false, &[1, 2])).unwrap();
+        assert_eq!(
+            rx.accept(&bd(1, 5, false, &[1])),
+            Err(BurstLoss::OffsetGap {
+                expected: 2,
+                got: 5
+            })
+        );
+        let mut rx = BurstReceiver::new();
+        rx.accept(&bd(0, 0, true, &[1])).unwrap();
+        assert_eq!(rx.accept(&bd(1, 1, false, &[1])), Err(BurstLoss::AfterEnd));
+        let mut rx = BurstReceiver::new();
+        assert_eq!(rx.malformed(), BurstLoss::Malformed);
+    }
+
+    #[test]
+    fn a_loss_stays_and_later_blocks_are_not_data() {
+        let mut rx = BurstReceiver::new();
+        rx.accept(&bd(0, 0, false, &[1])).unwrap();
+        let gap = BurstLoss::SeqGap {
+            expected: 1,
+            got: 2,
+        };
+        assert_eq!(rx.accept(&bd(2, 1, false, &[2])), Err(gap));
+        // Even a block that would have been the next one is refused now.
+        assert_eq!(rx.accept(&bd(1, 1, true, &[2])), Err(gap));
+        // A later malformed line does not replace the first loss.
+        assert_eq!(rx.malformed(), gap);
+        assert_eq!(rx.loss(), Some(gap));
+        assert_eq!(rx.finish(&done(JobState::Done, 2, 0, 2)), Err(gap));
+    }
+
+    #[test]
+    fn the_end_notice_judges_what_blocks_alone_cannot_show() {
+        let mut rx = BurstReceiver::new();
+        rx.accept(&bd(0, 0, false, &[1, 2])).unwrap();
+        // The last block never came: the notice tells more than arrived.
+        assert_eq!(
+            rx.finish(&done(JobState::Done, 4, 0, 2)),
+            Err(BurstLoss::Incomplete {
+                expected: 4,
+                got: 2
+            })
+        );
+        // Everything arrived but no block said it was the last.
+        assert_eq!(
+            rx.finish(&done(JobState::Done, 2, 0, 1)),
+            Err(BurstLoss::Incomplete {
+                expected: 2,
+                got: 2
+            })
+        );
+        rx.accept(&bd(1, 2, true, &[3])).unwrap();
+        // The block count must agree too.
+        assert_matches!(
+            rx.finish(&done(JobState::Done, 3, 0, 3)),
+            Err(BurstLoss::Incomplete { .. })
+        );
+        assert_eq!(
+            rx.finish(&done(JobState::Error, 3, 0, 2)),
+            Err(BurstLoss::NotDone {
+                state: JobState::Error
+            })
+        );
+        assert_eq!(
+            rx.finish(&done(JobState::Aborted, 3, 0, 2)),
+            Err(BurstLoss::NotDone {
+                state: JobState::Aborted
+            })
+        );
+        assert_eq!(
+            rx.finish(&done(JobState::Done, 3, 7, 2)),
+            Err(BurstLoss::Lost { bytes: 7 })
+        );
+        assert_eq!(rx.finish(&done(JobState::Done, 3, 0, 2)), Ok(3));
+    }
+
+    #[test]
+    fn burst_loss_words_are_the_golden_words() {
+        let names = [
+            (BurstLoss::Malformed, "malformed"),
+            (
+                BurstLoss::SeqGap {
+                    expected: 0,
+                    got: 1,
+                },
+                "seq_gap",
+            ),
+            (
+                BurstLoss::OffsetGap {
+                    expected: 0,
+                    got: 1,
+                },
+                "offset_gap",
+            ),
+            (BurstLoss::AfterEnd, "after_end"),
+            (
+                BurstLoss::Incomplete {
+                    expected: 1,
+                    got: 0,
+                },
+                "incomplete",
+            ),
+            (BurstLoss::Lost { bytes: 1 }, "lost"),
+            (
+                BurstLoss::NotDone {
+                    state: JobState::Error,
+                },
+                "not_done",
+            ),
+        ];
+        for (loss, name) in names {
+            assert_eq!(loss.name(), name);
+            let json = serde_json::to_value(loss).unwrap();
+            assert_eq!(json["kind"], name);
+        }
     }
 }

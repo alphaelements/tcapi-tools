@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use tcapi_sdk::protocol::{self, Response};
 use tcapi_sdk::stream::StreamMonitor;
 use tcapi_sdk::{
-    FailsafeCause, Feature, NakAt, PatternState, PushEvent, SdkError, StreamLoss, StuckLines,
-    SyncStart, TimeKind,
+    BlockStream, FailsafeCause, Feature, NakAt, PatternState, PushEvent, SdkError, StreamLoss,
+    StuckLines, SyncStart, TimeKind,
 };
 
 const GOLDEN_FILES: [&str; 11] = [
@@ -663,6 +663,7 @@ fn stream_transcript_with_a_dropped_line_reports_the_gap() {
             assert_eq!(
                 reports,
                 [StreamLoss::SeqGap {
+                    stream: BlockStream::Inputs,
                     expected: blocks[drop_at].seq,
                     got: blocks[drop_at + 1].seq,
                     missing: 1

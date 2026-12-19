@@ -37,6 +37,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::bus::{BurstDone, BurstLoss, BurstReceiver};
 use crate::connection::Connection;
 use crate::error::SdkError;
 use crate::protocol;
@@ -426,7 +427,7 @@ fn typed_methods_agree_with_every_golden_exchange() {
 }
 
 /// Every typed command method the golden transcripts must exercise.
-const COMMAND_METHODS: [&str; 97] = [
+const COMMAND_METHODS: [&str; 98] = [
     "version",
     "caps",
     "caps_fn_page",
@@ -516,6 +517,7 @@ const COMMAND_METHODS: [&str; 97] = [
     "bus_seq_begin",
     "bus_seq_add",
     "bus_seq_run",
+    "bus_seq_run_staged",
     "bus_seq_abort",
     "bus_seq_result",
     "bus_burst_caps",
@@ -715,6 +717,96 @@ fn xfer_events_vectors_decode_to_their_decoded_lists() {
         }
     }
     assert!(cases >= 12, "only {cases} codec vectors found");
+}
+
+// ------------------------------------------------------------------- burst
+
+/// Byte `index` of what a `~ spi_target reply=pattern:<n>` target sends
+/// (protocol/golden/README.md, "Directives").
+fn burst_pattern(index: usize) -> u8 {
+    (((index * 31) ^ (index >> 8)) & 0xff) as u8
+}
+
+/// Replay the `! BD` and `! BURST_DONE` lines of every case of `burst.txt`
+/// through a [`BurstReceiver`] and compare its verdict with each
+/// `~ expect_burst`: the host reference judges a burst as the firmware's
+/// reference receiver does (SPEC-P3-BURST AC2), loss words included.
+#[test]
+fn burst_receiver_reaches_the_golden_verdicts() {
+    let text = golden_text("burst");
+    let mut receiver = BurstReceiver::new();
+    let mut data: Vec<u8> = Vec::new();
+    let mut done: Option<BurstDone> = None;
+    let mut ok = 0usize;
+    let mut losses: BTreeSet<&'static str> = BTreeSet::new();
+    for (n, line) in text.lines().enumerate() {
+        let ctx = format!("burst.txt:{}", n + 1);
+        if line.starts_with("# --- ") {
+            receiver = BurstReceiver::new();
+            data.clear();
+            done = None;
+        } else if let Some(payload) = line.strip_prefix("< ! BD ") {
+            match protocol::parse_push_event(&format!("BD {payload}")) {
+                Ok(PushEvent::BurstData(block)) => {
+                    // A block after a loss is refused: it adds no data.
+                    if let Ok(bytes) = receiver.accept(&block) {
+                        data.extend_from_slice(bytes);
+                    }
+                }
+                Ok(other) => panic!("{ctx}: not a data block: {other:?}"),
+                Err(_) => {
+                    receiver.malformed();
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("< ! BURST_DONE") {
+            done = Some(
+                crate::bus::parse_burst_done(rest.trim()).unwrap_or_else(|e| panic!("{ctx}: {e}")),
+            );
+        } else if let Some(args) = line.strip_prefix("~ expect_burst ") {
+            let verdict = match &done {
+                Some(done) => receiver.finish(done),
+                None => Err(receiver.loss().unwrap_or(BurstLoss::Incomplete {
+                    expected: 0,
+                    got: receiver.bytes(),
+                })),
+            };
+            let args: Vec<&str> = args.split_whitespace().collect();
+            match (args[0], verdict) {
+                ("ok", Ok(bytes)) => {
+                    for arg in &args[1..] {
+                        match arg.split_once('=') {
+                            Some(("bytes", n)) => {
+                                assert_eq!(n.parse::<u32>().expect("bytes="), bytes, "{ctx}");
+                                assert_eq!(data.len(), bytes as usize, "{ctx}");
+                            }
+                            Some(("data", "pattern")) => {
+                                let want: Vec<u8> = (0..data.len()).map(burst_pattern).collect();
+                                assert_eq!(data, want, "{ctx}: data differs from the pattern");
+                            }
+                            Some(("data", hex)) => {
+                                assert_eq!(hex::encode(&data), hex, "{ctx}");
+                            }
+                            _ => panic!("{ctx}: unknown expect_burst argument {arg}"),
+                        }
+                    }
+                    ok += 1;
+                }
+                (loss, Err(found)) if loss.strip_prefix("loss=") == Some(found.name()) => {
+                    losses.insert(found.name());
+                }
+                (want, got) => panic!("{ctx}: expect_burst {want}, the receiver says {got:?}"),
+            }
+            receiver = BurstReceiver::new();
+            data.clear();
+            done = None;
+        }
+    }
+    assert_eq!(ok, 3, "the receive bursts that arrive whole");
+    assert_eq!(
+        losses.into_iter().collect::<Vec<_>>(),
+        ["incomplete", "not_done", "seq_gap"],
+        "the losses the transcript shows"
+    );
 }
 
 #[test]

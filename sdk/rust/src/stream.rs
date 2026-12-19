@@ -12,7 +12,7 @@ use crate::connection::Connection;
 use crate::error::{Result, SdkError};
 use crate::instance::{ShiftBlock, ShiftBlockSample};
 use crate::protocol::Fields;
-use crate::types::{EventBlock, InputEvent, StreamLoss, TimeKind};
+use crate::types::{BlockStream, EventBlock, InputEvent, StreamLoss, TimeKind};
 
 /// Version of the input-event block this decoder reads (high nibble of the
 /// first byte).
@@ -406,7 +406,7 @@ enum Follow {
     Next(Option<StreamLoss>),
 }
 
-fn follow(expected: Option<u16>, seq: u16) -> Follow {
+fn follow(stream: BlockStream, expected: Option<u16>, seq: u16) -> Follow {
     if let Some(expected) = expected {
         let behind = expected.wrapping_sub(seq);
         if (1..=u16::MAX / 2).contains(&behind) {
@@ -415,6 +415,7 @@ fn follow(expected: Option<u16>, seq: u16) -> Follow {
     }
     Follow::Next(match expected {
         Some(expected) if expected != seq => Some(StreamLoss::SeqGap {
+            stream,
             expected,
             got: seq,
             missing: seq.wrapping_sub(expected),
@@ -464,7 +465,7 @@ impl StreamMonitor {
     /// distance back is less than half the number space) is a duplicate: no
     /// loss, and the count does not move.
     pub fn observe(&mut self, block: &EventBlock) -> Option<StreamLoss> {
-        let loss = match follow(self.expected, block.seq) {
+        let loss = match follow(BlockStream::Inputs, self.expected, block.seq) {
             Follow::Duplicate => return None,
             Follow::Next(loss) => loss,
         };
@@ -481,7 +482,7 @@ impl StreamMonitor {
     /// Account for one decoded shift block, like [`StreamMonitor::observe`]
     /// for the input event blocks.
     pub fn observe_shift(&mut self, block: &ShiftBlock) -> Option<StreamLoss> {
-        match follow(self.shift_expected, block.seq) {
+        match follow(BlockStream::Shift, self.shift_expected, block.seq) {
             Follow::Duplicate => None,
             Follow::Next(loss) => {
                 self.shift_expected = Some(block.seq.wrapping_add(1));
@@ -494,10 +495,11 @@ impl StreamMonitor {
     /// always a loss. When its `seq` can still be read the count stays in
     /// step, so the next good block does not report the same hole again.
     pub fn observe_corrupt(&mut self, base64: &str, reason: &str) -> StreamLoss {
-        match peek_head(base64) {
+        let stream = match peek_head(base64) {
             // A damaged shift block moves only the shift numbering.
             Some((SHIFT_BLOCK_VERSION, seq, _)) => {
                 self.shift_expected = Some(seq.wrapping_add(1));
+                Some(BlockStream::Shift)
             }
             // After an END block the next one starts at 0.
             Some((BLOCK_VERSION, seq, end)) => {
@@ -506,10 +508,17 @@ impl StreamMonitor {
                 } else {
                     self.expected = Some(seq.wrapping_add(1));
                 }
+                Some(BlockStream::Inputs)
             }
-            _ => self.expected = None,
-        }
+            // The head cannot be read: which numbering broke is unknown, so
+            // both accept the next block whatever its number.
+            _ => {
+                self.resync();
+                None
+            }
+        };
         StreamLoss::Corrupt {
+            stream,
             reason: reason.to_string(),
         }
     }
@@ -743,6 +752,7 @@ mod tests {
         assert_eq!(
             m.observe(&mk(3)),
             Some(StreamLoss::SeqGap {
+                stream: BlockStream::Inputs,
                 expected: 1,
                 got: 3,
                 missing: 2
@@ -755,6 +765,7 @@ mod tests {
         assert_eq!(
             m.observe(&mk(2)),
             Some(StreamLoss::SeqGap {
+                stream: BlockStream::Inputs,
                 expected: 65530,
                 got: 2,
                 missing: 8
@@ -794,7 +805,13 @@ mod tests {
         let mut m = StreamMonitor::new();
         // head 0x12 = version 1 + END, seq 7, then cut.
         let loss = m.observe_corrupt("EgcAAA==", "x");
-        assert_matches!(loss, StreamLoss::Corrupt { .. });
+        assert_matches!(
+            loss,
+            StreamLoss::Corrupt {
+                stream: Some(BlockStream::Inputs),
+                ..
+            }
+        );
         assert_eq!(m.expected, Some(0));
         // A corrupt block without END still counts on from its seq.
         let _ = m.observe_corrupt("EAcAAA==", "x");
@@ -825,11 +842,19 @@ mod tests {
         let mut m = StreamMonitor::new();
         // seq 0 readable (head + seq), the rest cut.
         let loss = m.observe_corrupt("EAAAAA==", "x");
-        assert_matches!(loss, StreamLoss::Corrupt { .. });
+        assert_matches!(
+            loss,
+            StreamLoss::Corrupt {
+                stream: Some(BlockStream::Inputs),
+                ..
+            }
+        );
         assert_eq!(m.expected, Some(1));
         // Unreadable: the next block is accepted whatever its number.
-        let _ = m.observe_corrupt("!!!", "x");
+        let loss = m.observe_corrupt("!!!", "x");
+        assert_matches!(loss, StreamLoss::Corrupt { stream: None, .. });
         assert_eq!(m.expected, None);
+        assert_eq!(m.shift_expected, None);
         let b = EventBlock {
             seq: 9,
             stall: false,
@@ -957,6 +982,7 @@ mod tests {
         assert_eq!(
             m.observe_shift(&shift_block(3)),
             Some(StreamLoss::SeqGap {
+                stream: BlockStream::Shift,
                 expected: 1,
                 got: 3,
                 missing: 2
@@ -976,7 +1002,13 @@ mod tests {
         let mut m = StreamMonitor::new();
         // Seq 0 readable, the rest cut off.
         let loss = m.observe_corrupt("IAAABGtleXA=", "cut");
-        assert_matches!(loss, StreamLoss::Corrupt { .. });
+        assert_matches!(
+            loss,
+            StreamLoss::Corrupt {
+                stream: Some(BlockStream::Shift),
+                ..
+            }
+        );
         let next = ShiftBlock {
             seq: 1,
             function: "keyp".into(),

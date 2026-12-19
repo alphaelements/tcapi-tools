@@ -37,7 +37,10 @@
 //!   reader (and with it the responses of commands). Losses the host finds
 //!   are delivered in order as [`PushEvent::Loss`]: a gap in the block
 //!   numbers, an undecodable block, and pushes dropped because a queue was
-//!   full (reported ahead of the next push that fits).
+//!   full (reported ahead of the next push that fits). A gap names the
+//!   numbering it was found in ([`BlockStream`](crate::types::BlockStream):
+//!   input events or shift samples), and so does a damaged `! TS` block
+//!   whose head can still be read.
 //! - **Unknown events (R-E2).** An unknown or malformed push line is logged
 //!   to stderr and dropped; it is never delivered and never queued as a
 //!   response. Exceptions: a malformed `! FAILSAFE`, `! BD`, `! BURST_DONE`,
@@ -778,6 +781,7 @@ fn reader_loop(
                         deliver(
                             &subscribers,
                             &[PushEvent::Loss(StreamLoss::Corrupt {
+                                stream: None,
                                 reason: format!(
                                     "a line longer than {MAX_LINE_BYTES} bytes was discarded"
                                 ),
@@ -841,6 +845,7 @@ fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str
             let name = trimmed.split(' ').next().unwrap_or_default();
             if NEVER_SILENT_EVENTS.contains(&name) {
                 events.push(PushEvent::Loss(StreamLoss::Corrupt {
+                    stream: None,
                     reason: format!("malformed {name} event ({err}): {line}"),
                 }));
                 deliver(subscribers, &events);

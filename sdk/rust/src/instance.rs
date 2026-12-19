@@ -544,6 +544,13 @@ pub struct PwmSetResult {
 
 pub(crate) fn pwm_set_command(id: &str, set: &PwmSet) -> Result<String> {
     let mut cmd = format!("pwm set {}", check_fn_id(id)?);
+    // A `pwm set` with no key is not a command the device accepts
+    // (`ERR BAD_PARAM`); refuse it before sending (SPEC-P4-INST-011 AC1).
+    if set.freq_hz.is_none() && set.level.is_none() {
+        return Err(invalid(
+            "pwm set needs at least one of freq_hz, duty_pct and pulse_us",
+        ));
+    }
     if let Some(freq) = set.freq_hz {
         cmd.push_str(&format!(" freq_hz={freq}"));
     }
@@ -718,6 +725,13 @@ pub struct ClkStart {
 
 pub(crate) fn clk_set_command(id: &str, set: &ClkSet) -> Result<String> {
     let mut cmd = format!("clk set {}", check_fn_id(id)?);
+    // A `clk set` with no key is `ERR BAD_PARAM` on the device; refuse it
+    // before sending (SPEC-P4-INST-011 AC1).
+    if set.freq_hz.is_none() && set.duty_pct.is_none() && set.mode.is_none() {
+        return Err(invalid(
+            "clk set needs at least one of freq_hz, duty_pct and mode",
+        ));
+    }
     if let Some(freq) = set.freq_hz {
         cmd.push_str(&format!(" freq_hz={}", decimal("freq_hz", freq)?));
     }
@@ -1653,9 +1667,11 @@ mod tests {
 
     #[test]
     fn pwm_set_builds_exactly_the_keys_given() {
-        assert_eq!(
-            pwm_set_command("led0", &PwmSet::default()).unwrap(),
-            "pwm set led0"
+        // pfn-pwm.txt: `pwm set led0` with no key is ERR BAD_PARAM; the SDK
+        // refuses it without sending (SPEC-P4-INST-011 AC1).
+        assert_matches!(
+            pwm_set_command("led0", &PwmSet::default()),
+            Err(SdkError::InvalidArgument(_))
         );
         let set = PwmSet {
             freq_hz: Some(1000),
@@ -1766,9 +1782,11 @@ mod tests {
             clk_set_command("clk0", &set).unwrap(),
             "clk set clk0 freq_hz=12000000 duty_pct=50 mode=fractional"
         );
-        assert_eq!(
-            clk_set_command("clk0", &ClkSet::default()).unwrap(),
-            "clk set clk0"
+        // pfn-clk.txt: `clk set clk0` with no key is ERR BAD_PARAM; refused
+        // without sending (SPEC-P4-INST-011 AC1).
+        assert_matches!(
+            clk_set_command("clk0", &ClkSet::default()),
+            Err(SdkError::InvalidArgument(_))
         );
         let start = ClkStart {
             pulses: Some(10),

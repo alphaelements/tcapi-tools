@@ -941,7 +941,7 @@ every optional key; a key the device does not have cannot be written.
 | I2C | `i2c_caps()`, `i2c_cfg(id, &I2cCfg)` (`I2cConfig`), `i2c_read`, `i2c_write`, `i2c_write_read` (`XferResult`), `i2c_scan(id, unstick)` (`I2cScan`) |
 | UART | `uart_caps()`, `uart_cfg(id, &UartCfg)` (`UartConfig`), `uart_send(id, &[u8])` (bytes queued), `uart_rx(id, on)` |
 | Transaction | `bus_xfer(id, BusTarget, &[u8], rx, unstick)` (`XferResult`; `BusTarget` is `None`, `Addr(a)` or `Cs(n)`) |
-| Sequence | `bus_seq_caps()`, `bus_seq_begin(id)`, `bus_seq_add(id, &[SeqOp])`, `bus_seq_run(id, &[SeqOp])` (`SeqStarted`), `bus_seq_abort(id)`, `bus_seq_result(id, offset, len)` (`SeqStatus`) |
+| Sequence | `bus_seq_caps()`, `bus_seq_begin(id)`, `bus_seq_add(id, &[SeqOp])`, `bus_seq_run(id, &[SeqOp])` (`SeqStarted`; at least one operation), `bus_seq_run_staged(id)` (`SeqStarted`; runs the operations collected with `bus_seq_begin` / `bus_seq_add`), `bus_seq_abort(id)`, `bus_seq_result(id, offset, len)` (`SeqStatus`) |
 | Burst | `bus_burst_caps()`, `bus_burst_rx(...)`, `bus_burst_tx(...)`, `bus_burst_data(id, &[u8])` (free room), `bus_burst_abort(id)`, `bus_burst_stat(id)` (`BurstStat`) |
 | Stream | `xfer_diag()` (`XferDiag`) |
 
@@ -1168,6 +1168,24 @@ The device sends twelve kinds of `! ...` push lines, each a typed event:
 A gap in the block numbers, a `! TS` line that does not decode and a malformed
 `! FAILSAFE`, `! BD`, `! BURST_DONE`, `! SEQ_DONE`, `! SHIFT_CHANGE` or
 `! UART_RX` arrive as `Loss`. Any other unknown line is logged and dropped.
+
+`Loss` names the numbering it was found in. The input event blocks and the
+shift sample blocks count their `seq` apart, so `StreamLoss::SeqGap` carries
+`stream: BlockStream` (`Inputs` or `Shift`), and `StreamLoss::Corrupt` carries
+`stream: Option<BlockStream>` (the numbering of a damaged `! TS` block when its
+head can still be read, `None` for any other damaged line). The wire name of
+`BlockStream` is `inputs` / `shift`.
+
+A receive burst is judged by the host, not by the transport. The SDK decodes
+each `! BD` block (`BurstBlock`) and the `! BURST_DONE` notice, and gives the
+caller a `BurstReceiver` (the reference of the firmware's `vbus::burst::Receiver`):
+make one when a `bus burst rx` starts, `accept(&block)` every `BurstData` (it
+returns that block's data, or the `BurstLoss`), `malformed()` for a `! BD` line
+that did not decode, and `finish(&done)` with the `BurstDone` (the byte and block
+counts, the last block, `lost`, `state=done`). A loss stays: no block after it is
+data. `BurstLoss::name()` gives the words of the golden transcripts (`seq_gap`,
+`offset_gap`, `after_end`, `incomplete`, `lost`, `not_done`, `malformed`). The
+other SDKs write the same class with the same words.
 
 ### Rust
 
