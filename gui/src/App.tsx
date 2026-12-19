@@ -11,10 +11,12 @@ import { DevicePanel } from "./components/panels-device";
 import { GpioMonitor } from "./components/panels-gpio";
 import { OutputControl, PinMapEditor } from "./components/panels-output-map";
 import { PatternEditor, TimestampViewer } from "./components/panels-pattern-ts";
+import { FunctionsPanel } from "./components/panels-functions";
 import { SafetyBanners, SafetyPanel } from "./components/panels-safety";
+import { SyncPanel } from "./components/panels-sync";
 import { SettingsPanel, useTweaks } from "./components/settings";
 import { WaveformViewer } from "./components/waveform";
-import { NUM_PINS, TcapiStore, useStore } from "./store/store";
+import { fmt, NUM_PINS, TcapiStore, useStore } from "./store/store";
 
 const DENSITY: Record<string, { pad: string; gap: string; row: string; fs: string }> = {
   compact: { pad: "9px", gap: "7px", row: "26px", fs: "12.5px" },
@@ -98,6 +100,27 @@ function Logo() {
   );
 }
 
+// ---------- event stream loss ----------
+/// Events the stream lost (a gap in the block numbers, a block that did not
+/// decode, a full queue, or what the device counted) are shown until the user
+/// dismisses them: a waveform with holes must not look complete.
+function StreamLossBanner() {
+  useStore(["pins", "conn"]);
+  const loss = TcapiStore.get().streamLoss;
+  if (loss.notices.length === 0) return null;
+  return (
+    <div role="alert" data-testid="stream-loss" style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "6px 12px", fontSize: 11.5, flex: "none", background: "color-mix(in oklab, #fbbf24 14%, var(--surface))", borderBottom: "1px solid color-mix(in oklab, #fbbf24 40%, transparent)" }}>
+      <span className="dot-led busy" style={{ marginTop: 4 }}></span>
+      <div style={{ flex: 1 }}>
+        <strong>Input events were lost</strong>
+        {loss.events > 0 && <span data-testid="stream-loss-events"> ({loss.events} events)</span>}
+        {loss.notices.slice(-3).map((n, i) => <div key={i} className="mono" style={{ fontSize: 10.5, color: "var(--text-secondary)" }}>{n}</div>)}
+      </div>
+      <button className="btn sm" data-testid="stream-loss-dismiss" onClick={() => TcapiStore.clearStreamLoss()}>Dismiss</button>
+    </div>
+  );
+}
+
 // ---------- right sidebar tabs ----------
 function RightDock() {
   useStore(["conn", "pattern", "safety"]);
@@ -109,6 +132,10 @@ function RightDock() {
     ["pattern", "Pattern", PatternEditor],
     ["ts", "Timestamp", TimestampViewer],
   ];
+  // The sync tab needs the device's sync feature bit; function instances
+  // belong to every connected device of the map v3 wire.
+  if (S.connStatus === "connected" && S.capabilities?.sync) tabs.push(["sync", "Sync", SyncPanel]);
+  if (S.connStatus === "connected") tabs.push(["functions", "Functions", FunctionsPanel]);
   // Firmware without the safety feature bits has no safety tab at all.
   if (S.connStatus === "connected" && TcapiStore.safetyFeatures().any) {
     tabs.push(["safety", "Safety", SafetyPanel]);
@@ -150,6 +177,7 @@ function StatusBar({ fps }: { fps: number }) {
       <SbItem accent>{connected ? "● " + (S.version ? "fw " + S.version.fw : "") : "○ offline"}</SbItem>
       <SbItem>map {outCount}o/{NUM_PINS - outCount}i</SbItem>
       <SbItem>sub {S.subscribed ? "ON" : "off"}</SbItem>
+      {connected && S.streamKind && <SbItem><span data-testid="status-time-kind">time {S.streamKind}</span></SbItem>}
       {safety && (
         <SbItem>
           <span data-testid="status-safety" style={{ color: safety.failsafe ? "var(--warn)" : "inherit" }}>
@@ -161,7 +189,7 @@ function StatusBar({ fps }: { fps: number }) {
       <SbItem>scope {S.monitored.size}ch</SbItem>
       <div style={{ flex: 1 }} />
       <SbItem>{fps} fps</SbItem>
-      <SbItem>{"tick " + TcapiStore.tickNs() + " ns"}</SbItem>
+      <SbItem>{"step clock " + fmt.hz(TcapiStore.patternTickHz())}</SbItem>
       <SbItem accent>Tcapi-DIO SDK 0.1.0</SbItem>
     </div>
   );
@@ -212,6 +240,7 @@ function App() {
     <div style={rootStyle}>
       <MenuBar onOpenSettings={() => setSettingsOpen(true)} />
       <SafetyBanners />
+      <StreamLossBanner />
       <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
         {/* left */}
         <div style={{ width: leftW, flex: "none", background: "var(--surface)", borderRight: "0", minWidth: 0 }}>

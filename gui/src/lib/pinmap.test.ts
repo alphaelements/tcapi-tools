@@ -240,3 +240,52 @@ describe("all eight keys round-trip through channel edits", () => {
     expect(channelConfig(m, 3).edge).toBe(false);
   });
 });
+
+// The `map stage` lines of a map are the ones the dio golden transcripts send
+// (same row breaks), so the GUI applies a pin map the way the SDK does.
+import { mapStageLines } from "./pinmap";
+import { parseGolden } from "./golden";
+
+const versionInfo = import.meta.glob<string>("../../../protocol/golden/version-info.txt", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+describe("mapStageLines", () => {
+  it("gives the stage lines of the golden `caps follows the direction mask` case", () => {
+    const cases = parseGolden("version-info.txt", Object.values(versionInfo)[0]);
+    const golden = cases.find((c) => c.title.startsWith("caps follows the direction mask"));
+    expect(golden).toBeDefined();
+    const requests = (golden?.items ?? []).flatMap((i) =>
+      i.kind === "request" && i.line.startsWith("map stage") ? [i.line] : [],
+    );
+    const map = { ...PIN_MAP_DEFAULT, direction: 0x3, pull_down: (VALID_DIO_MASK & ~0x3) >>> 0, edge: (VALID_DIO_MASK & ~0x3) >>> 0 };
+    expect(mapStageLines(map)).toEqual(requests);
+  });
+
+  it("states an output with its default and inversion, an input with pull and edge", () => {
+    const map = {
+      ...PIN_MAP_DEFAULT,
+      direction: 0x5,
+      out_default: 0x1,
+      out_polarity: 0x4,
+      pull_up: 0x2,
+      pull_down: (VALID_DIO_MASK & ~0x7) >>> 0,
+      in_polarity: 0x8,
+      edge: (VALID_DIO_MASK & ~0x7 & ~0x10) >>> 0,
+    };
+    const text = mapStageLines(map).join("|");
+    expect(text).toContain("GP0=dir=out,def=true,invert=false");
+    expect(text).toContain("GP2=dir=out,def=false,invert=true");
+    expect(text).toContain("GP1=dir=in,pull=up,invert=false,edge=false");
+    expect(text).toContain("GP3=dir=in,pull=down,invert=true,edge=true");
+    expect(text).toContain("GP4=dir=in,pull=down,invert=false,edge=false");
+  });
+
+  it("never exceeds the 256 byte line limit", () => {
+    for (const line of mapStageLines({ ...PIN_MAP_DEFAULT, direction: VALID_DIO_MASK })) {
+      expect(line.length).toBeLessThanOrEqual(256);
+    }
+  });
+});

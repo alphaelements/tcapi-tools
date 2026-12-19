@@ -7,7 +7,7 @@ test("REPL sends raw commands and logs the response", async ({ page }) => {
   await repl.fill("caps");
   await repl.press("Enter");
   await expect(
-    page.getByText("OK dio=25 out=12 in=13 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x000000ff").last(),
+    page.getByText("OK dio=25 out=12 in=13 tick_hz=150000000 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x000001ff evbuf=16384 warp_max=1500000000").last(),
   ).toBeVisible();
   // History recall with ArrowUp.
   await repl.press("ArrowUp");
@@ -52,7 +52,7 @@ test("settings: accent change applies immediately and persists", async ({ page }
 
 test("status bar shows clock, sdk version and firmware", async ({ page }) => {
   await connect(page);
-  await expect(page.getByText("tick 200 ns")).toBeVisible();
+  await expect(page.getByText("step clock 5 MHz")).toBeVisible();
   await expect(page.getByText(/Tcapi-DIO SDK/)).toBeVisible();
   await expect(page.getByText("● fw 0.1.3")).toBeVisible();
 });

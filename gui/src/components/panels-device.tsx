@@ -4,7 +4,7 @@
 // ESM/TSX conversion; structure and inline styles unchanged).
 // ============================================================
 import { useState } from "react";
-import { DeviceEntry, TcapiStore, useStore } from "../store/store";
+import { DeviceEntry, fmt, TcapiStore, useStore } from "../store/store";
 
 function StatusPill() {
   useStore(["conn"]);
@@ -52,7 +52,8 @@ function DeviceCard({ dev }: { dev: DeviceEntry }) {
         <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border-soft)", display: "grid", gridTemplateColumns: "1fr 1fr", gap: "5px 8px" }}>
           <Info k="proto" v={S.version?.proto} />
           <Info k="pins" v={S.capabilities?.pins} />
-          <Info k="tick" v={S.capabilities?.tickNs + " ns"} />
+          <Info k="tick" v={S.capabilities ? fmt.hz(S.capabilities.tickHz) : undefined} />
+          <Info k="step clock" v={S.capabilities ? fmt.hz(S.capabilities.patternTickHz) : undefined} />
           <Info k="pattern" v={S.capabilities?.maxPattern} />
         </div>
       )}

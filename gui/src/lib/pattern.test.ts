@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  PATTERN_TICK_NS,
+  PATTERN_TICK_HZ,
   formatHold,
   holdTicksFromNs,
   parseHoldInput,
@@ -9,17 +9,25 @@ import {
   ticksToNs,
 } from "./pattern";
 
-describe("hold conversion (one tick = 200 ns)", () => {
+describe("hold conversion (pattern tick 5 MHz = 200 ns)", () => {
   it("converts whole nanoseconds to ticks", () => {
-    expect(PATTERN_TICK_NS).toBe(200);
+    expect(PATTERN_TICK_HZ).toBe(5_000_000);
     expect(holdTicksFromNs(200)).toBe(1);
     expect(holdTicksFromNs(1000)).toBe(5);
     expect(holdTicksFromNs(200_000)).toBe(1000);
   });
 
-  it("follows the device tick_ns when it is not 200", () => {
-    expect(holdTicksFromNs(400, 100)).toBe(4);
-    expect(() => holdTicksFromNs(150, 100)).toThrow(/100 ns/);
+  it("follows the device pattern_tick_hz when it is not 5 MHz", () => {
+    // 10 MHz: one tick is 100 ns.
+    expect(holdTicksFromNs(400, 10_000_000)).toBe(4);
+    expect(() => holdTicksFromNs(150, 10_000_000)).toThrow(/100 ns/);
+    // 2.5 MHz: one tick is 400 ns.
+    expect(holdTicksFromNs(1200, 2_500_000)).toBe(3);
+  });
+
+  it("keeps whole-number math for large holds (no float rounding)", () => {
+    expect(holdTicksFromNs(0xffffffff * 200)).toBe(0xffffffff);
+    expect(() => holdTicksFromNs(0xffffffff * 200 + 200)).toThrow(/range/);
   });
 
   it("rejects holds that are not a multiple of the tick (never rounds)", () => {
@@ -43,13 +51,13 @@ describe("hold conversion (one tick = 200 ns)", () => {
   it("converts ticks to nanoseconds", () => {
     expect(ticksToNs(5)).toBe(1000);
     expect(ticksToNs(1)).toBe(200);
-    expect(ticksToNs(3, 100)).toBe(300);
+    expect(ticksToNs(3, 10_000_000)).toBe(300);
   });
 
   it("formats a hold as `N ticks (M ns)`", () => {
     expect(formatHold(1)).toBe("1 ticks (200 ns)");
     expect(formatHold(1000)).toBe("1000 ticks (200000 ns)");
-    expect(formatHold(5, 100)).toBe("5 ticks (500 ns)");
+    expect(formatHold(5, 10_000_000)).toBe("5 ticks (500 ns)");
   });
 });
 

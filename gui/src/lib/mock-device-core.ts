@@ -1,23 +1,26 @@
 // ============================================================
-// mock-device-core.ts — virtual Tcapi-DIO speaking the v2 text protocol
+// mock-device-core.ts — virtual Tcapi-DIO speaking the dio main wire
 //
 // The model behind the browser-only mock device (mock-device.ts). It is a
 // text-line device: `execute("map get")` returns the wire lines a firmware
-// would answer, so everything the GUI sees from the mock has the exact v2
-// wire format. Behaviour is pinned to the golden transcripts
+// would answer, so everything the GUI sees from the mock has the exact wire
+// format of the dio main protocol: times are ticks of the 150 MHz time base
+// (`caps tick_hz`), `ts get` rows are `in= t= k=`, `subscribe on` pushes
+// `! TS <base64>` event blocks, a map is staged, checked and committed (the
+// single-line replacement of the v2 wire is gone). Behaviour is pinned to the golden transcripts
 // (`protocol/golden/*.txt`, replayed by mock-device-golden.test.ts), which
-// are the single source of truth for v2.
+// are the single source of truth.
 //
 // Time is virtual: the owner moves it with `advanceTo` / `advance`. Pattern
-// steps, `! PATTERN_DONE` and input timestamps follow that clock, so tests
-// are deterministic and the app drives it from the wall clock.
+// steps, `! PATTERN_DONE`, input timestamps and the event stream follow that
+// clock, so tests are deterministic and the app drives it from the wall clock.
 //
-// `sync *` models a single device's own state machine and sync-relative
-// timestamps (protocol/golden/sync.txt); it does not model a real multi-unit
-// bus, so there is no `syncEdge()` propagation between two MockDeviceCore
-// instances -- a test that wants a slave clocking from a master's edge calls
-// `syncEdge()` on the slave directly once the scenario decides a master
-// elsewhere on the bus produced one.
+// `sync *` models one device's own state machine and the servo against an
+// ideal clock (protocol/golden/sync.txt): a master hears its own pulses, a
+// slave hears the pulse train an external master sends (`syncTrain`). The
+// servo runs from the pulse count and the silence since the last pulse; clock
+// offsets (`clock_ppm`), pulse widths and the PIO-latched `sync start_at` are
+// not modelled.
 //
 // The safety functions (docs/30-usb-protocol.md section 12 of the firmware,
 // protocol/golden/safety.txt) are modelled too: the watchdog and the failsafe
@@ -40,6 +43,7 @@ import {
 } from "./features";
 import { PIN_MAP_DEFAULT, type WirePinMap } from "./pinmap";
 import { VALID_DIO_MASK } from "./pins";
+import { encodeTsLine, type TimeKindCode, type TsEvent } from "./ts-block";
 
 export const FW_VERSION = "0.1.3";
 export const PROTO_VERSION = 2;
@@ -58,15 +62,48 @@ const COMMAND_FEATURE: Readonly<Record<string, number>> = {
   pads: FEAT_PADS,
 };
 const DIO = 25;
-const TS_RES_NS = 40;
-const TICK_NS = 200;
+/// Frequency of the device time base (`caps tick_hz`): every time on the wire
+/// is a count of these ticks.
+export const TICK_HZ = 150_000_000;
+/// Frequency of the pattern step clock (`caps pattern_tick_hz`): the unit of
+/// a step's hold.
+export const PATTERN_TICK_HZ = 5_000_000;
+/// Nanoseconds of one pattern tick (200 ns at 5 MHz).
+const PATTERN_TICK_NS = 1_000_000_000 / PATTERN_TICK_HZ;
 /// Fixed PIO overhead paid by every pattern step (R-PT5).
 const STEP_OVERHEAD_NS = 133;
 const PATTERN_MAX = 256;
-const TS_RING = 256;
-const TS_GET_MAX = 85;
+/// Timestamp ring capacity (`caps ring`).
+const TS_RING = 16384;
+/// Largest `ts get` the protocol answers in one response.
+const TS_GET_MAX = 63;
+/// Capacity of the device event buffer behind `subscribe on` (`caps evbuf`).
+const EVBUF = 16384;
+const SYNC_PERIOD_MIN = 1000;
+const SYNC_PERIOD_MAX = 1_500_000_000;
+const SYNC_PERIOD_DEFAULT = 150_000;
+const WARP_MAX = 1_500_000_000;
 const MAX_LINE_BYTES = 256;
 const DEVNUM_UNASSIGNED = 255;
+/// A block of the event stream leaves at once when this many events wait.
+const STREAM_EVENTS_TRIGGER = 128;
+/// ... or this long after the last block left.
+const STREAM_FLUSH_NS = 2_000_000;
+/// Pulses a sync servo must hear on its grid before it locks (the first one,
+/// the marker, is the origin).
+const SYNC_LOCK_PULSES = 33;
+/// Periods without a pulse after which a locked servo holds over.
+const SYNC_HOLDOVER_PERIODS = 4;
+/// How long a held estimate stays valid after the last pulse (222 ms).
+const SYNC_GUARANTEE_TICKS = (222 * TICK_HZ) / 1000;
+/// Ticks in one millisecond.
+const TICKS_PER_MS = TICK_HZ / 1000;
+
+/// The ticks of the device time base at virtual time `ns` (150 MHz: 3 ticks
+/// per 20 ns; whole ticks only).
+export function ticksAt(ns: number): number {
+  return Math.floor((ns * 3) / 20);
+}
 
 export const HELP_LINES: readonly string[] = [
   "  version                                  Get firmware version",
@@ -74,14 +111,15 @@ export const HELP_LINES: readonly string[] = [
   "  info                                     Get device UID and number",
   "  devnum <n>                               Set device number (0-254, 255=clear)",
   "  ping <u32>                               Echo a number",
-  "  map get|set|save|default                 Pin map operations",
+  "  map get|save|default|stage|check|commit|usage  Pin map operations",
   "  read                                     Read all inputs",
   "  write <val> <mask>                       Set outputs",
   "  state                                    Get inputs and outputs",
   "  pattern add|run|stop|reset|status        Output pattern operations",
   "  ts arm|disarm|get|status                 Timestamp operations",
   "  subscribe on|off                         Input change events",
-  "  sync arm|master|start|stop|disarm|count  Multi-device clock sync",
+  "  sync arm|master|start|stop|disarm        Multi-device time sync",
+  "  sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time",
   "  wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)",
   "  safety                                   Get the safety state",
   "  failsafe clear                           Release the failsafe latch",
@@ -115,10 +153,13 @@ export class UnsupportedCommand extends Error {}
 /// Device error answered as `ERR <name>`.
 class DeviceError extends Error {
   /// `data` is the `key=value` tail of the errors that carry some
-  /// (`ERR EXCLUSIVE group=<i> mask=0x%08x`).
+  /// (`ERR EXCLUSIVE group=<i> mask=0x%08x`); `lines` are the continuation
+  /// lines of a counted error (`ERR BAD_MAP count=<n>`), each already in its
+  /// wire form (two spaces and the payload).
   constructor(
     readonly code: string,
     readonly data: string = "",
+    readonly lines: readonly string[] = [],
   ) {
     super(code);
   }
@@ -135,11 +176,32 @@ function exclusiveViolation(state: number, groups: readonly number[]): DeviceErr
 
 type EdgeMode = "rising" | "falling" | "both";
 type PatternState = "idle" | "loaded" | "running" | "done";
-/// `sync *` state machine (protocol/golden/sync.txt):
-///   idle --arm--> slave-armed --sync_edge--> slave-clocking
-///   idle --master--> master-armed --start--> master-clocking --stop--> idle
-///   disarm: any state -> idle, always OK
-type SyncState = "idle" | "slave-armed" | "slave-clocking" | "master-armed" | "master-clocking";
+/// Role of the device in `sync *` (protocol/golden/sync.txt):
+///   none --arm--> slave (hears an external master's pulses)
+///   none --master [period]--> master-ready --start--> master-sending
+///   master-ready | master-sending --stop--> master-stopped
+///   disarm: any role -> none, always OK
+type SyncRole = "none" | "slave" | "master-ready" | "master-sending" | "master-stopped";
+/// State of the sync servo (`sync status state=`).
+export type SyncServoState = "unsynced" | "acquiring" | "locked" | "holdover";
+
+/// A train of sync pulses on GP28: pulse n rises at `startTick + n * period`
+/// (the first one, the marker, is the origin of the global time). `stopTick`
+/// ends it: only pulses that rise before it are sent.
+interface PulseTrain {
+  startTick: number;
+  period: number;
+  stopTick: number | null;
+}
+
+/// What the servo made of the pulses it heard, at one instant.
+interface ServoView {
+  state: SyncServoState;
+  seenTick: number;
+  holdoverMs: number;
+  /// Origin of the global time (the marker's tick) while locked or holding.
+  origin: number;
+}
 
 interface Step {
   out: number;
@@ -147,11 +209,39 @@ interface Step {
 }
 interface TsEntry {
   inputs: number;
+  /// Time on the device's own tick counter.
+  ticks: number;
+}
+
+/// Where a map draft comes from: the rows of `map stage`.
+interface Draft {
   count: number;
-  /// 40 ns phase within the microsecond, 0..24; only meaningful while `sync`.
-  phase: number;
-  /// Whether `count`/`phase` are sync-clock-relative (`s=1`) or wall-clock (`s=0`).
-  sync: boolean;
+  rows: (string | undefined)[];
+}
+
+/// The errors the simulator can be told to answer once (`~ fault map_*`).
+export type MapFault = "map_no_resource" | "map_bad_map" | "map_busy";
+
+/// The kinds of function instance the model carries in a map and answers
+/// `set` / `start` / `stop` / `state` for. The other kinds need the
+/// allocator of the firmware (engines, DMA channels, buffer); a map with one
+/// is refused as not modelled.
+const INSTANCE_KINDS: readonly string[] = ["pwm", "servo", "clk", "clk_count"];
+
+/// One block of the event stream that has not left yet.
+interface StreamState {
+  seq: number;
+  /// Reference instant of the next block and the pins at that instant.
+  refTicks: number;
+  refPins: number;
+  refKind: TimeKindCode;
+  pending: TsEvent[];
+  /// Virtual time (ns) of the last block that left (or of the subscribe).
+  lastSendNs: number;
+  /// The next block carries the STALL flag (a capture restarted).
+  stall: boolean;
+  /// Lines of blocks closed between two polls; they leave at the next poll.
+  held: string[];
 }
 
 export interface MockDeviceOptions {
@@ -202,64 +292,234 @@ function popcount(mask: number): number {
   return bitsOf(mask).length;
 }
 
-const MAP_KEYS = ["flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge"] as const;
+/// One pin of a map draft: `GP<n>=dir=in,pull=up,invert=true,edge=false`.
+interface DraftPin {
+  dir: "in" | "out";
+  pull: "up" | "down" | "none" | null;
+  def: boolean | null;
+  invert: boolean | null;
+  edge: boolean | null;
+}
 
-function parseMapArgs(args: string[]): WirePinMap {
-  const vals = new Map<string, number>();
-  for (const tok of args) {
-    const eq = tok.indexOf("=");
-    if (eq <= 0) throw new DeviceError("BAD_PARAM");
-    const key = tok.slice(0, eq).toLowerCase();
-    const value = u32(tok.slice(eq + 1));
-    if (vals.has(key)) throw new DeviceError("BAD_PARAM");
-    if (key === "v") {
-      if (value !== PROTO_VERSION) throw new DeviceError("BAD_PARAM");
-      vals.set(key, value);
-    } else if ((MAP_KEYS as readonly string[]).includes(key)) {
-      vals.set(key, value);
-    } else {
-      throw new DeviceError("BAD_PARAM");
+function badMap(word: string): DeviceError {
+  return new DeviceError("BAD_MAP", word);
+}
+
+function draftBool(value: string): boolean {
+  const v = value.toLowerCase();
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  throw badMap("value");
+}
+
+function parseDraftPin(attrs: string): DraftPin {
+  const pin: DraftPin = { dir: "in", pull: null, def: null, invert: null, edge: null };
+  let dirGiven = false;
+  for (const attr of attrs.split(",")) {
+    const eq = attr.indexOf("=");
+    if (eq <= 0) throw badMap("syntax");
+    const key = attr.slice(0, eq).toLowerCase();
+    const value = attr.slice(eq + 1);
+    switch (key) {
+      case "dir":
+        if (value !== "in" && value !== "out") throw badMap("value");
+        pin.dir = value;
+        dirGiven = true;
+        break;
+      case "pull":
+        if (value !== "up" && value !== "down" && value !== "none") throw badMap("value");
+        pin.pull = value;
+        break;
+      case "def":
+      case "default":
+        pin.def = draftBool(value);
+        break;
+      case "invert":
+        pin.invert = draftBool(value);
+        break;
+      case "edge":
+        pin.edge = draftBool(value);
+        break;
+      default:
+        throw badMap("key");
     }
   }
-  for (const key of MAP_KEYS) if (!vals.has(key)) throw new DeviceError("BAD_PARAM");
-  const get = (k: string) => vals.get(k) as number;
-  return {
-    flags: get("flags"),
-    direction: get("dir"),
-    pull_up: get("pu"),
-    pull_down: get("pd"),
-    out_default: get("def"),
-    out_polarity: get("opol"),
-    in_polarity: get("ipol"),
-    edge: get("edge"),
+  if (!dirGiven) throw badMap("syntax");
+  // R-M1: an output carries no pull and no edge capture; an input no default.
+  if (pin.dir === "out" && (pin.pull !== null || pin.edge !== null)) throw badMap("pins");
+  if (pin.dir === "in" && pin.def !== null) throw badMap("pins");
+  return pin;
+}
+
+/// A function instance of a map: what the draft says of it.
+interface FnInstance {
+  id: string;
+  kind: string;
+  /// The items of its section, the text two drafts are compared by.
+  spec: string;
+  /// The DIO pins it takes (every `GP<n>` value of its items).
+  pins: number;
+  /// Started: by `autostart=true` in the map, or by its `start` command.
+  running: boolean;
+  /// The value in effect (`<kind> state actual=`): Hz, duty % or pulse µs.
+  actual?: number;
+}
+
+/// The one error line of a pin two owners claim: `pin=7 owner=fn.pwm0`.
+function ownerLine(gp: number, owner: string): string {
+  return `  pin=${gp} owner=fn.${owner}`;
+}
+
+/// Read the text of a v3 map draft (`docs/20-pin-map.md`): the `[pins]`
+/// section into a map (an unlisted pin is an input with pull-down, no
+/// inversion and the edge capture on) and the `[fn.<id>]` sections into
+/// function instances. The first item must be `version=3`. A pin taken twice
+/// (by two instances, or by an instance and `[pins]`) is one `ERR BAD_MAP
+/// count=<n>` listing every such pin, lowest first, with its first owner.
+function parseDraft(text: string): { map: WirePinMap; fns: FnInstance[] } {
+  const items = text.split(";").map((item) => item.trim());
+  if (items[0] !== "version=3") throw badMap("version");
+  let section: "pins" | "fn" | "target" | null = null;
+  let pinsSeen = false;
+  const fns: FnInstance[] = [];
+  const specs: string[][] = [];
+  const pins = new Map<number, DraftPin>();
+  for (const item of items.slice(1)) {
+    if (item === "") continue;
+    if (item.startsWith("[")) {
+      if (!item.endsWith("]")) throw badMap("syntax");
+      const name = item.slice(1, -1);
+      if (name === "pins") {
+        if (pinsSeen) throw badMap("section");
+        pinsSeen = true;
+        section = "pins";
+      } else if (/^fn\.[A-Za-z0-9_]+$/.test(name)) {
+        const id = name.slice("fn.".length);
+        if (fns.some((f) => f.id === id)) throw badMap("duplicate");
+        fns.push({ id, kind: "", spec: "", pins: 0, running: false });
+        specs.push([]);
+        section = "fn";
+      } else if (/^target\.[A-Za-z0-9_]+$/.test(name)) {
+        section = "target";
+      } else {
+        throw badMap("section");
+      }
+      continue;
+    }
+    if (section === null) throw badMap("syntax");
+    if (section === "fn") {
+      const fn = fns[fns.length - 1];
+      specs[specs.length - 1].push(item);
+      const eq = item.indexOf("=");
+      if (eq <= 0) throw badMap("syntax");
+      const key = item.slice(0, eq);
+      const value = item.slice(eq + 1);
+      if (key === "kind") fn.kind = value;
+      else if (key === "autostart") fn.running = value === "true";
+      else if (/^GP\d+(,GP\d+)*$/i.test(value)) {
+        for (const tok of value.split(",")) {
+          const gp = Number(tok.slice(2));
+          if (gp > 31 || ((VALID_DIO_MASK >>> gp) & 1) === 0) throw badMap("pin");
+          fn.pins = (fn.pins | (1 << gp)) >>> 0;
+        }
+      }
+      continue;
+    }
+    if (section !== "pins") continue;
+    const m = /^GP(\d+)=(.*)$/i.exec(item);
+    if (!m) throw badMap("syntax");
+    const gp = Number(m[1]);
+    if (gp > 31 || ((VALID_DIO_MASK >>> gp) & 1) === 0) throw badMap("pin");
+    if (pins.has(gp)) throw badMap("pin");
+    pins.set(gp, parseDraftPin(m[2]));
+  }
+  fns.forEach((fn, i) => {
+    if (fn.kind === "") throw badMap("kind");
+    fn.spec = specs[i].join(";");
+  });
+  // Pins claimed twice: the first owner is named, every pin is listed.
+  const owner = new Map<number, string>();
+  const conflicts: string[] = [];
+  const claim = (gp: number, id: string) => {
+    const first = owner.get(gp);
+    if (first === undefined) owner.set(gp, id);
+    else if (!conflicts.some((c) => c.startsWith(`  pin=${gp} `))) conflicts.push(ownerLine(gp, first));
   };
+  for (const fn of fns) for (const gp of bitsOf(fn.pins)) claim(gp, fn.id);
+  for (const gp of pins.keys()) {
+    const first = owner.get(gp);
+    if (first !== undefined && !conflicts.some((c) => c.startsWith(`  pin=${gp} `))) {
+      conflicts.push(ownerLine(gp, first));
+    }
+  }
+  if (conflicts.length > 0) {
+    conflicts.sort((a, b) => Number(/pin=(\d+)/.exec(a)?.[1]) - Number(/pin=(\d+)/.exec(b)?.[1]));
+    throw new DeviceError("BAD_MAP", `count=${conflicts.length}`, conflicts);
+  }
+  const map: WirePinMap = { ...PIN_MAP_DEFAULT };
+  for (const fn of fns) {
+    // A pin an instance owns is in no mask of the digital I/O part.
+    map.pull_down = (map.pull_down & ~fn.pins) >>> 0;
+    map.edge = (map.edge & ~fn.pins) >>> 0;
+  }
+  for (const [gp, pin] of pins) {
+    const bit = (1 << gp) >>> 0;
+    const clear = (mask: number) => (mask & ~bit) >>> 0;
+    map.pull_down = clear(map.pull_down);
+    map.edge = clear(map.edge);
+    if (pin.dir === "out") {
+      map.direction = (map.direction | bit) >>> 0;
+      if (pin.def === true) map.out_default = (map.out_default | bit) >>> 0;
+      if (pin.invert === true) map.out_polarity = (map.out_polarity | bit) >>> 0;
+    } else {
+      if (pin.pull === "up") map.pull_up = (map.pull_up | bit) >>> 0;
+      else if (pin.pull !== "none") map.pull_down = (map.pull_down | bit) >>> 0;
+      if (pin.invert === true) map.in_polarity = (map.in_polarity | bit) >>> 0;
+      if (pin.edge !== false) map.edge = (map.edge | bit) >>> 0;
+    }
+  }
+  return { map, fns };
 }
 
-/// R-M1: every rule the device checks on `map set`.
-function validateMap(m: WirePinMap): void {
-  const outputs = m.direction;
-  const inputs = (VALID_DIO_MASK & ~m.direction) >>> 0;
-  const within = (value: number, allowed: number) => (value & ~allowed) === 0;
-  const ok =
-    m.flags === 0 &&
-    within(m.direction, VALID_DIO_MASK) &&
-    within(m.pull_up, inputs) &&
-    within(m.pull_down, inputs) &&
-    (m.pull_up & m.pull_down) === 0 &&
-    within(m.out_default, outputs) &&
-    within(m.out_polarity, outputs) &&
-    within(m.in_polarity, inputs) &&
-    within(m.edge, inputs);
-  if (!ok) throw new DeviceError("BAD_MAP");
-}
-
-function mapText(m: WirePinMap): string {
+function mapText(m: WirePinMap, fnCount: number): string {
   return (
-    `v=${PROTO_VERSION} flags=${hex2(m.flags)} dir=${hex8(m.direction)} pu=${hex8(m.pull_up)} ` +
+    `v=3 fn_count=${fnCount} flags=${hex2(m.flags)} dir=${hex8(m.direction)} pu=${hex8(m.pull_up)} ` +
     `pd=${hex8(m.pull_down)} def=${hex8(m.out_default)} opol=${hex8(m.out_polarity)} ` +
     `ipol=${hex8(m.in_polarity)} edge=${hex8(m.edge)}`
   );
 }
+
+/// `caps fn` rows (protocol/golden/map-v3.txt): one per function kind the
+/// device knows. Served in pages of `FN_CAPS_PAGE` rows (the golden's page
+/// size at the 1024-byte payload limit).
+const FN_CAPS: readonly string[] = [
+  "  kind=spi ver=1 signals=sck,mosi,miso,cs pins=0x0c7fffff cs_max=4 freq_hz_min=1000 freq_hz_max=18750000 safety=n/a time=none burst_buf=8192",
+  "  kind=i2c ver=1 signals=sda,scl pins=0x0c7fffff freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 xfer_max=128 safety=n/a time=none burst_buf=8192",
+  "  kind=pwm ver=1 signals=out pins=0x007fffff share_group=pwm_slice freq_hz_min=9 freq_hz_max=25000000 duty_steps_min=10000 safety=stop_low time=pio tick_ns=6",
+  "  kind=servo ver=1 signals=out pins=0x007fffff share_group=pwm_slice period_ns_default=20000000 pulse_us_min=500 pulse_us_max=2500 step_ns=500 safety=stop_low time=none",
+  "  kind=clk ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 safety=stop_low time=none",
+  "  kind=clk_count ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 pulses_max=4294967295 safety=stop_low time=none",
+  "  kind=shift_in ver=1 signals=clk,data,load pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 safety=n/a time=none",
+  "  kind=shift_in_per ver=1 signals=clk,data,load pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 period_us_min=100 period_us_max=20000000 safety=n/a time=pio tick_ns=6",
+  "  kind=shift_out ver=1 signals=clk,data,latch,oe,clear pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 safety=stop_low time=none",
+  "  kind=uart ver=1 signals=tx,rx pins=0x0c7fffff baud_min=300 baud_max=1000000 format=8n1 safety=stop_high time=none",
+];
+/// Rows of the first `caps fn` page (the next page starts at this kind).
+const FN_CAPS_PAGE = 6;
+
+/// `map usage` rows of a map without function instances.
+const MAP_USAGE_EMPTY: readonly string[] = [
+  "  kind=spi left=3 buf_used=0 buf_total=192",
+  "  kind=i2c left=1 buf_used=0 buf_total=192",
+  "  kind=pwm left=8 buf_used=0 buf_total=192",
+  "  kind=servo left=8 buf_used=0 buf_total=192",
+  "  kind=clk left=3 buf_used=0 buf_total=192",
+  "  kind=clk_count left=3 buf_used=0 buf_total=192",
+  "  kind=shift_in left=2 buf_used=0 buf_total=192",
+  "  kind=shift_in_per left=1 buf_used=0 buf_total=192",
+  "  kind=shift_out left=2 buf_used=0 buf_total=192",
+  "  kind=uart left=1 buf_used=0 buf_total=192",
+];
 
 function parseStep(tok: string): Step {
   const parts = tok.split(":");
@@ -285,7 +545,12 @@ export class MockDeviceCore {
   private latch = 0;
   /// Physical level of the input pins (raw, DIO bits only).
   private phys = 0;
-  private subscribed = false;
+  /// The event stream of `subscribe on`, null while not subscribed.
+  private stream: StreamState | null = null;
+  /// Blocks the stream sent since boot (`xfer diag blocks=`).
+  private blocksSent = 0;
+  /// Most events the stream's buffer held at one time (`xfer diag maxused=`).
+  private streamMaxUsed = 0;
   private readonly pending: string[] = [];
 
   private steps: Step[] = [];
@@ -301,11 +566,28 @@ export class MockDeviceCore {
   private tsMode: EdgeMode = "rising";
   private tsRing: TsEntry[] = [];
   private tsOverflow = false;
+  private tsMaxUsed = 0;
 
-  private syncState: SyncState = "idle";
-  /// Virtual time (ns) of the sync edge / `sync start` that began the
-  /// current clock; only meaningful while `syncState` is a clocking state.
-  private syncOriginNs = 0;
+  /// Function instances of the active map. Only their identity, pins and
+  /// run state are modelled (no allocator, no engines): see `INSTANCE_KINDS`.
+  private fns: FnInstance[] = [];
+  /// An error the next `map check` / `map commit` answers once
+  /// (`armMapFault`), as the simulator's `~ fault map_*` does.
+  private mapFault: MapFault | null = null;
+  /// The map draft staged with `map stage`, null before the first.
+  private draft: Draft | null = null;
+
+  private syncRole: SyncRole = "none";
+  /// Generation of the servo: counts the starts of an estimate.
+  private syncGen = 0;
+  /// The pulse period the servo expects (`sync period`, `sync master`).
+  private syncPeriod = SYNC_PERIOD_DEFAULT;
+  /// Tick at which a slave was armed: pulses before it are not heard.
+  private syncArmTick = 0;
+  /// The master's own pulses (after `sync start`).
+  private ownTrain: PulseTrain | null = null;
+  /// An external master's pulses on the bus (`syncTrain`).
+  private busTrain: PulseTrain | null = null;
 
   // --- safety (all volatile: a restart clears them) ---
   private wdogMs = 0;
@@ -359,7 +641,7 @@ export class MockDeviceCore {
     return this.uidValue;
   }
   get isSubscribed(): boolean {
-    return this.subscribed;
+    return this.stream !== null;
   }
   get isTsArmed(): boolean {
     return this.tsArmed;
@@ -376,8 +658,24 @@ export class MockDeviceCore {
     this.tsOverflow = true;
   }
 
+  /// The pins function instances own: no digital I/O command moves them.
+  private ownedMask(): number {
+    return this.fns.reduce((mask, fn) => (mask | fn.pins) >>> 0, 0);
+  }
+
   private inputMask(): number {
-    return (VALID_DIO_MASK & ~this.map.direction) >>> 0;
+    return (VALID_DIO_MASK & ~this.map.direction & ~this.ownedMask()) >>> 0;
+  }
+
+  /// Make the next `map check` / `map commit` that can answer `fault` answer
+  /// it once, and change nothing (the simulator's error injection).
+  armMapFault(fault: MapFault): void {
+    this.mapFault = fault;
+  }
+
+  /// Function instances in the active map (`map get fn_count=`).
+  get fnCount(): number {
+    return this.fns.length;
   }
 
   private logicalInputs(): number {
@@ -386,8 +684,13 @@ export class MockDeviceCore {
 
   /// Power-up / `reset`: RAM state back to the saved map, flash state kept.
   private boot(): void {
-    this.subscribed = false;
-    this.syncState = "idle";
+    this.stream = null;
+    this.syncRole = "none";
+    this.syncGen = 0;
+    this.syncPeriod = SYNC_PERIOD_DEFAULT;
+    this.ownTrain = null;
+    this.draft = null;
+    this.mapFault = null;
     this.wdogMs = 0;
     this.failsafe = false;
     this.failsafeCause = "none";
@@ -414,7 +717,8 @@ export class MockDeviceCore {
   /// Falling DTR switches `subscribe` off; outputs and the watchdog timer are
   /// not affected.
   setDtr(asserted: boolean): void {
-    if (this.dtr && !asserted) this.subscribed = false;
+    // R-E3: the waiting data is dropped, with no END block and no loss.
+    if (this.dtr && !asserted) this.stream = null;
     this.dtr = asserted;
   }
 
@@ -458,13 +762,24 @@ export class MockDeviceCore {
     this.setLatch(this.map.out_default);
   }
 
-  /// External sync bus edge (GP28), driven by whatever device on the bus is
-  /// currently the master. A slave armed with `sync arm` starts its clock
-  /// from this edge; in every other state the edge is ignored.
-  syncEdge(): void {
-    if (this.syncState !== "slave-armed") return;
-    this.syncState = "slave-clocking";
-    this.syncOriginNs = this.nowNs;
+  /// A single sync pulse on GP28 that nobody counts on: a slave hears it only
+  /// as one pulse, which gives no interval, so the servo is unchanged.
+  syncEdge(): void {}
+
+  /// An external master starts sending sync pulses with `period` ticks
+  /// between them, the first (the marker) now. A slave armed with `sync arm`
+  /// hears them from the next pulse on; the model does not link two devices,
+  /// the scenario decides when a master elsewhere on the bus sends.
+  syncTrain(period: number): void {
+    this.busTrain = { startTick: ticksAt(this.nowNs), period, stopTick: null };
+  }
+
+  /// The external master stops: pulses that would rise from now on are not
+  /// sent.
+  stopSyncTrain(): void {
+    if (this.busTrain && this.busTrain.stopTick === null) {
+      this.busTrain = { ...this.busTrain, stopTick: ticksAt(this.nowNs) };
+    }
   }
 
   // ----------------------------------------------------------- time, pins
@@ -486,6 +801,7 @@ export class MockDeviceCore {
       else this.finishPatternStep();
     }
     this.nowNs = targetNs;
+    this.pollStream();
   }
 
   /// Virtual time at which the watchdog trips, `Infinity` when it cannot
@@ -512,40 +828,170 @@ export class MockDeviceCore {
     this.onInputsChanged(before);
   }
 
-  /// `c`/`p`/`s` for a timestamp captured at `this.nowNs`: sync-clock-relative
-  /// (microseconds and 40 ns phase since the sync edge/start) while a sync
-  /// clock is running, wall-clock otherwise.
-  private tsClock(): { count: number; phase: number; sync: boolean } {
-    if (this.syncState === "slave-clocking" || this.syncState === "master-clocking") {
-      const elapsedNs = this.nowNs - this.syncOriginNs;
-      const ticks = Math.floor(elapsedNs / TS_RES_NS);
-      return { count: Math.floor(elapsedNs / 1000), phase: ticks % 25, sync: true };
+  // ---------------------------------------------------------- sync servo
+
+  /// The pulses the servo hears, and the instant they are heard from.
+  private servoSource(): { train: PulseTrain | null; hearFrom: number } {
+    if (this.syncRole === "slave") return { train: this.busTrain, hearFrom: this.syncArmTick };
+    if (this.syncRole === "master-sending" || this.syncRole === "master-stopped") {
+      return { train: this.ownTrain, hearFrom: this.ownTrain?.startTick ?? 0 };
     }
-    return { count: Math.floor(this.nowNs / 1000), phase: 0, sync: false };
+    return { train: null, hearFrom: 0 };
   }
+
+  /// What the servo made of the pulses it heard, at the current time. The
+  /// clock is ideal: the pulse train is exactly on its grid in ticks.
+  private servoView(): ServoView {
+    const none: ServoView = { state: "unsynced", seenTick: 0, holdoverMs: 0, origin: 0 };
+    if (this.syncRole === "none" || this.syncRole === "master-ready") return none;
+    const acquiring: ServoView = { ...none, state: "acquiring" };
+    const { train, hearFrom } = this.servoSource();
+    if (!train) return acquiring;
+    const now = ticksAt(this.nowNs);
+    const p = train.period;
+    const first = hearFrom <= train.startTick ? 0 : Math.ceil((hearFrom - train.startTick) / p);
+    // The latest pulse that has risen, is not cut by the stop and is complete
+    // (a normal pulse is 20 ticks wide, the marker 40).
+    let last = Math.floor((now - train.startTick) / p);
+    if (train.stopTick !== null) {
+      last = Math.min(last, Math.ceil((train.stopTick - train.startTick) / p) - 1);
+    }
+    const width = (n: number) => (n === 0 ? 40 : 20);
+    if (last >= 0 && train.startTick + last * p + width(last) > now) last -= 1;
+    const count = Math.max(0, last - first + 1);
+    if (count === 0) return acquiring;
+    const seenTick = count >= 2 ? p : 0;
+    const lockedAtLast = p === this.syncPeriod && count >= SYNC_LOCK_PULSES;
+    const lastRise = train.startTick + last * p;
+    const sending =
+      train.stopTick === null || train.startTick + (last + 1) * p < train.stopTick;
+    const base = { seenTick, holdoverMs: 0, origin: train.startTick };
+    if (sending || !lockedAtLast) {
+      return { ...base, state: lockedAtLast ? "locked" : "acquiring" };
+    }
+    const silence = now - lastRise;
+    if (silence < SYNC_HOLDOVER_PERIODS * p) return { ...base, state: "locked" };
+    if (silence < SYNC_GUARANTEE_TICKS) {
+      return { ...base, state: "holdover", holdoverMs: Math.floor(silence / TICKS_PER_MS) };
+    }
+    return none;
+  }
+
+  /// Time base of an event captured now: its kind and the origin the global
+  /// time counts from (0 for the device's own counter).
+  private timeBase(): { kind: TimeKindCode; origin: number } {
+    const view = this.servoView();
+    if (view.state === "locked") return { kind: 1, origin: view.origin };
+    if (view.state === "holdover") return { kind: 2, origin: view.origin };
+    return { kind: 0, origin: 0 };
+  }
+
+  // -------------------------------------------------------- event capture
 
   private onInputsChanged(before: number): void {
     const after = this.logicalInputs();
     const changed = (before ^ after) >>> 0;
     if (changed === 0) return;
-    const wallCount = Math.floor(this.nowNs / 1000);
+    const ticks = ticksAt(this.nowNs);
     if (this.tsArmed) {
-      const { count, phase, sync } = this.tsClock();
       for (const bit of bitsOf(changed & this.tsMask)) {
         const rising = ((after >>> bit) & 1) === 1;
         const wanted =
           this.tsMode === "both" || (this.tsMode === "rising" ? rising : !rising);
         if (!wanted) continue;
-        this.tsRing.push({ inputs: (after & this.tsMask) >>> 0, count, phase, sync });
-        if (this.tsRing.length > TS_RING) {
-          this.tsRing.shift();
+        // A full ring drops the newest event and reports it once.
+        if (this.tsRing.length >= TS_RING) {
           this.tsOverflow = true;
+          continue;
         }
+        this.tsRing.push({ inputs: (after & this.tsMask) >>> 0, ticks });
+        this.tsMaxUsed = Math.max(this.tsMaxUsed, this.tsRing.length);
       }
     }
-    if (this.subscribed && (changed & this.map.edge) !== 0) {
-      this.push(`! INPUT in=${hex8(after)} t=${wallCount}`);
+    if (this.stream && (changed & this.map.edge) !== 0) {
+      this.captureStreamEvent(after & this.map.edge, ticks);
     }
+    this.pollStream();
+  }
+
+  // --------------------------------------------------------- event stream
+
+  /// The input word of the pins the stream watches (the map's edge mask).
+  private streamPins(): number {
+    return (this.logicalInputs() & this.map.edge) >>> 0;
+  }
+
+  /// Start a stream: the first block's reference is this instant.
+  private startStream(): void {
+    const { kind } = this.timeBase();
+    this.stream = {
+      seq: 0,
+      refTicks: ticksAt(this.nowNs),
+      refPins: this.streamPins(),
+      refKind: kind,
+      pending: [],
+      lastSendNs: this.nowNs,
+      stall: false,
+      held: [],
+    };
+  }
+
+  /// One input event for the stream, `inputs` the pins it watches.
+  private captureStreamEvent(inputs: number, localTicks: number): void {
+    const stream = this.stream;
+    if (!stream) return;
+    const { kind, origin } = this.timeBase();
+    const ticks = kind === 0 ? localTicks : Math.max(0, localTicks - origin);
+    if (kind !== stream.refKind) {
+      // The time base switched: what waits leaves in the old base, the next
+      // block starts from a reference at this event's time.
+      if (stream.pending.length > 0) this.sendStreamBlock(false);
+      const pins = stream.refPins;
+      stream.refTicks = ticks;
+      stream.refKind = kind;
+      stream.refPins = pins;
+    }
+    stream.pending.push({ ticks: BigInt(ticks), inputs });
+    this.streamMaxUsed = Math.max(this.streamMaxUsed, stream.pending.length);
+    if (stream.pending.length >= STREAM_EVENTS_TRIGGER) this.sendStreamBlock(false);
+  }
+
+  /// Send the block of the waiting events (an END block for `subscribe off`,
+  /// possibly empty). The last event becomes the next reference.
+  private sendStreamBlock(end: boolean, deferred = false): void {
+    const stream = this.stream;
+    if (!stream) return;
+    const events = stream.pending.splice(0);
+    const line = encodeTsLine({
+      seq: stream.seq,
+      stall: stream.stall,
+      end,
+      lost: 0n,
+      kind: stream.refKind,
+      time0: BigInt(stream.refTicks),
+      pins0: stream.refPins,
+      events,
+    });
+    if (deferred) stream.held.push(line);
+    else this.push(line);
+    stream.seq = (stream.seq + 1) & 0xffff;
+    stream.stall = false;
+    stream.lastSendNs = this.nowNs;
+    this.blocksSent += 1;
+    const lastEvent = events[events.length - 1];
+    if (lastEvent) {
+      stream.refTicks = Number(lastEvent.ticks);
+      stream.refPins = lastEvent.inputs;
+    }
+  }
+
+  /// The poll of the superloop: a block whose 2 ms timer ran out leaves.
+  private pollStream(): void {
+    const stream = this.stream;
+    if (!stream) return;
+    for (const line of stream.held.splice(0)) this.push(line);
+    if (stream.pending.length === 0) return;
+    if (this.nowNs - stream.lastSendNs >= STREAM_FLUSH_NS) this.sendStreamBlock(false);
   }
 
   /// Rig loopback: the k-th output pin drives the k-th input pin; inputs
@@ -569,11 +1015,15 @@ export class MockDeviceCore {
     this.refreshLoopback();
   }
 
-  private applyMap(map: WirePinMap): void {
+  private applyMap(map: WirePinMap, fns: FnInstance[] = []): void {
     // R-M5: replacing the RAM map returns the pattern engine to idle (steps
     // erased) and disarms the timestamp recorder. A role change alone is not
     // an input edge: only the loopback wiring (if any) re-drives the inputs.
+    // A stream under a running capture closes the block it has open; the line
+    // leaves at the next poll.
+    if (this.stream && this.stream.pending.length > 0) this.sendStreamBlock(false, true);
     this.map = { ...map };
+    this.fns = fns;
     this.latch = (map.out_default & map.direction) >>> 0;
     this.steps = [];
     this.patState = "idle";
@@ -582,13 +1032,23 @@ export class MockDeviceCore {
     this.tsArmed = false;
     this.tsRing = [];
     this.tsOverflow = false;
+    this.tsMaxUsed = 0;
     this.refreshLoopback();
+    if (this.stream) {
+      // The capture is armed again for the new pins: what the old one held is
+      // gone without a count, so the next block says STALL and starts from a
+      // new reference.
+      this.stream.stall = true;
+      this.stream.refTicks = ticksAt(this.nowNs);
+      this.stream.refPins = this.streamPins();
+      this.stream.refKind = this.timeBase().kind;
+    }
   }
 
   // -------------------------------------------------------------- pattern
 
   private stepDurationNs(step: Step): number {
-    return step.hold * TICK_NS + STEP_OVERHEAD_NS;
+    return step.hold * PATTERN_TICK_NS + STEP_OVERHEAD_NS;
   }
 
   private finishPatternStep(): void {
@@ -626,7 +1086,9 @@ export class MockDeviceCore {
       if ((lines[0] ?? "").startsWith("OK")) this.lastOkNs = this.nowNs;
       return lines;
     } catch (e) {
-      if (e instanceof DeviceError) return [e.data ? `ERR ${e.code} ${e.data}` : `ERR ${e.code}`];
+      if (e instanceof DeviceError) {
+        return [e.data ? `ERR ${e.code} ${e.data}` : `ERR ${e.code}`, ...e.lines];
+      }
       throw e;
     }
   }
@@ -643,8 +1105,7 @@ export class MockDeviceCore {
         noArgs(args);
         return [`OK fw=${FW_VERSION} proto=${PROTO_VERSION}`];
       case "caps":
-        noArgs(args);
-        return [this.caps()];
+        return this.capsCommand(args);
       case "info":
         noArgs(args);
         return [`OK uid=${this.uidValue} devnum=${this.devnum}`];
@@ -707,17 +1168,48 @@ export class MockDeviceCore {
         return [`OK count=${HELP_LINES.length}`, ...HELP_LINES];
       case "sync":
         return this.syncCommand(args);
+      case "xfer":
+        return this.xferCommand(args);
+      case "pwm":
+      case "servo":
+      case "clk":
+        return this.instanceCommand(cmd, args);
       default:
         throw new DeviceError("UNKNOWN_CMD");
     }
   }
 
+  private capsCommand(args: string[]): string[] {
+    if (args.length === 0) return [this.caps()];
+    if ((args[0] ?? "").toLowerCase() !== "fn") throw new DeviceError("BAD_PARAM");
+    if (args.length > 2) throw new DeviceError("BAD_PARAM");
+    // `caps fn [<from>]`: the rows that fit one response, from kind `from`;
+    // `next=` names where the following page starts. A start that is not an
+    // announced page is refused.
+    const from = args.length === 2 ? u32(args[1]) : 0;
+    if (from !== 0 && from !== FN_CAPS_PAGE) throw new DeviceError("BAD_PARAM");
+    const rows = from === 0 ? FN_CAPS.slice(0, FN_CAPS_PAGE) : FN_CAPS.slice(FN_CAPS_PAGE);
+    const next = from === 0 && FN_CAPS.length > FN_CAPS_PAGE ? ` next=${FN_CAPS_PAGE}` : "";
+    return [`OK count=${rows.length}${next}`, ...rows];
+  }
+
   private caps(): string {
     const out = popcount(this.map.direction);
     return (
-      `OK dio=${DIO} out=${out} in=${DIO - out} ts_res_ns=${TS_RES_NS} tick_ns=${TICK_NS} ` +
-      `pattern=${PATTERN_MAX} ring=${TS_RING} feat=${hex8(this.features)}`
+      `OK dio=${DIO} out=${out} in=${DIO - out} tick_hz=${TICK_HZ} pattern_tick_hz=${PATTERN_TICK_HZ} ` +
+      `pattern=${PATTERN_MAX} ring=${TS_RING} sync_period_min=${SYNC_PERIOD_MIN} ` +
+      `sync_period_max=${SYNC_PERIOD_MAX} feat=${hex8(this.features)} evbuf=${EVBUF} ` +
+      `warp_max=${WARP_MAX}`
     );
+  }
+
+  /// `xfer diag`: the counters of the event stream.
+  private xferCommand(args: string[]): string[] {
+    if ((args[0] ?? "").toLowerCase() !== "diag") throw new DeviceError("UNKNOWN_CMD");
+    noArgs(args.slice(1));
+    return [
+      `OK maxcycle_us=0 maxused=${this.streamMaxUsed} lost=0 stalls=0 blocks=${this.blocksSent}`,
+    ];
   }
 
   private setDevnum(args: string[]): string[] {
@@ -826,21 +1318,25 @@ export class MockDeviceCore {
     switch (sub) {
       case "get":
         noArgs(rest);
-        return [`OK ${mapText(this.map)}`];
-      case "set": {
-        const map = parseMapArgs(rest);
-        // Error order (30-usb-protocol.md 12.2 / 12.6): BUSY while a pattern
-        // runs, an invalid map or one that drops a group pin (BAD_MAP),
-        // FAILSAFE, then a def that violates a group (EXCLUSIVE).
-        if (this.patState === "running") throw new DeviceError("BUSY");
-        validateMap(map);
-        if (this.groups.some((g) => (g & ~map.direction) !== 0)) throw new DeviceError("BAD_MAP");
-        if (this.failsafe) throw new DeviceError("FAILSAFE");
-        const violation = exclusiveViolation(map.out_default & map.direction, this.groups);
-        if (violation) throw violation;
-        this.applyMap(map);
-        return ["OK"];
+        return [`OK ${mapText(this.map, this.fnCount)}`];
+      case "stage":
+        return this.mapStage(rest);
+      case "check": {
+        noArgs(rest);
+        const { fns } = this.stagedMap();
+        this.spendMapFault("check", false, fns);
+        return ["OK count=0"];
       }
+      case "commit":
+        return this.mapCommit(rest);
+      case "usage":
+        noArgs(rest);
+        // What is left of each kind needs the firmware's allocator; only the
+        // empty map's answer is known.
+        if (this.fns.length > 0) {
+          throw new UnsupportedCommand("map usage next to function instances is not modelled");
+        }
+        return [`OK count=${MAP_USAGE_EMPTY.length}`, ...MAP_USAGE_EMPTY];
       case "save":
         noArgs(rest);
         this.flashMap = { ...this.map };
@@ -858,10 +1354,184 @@ export class MockDeviceCore {
     }
   }
 
+  /// `map stage count=<n>` begins a draft of `n` rows; `map stage row=<i>
+  /// of=<n> data=<text>` fills one. A draft that is incomplete is refused by
+  /// `map check` and `map commit`, not here.
+  private mapStage(args: string[]): string[] {
+    const kv = new Map<string, string>();
+    for (const tok of args) {
+      const eq = tok.indexOf("=");
+      if (eq <= 0 || kv.has(tok.slice(0, eq).toLowerCase())) throw new DeviceError("BAD_PARAM");
+      kv.set(tok.slice(0, eq).toLowerCase(), tok.slice(eq + 1));
+    }
+    if (kv.size === 1 && kv.has("count")) {
+      const count = u32(kv.get("count"));
+      if (count < 1) throw new DeviceError("BAD_PARAM");
+      this.draft = { count, rows: new Array<string | undefined>(count).fill(undefined) };
+      return ["OK"];
+    }
+    if (kv.size === 3 && kv.has("row") && kv.has("of") && kv.has("data")) {
+      const index = u32(kv.get("row"));
+      const of = u32(kv.get("of"));
+      const draft = this.draft;
+      if (!draft || of !== draft.count || index >= draft.count) throw new DeviceError("BAD_PARAM");
+      draft.rows[index] = kv.get("data") as string;
+      return ["OK"];
+    }
+    throw new DeviceError("BAD_PARAM");
+  }
+
+  /// The map and the instances the staged draft describes, after every check
+  /// `map check` and `map commit` share; throws the refusal otherwise.
+  private stagedMap(): { map: WirePinMap; fns: FnInstance[] } {
+    const draft = this.draft;
+    if (!draft || draft.rows.some((row) => row === undefined)) throw new DeviceError("BAD_PARAM");
+    const parsed = parseDraft(draft.rows.join(";"));
+    const unknown = parsed.fns.find((fn) => !INSTANCE_KINDS.includes(fn.kind));
+    if (unknown) {
+      throw new UnsupportedCommand(
+        `function kind ${unknown.kind} needs the allocator of the firmware and is not modelled`,
+      );
+    }
+    if (this.groups.some((g) => (g & ~parsed.map.direction) !== 0)) throw badMap("excl");
+    return parsed;
+  }
+
+  /// The injected error, if one is armed and this request can answer it. It
+  /// fires once; the device is unchanged.
+  private spendMapFault(request: "check" | "commit", force: boolean, draftFns: FnInstance[]): void {
+    const fault = this.mapFault;
+    if (fault === null || draftFns.length === 0) return;
+    const first = draftFns[0];
+    if (fault === "map_no_resource") {
+      this.mapFault = null;
+      throw new DeviceError("NO_RESOURCE", "count=1", [
+        `  fn=${first.id} resource=engine need=1 have=0 reason=no_engine`,
+      ]);
+    }
+    if (fault === "map_bad_map") {
+      this.mapFault = null;
+      const gp = bitsOf(first.pins)[0] ?? 0;
+      throw new DeviceError("BAD_MAP", "count=1", [ownerLine(gp, first.id)]);
+    }
+    // BUSY waits for a `map commit` without force and names a running instance.
+    if (request === "commit" && !force) {
+      this.mapFault = null;
+      const running = this.fns.find((fn) => fn.running) ?? first;
+      throw new DeviceError("BUSY", `fn=${running.id}`);
+    }
+  }
+
+  /// `map commit [force]`: apply the staged draft and report what happened to
+  /// each function instance, in the draft's order, then the ones it removed.
+  private mapCommit(args: string[]): string[] {
+    if (args.length > 1 || (args.length === 1 && args[0].toLowerCase() !== "force")) {
+      throw new DeviceError("BAD_PARAM");
+    }
+    const force = args.length === 1;
+    // Error order (30-usb-protocol.md 12.2 / 12.6): BUSY while a pattern
+    // runs, an invalid draft or one that drops a group pin (BAD_MAP),
+    // FAILSAFE, then a def that violates a group (EXCLUSIVE).
+    if (this.patState === "running") throw new DeviceError("BUSY");
+    const { map, fns } = this.stagedMap();
+    this.spendMapFault("commit", force, fns);
+    // A running instance the draft changes or removes is refused unless forced.
+    if (!force) {
+      for (const current of this.fns) {
+        const next = fns.find((fn) => fn.id === current.id);
+        if (current.running && (!next || next.spec !== current.spec)) {
+          throw new DeviceError("BUSY", `fn=${current.id}`);
+        }
+      }
+    }
+    if (this.failsafe) throw new DeviceError("FAILSAFE");
+    const violation = exclusiveViolation(map.out_default & map.direction, this.groups);
+    if (violation) throw violation;
+    const rows: string[] = [];
+    const placed = fns.map((next) => {
+      const current = this.fns.find((fn) => fn.id === next.id);
+      const state = !current ? "added" : current.spec === next.spec ? "unchanged" : "changed";
+      rows.push(`  fn=${next.id} state=${state}`);
+      // An unchanged instance keeps running (or not); a new or changed one
+      // starts as its map says.
+      return state === "unchanged" && current ? { ...next, running: current.running } : next;
+    });
+    for (const gone of this.fns) {
+      if (!fns.some((fn) => fn.id === gone.id)) rows.push(`  fn=${gone.id} state=removed`);
+    }
+    this.applyMap(map, placed);
+    this.draft = null;
+    return [`OK count=${rows.length}`, ...rows];
+  }
+
+  // ------------------------------------------------- function instances
+
+  /// `pwm|servo|clk set|start|stop|state <id>...` of the kinds the model
+  /// carries. The answers are the ideal ones (the value in effect is the one
+  /// asked for): the firmware's divider arithmetic is not modelled and the
+  /// golden files that pin it (pfn-pwm, pfn-servo, pfn-clk) are not replayed.
+  private instanceCommand(kind: string, args: string[]): string[] {
+    const sub = (args[0] ?? "").toLowerCase();
+    const ids = (args[1] ?? "").split(",").filter(Boolean);
+    if (ids.length === 0) throw new DeviceError("BAD_PARAM");
+    const targets = ids.map((id) => {
+      const fn = this.fns.find((f) => f.id === id && (f.kind === kind || (kind === "clk" && f.kind === "clk_count")));
+      if (!fn) throw new DeviceError("BAD_PARAM", `fn=${id}`);
+      return fn;
+    });
+    switch (sub) {
+      case "start":
+        for (const fn of targets) fn.running = true;
+        return ["OK"];
+      case "stop":
+        for (const fn of targets) fn.running = false;
+        return ["OK"];
+      case "state": {
+        const fn = targets[0];
+        return [`OK running=${fn.running ? 1 : 0} actual=${fn.actual ?? 0}`];
+      }
+      case "set":
+        return [this.instanceSet(kind, targets[0], args.slice(2))];
+      default:
+        throw new DeviceError("UNKNOWN_CMD");
+    }
+  }
+
+  private instanceSet(kind: string, fn: FnInstance, rest: string[]): string {
+    const kv = new Map<string, number>();
+    for (const tok of rest) {
+      const eq = tok.indexOf("=");
+      const value = Number(tok.slice(eq + 1));
+      if (eq <= 0 || !Number.isFinite(value)) throw new DeviceError("BAD_PARAM");
+      kv.set(tok.slice(0, eq), value);
+    }
+    if (kv.size === 0) throw new DeviceError("BAD_PARAM");
+    if (kind === "pwm") {
+      const freq = kv.get("freq_hz") ?? 1000;
+      const duty = kv.get("duty_pct") ?? ((kv.get("pulse_us") ?? 0) * freq) / 10_000;
+      fn.actual = duty;
+      const stepNs = 20;
+      return `OK requested=${duty} actual=${duty} error=0 steps=${Math.round(1e9 / freq / stepNs)} step_ns=${stepNs} freq_hz=${freq}`;
+    }
+    if (kind === "servo") {
+      const pulse = kv.get("pulse_us") ?? 500 + ((kv.get("angle_deg") ?? 0) / 180) * 2000;
+      fn.actual = pulse;
+      return kv.has("angle_deg")
+        ? `OK requested=${kv.get("angle_deg")} actual=${kv.get("angle_deg")} error=0 pulse_us=${pulse}`
+        : `OK requested=${pulse} actual=${pulse} error=0`;
+    }
+    const freq = kv.get("freq_hz") ?? 1;
+    fn.actual = freq;
+    return `OK requested=${freq} actual=${freq} error_ppm=0 jitter_cycles=0`;
+  }
+
   private write(args: string[]): string[] {
     if (args.length !== 2) throw new DeviceError("BAD_PARAM");
     const values = u32(args[0]);
     const mask = u32(args[1]);
+    // A pin a function instance owns is not the digital I/O's to write.
+    const owner = this.fns.find((fn) => (fn.pins & mask) !== 0);
+    if (owner) throw new DeviceError("OWNED_BY_FN", `owner=fn.${owner.id}`);
     if (this.map.direction === 0) throw new DeviceError("NO_RESOURCE");
     if ((mask & ~this.map.direction) !== 0) throw new DeviceError("BAD_PARAM");
     // Latched: only an instruction that leaves its target pins at def.
@@ -879,12 +1549,25 @@ export class MockDeviceCore {
     if (args.length !== 1) throw new DeviceError("BAD_PARAM");
     const arg = args[0].toLowerCase();
     if (arg === "off") {
-      this.subscribed = false;
+      // What waits leaves as one block with the END flag, ahead of the OK; a
+      // stream that was not on has nothing to end.
+      if (this.stream) {
+        for (const line of this.stream.held.splice(0)) this.push(line);
+        this.sendStreamBlock(true);
+        this.stream = null;
+        const lines = this.pending.splice(0);
+        return [...lines, "OK"];
+      }
       return ["OK"];
     }
     if (arg !== "on") throw new DeviceError("BAD_PARAM");
     if (this.inputMask() === 0) throw new DeviceError("NO_RESOURCE");
-    this.subscribed = true;
+    // A host that armed the timestamp engine itself keeps it.
+    if (this.tsArmed) throw new DeviceError("BUSY");
+    if (!this.stream) {
+      this.streamMaxUsed = 0;
+      this.startStream();
+    }
     return ["OK"];
   }
 
@@ -984,6 +1667,10 @@ export class MockDeviceCore {
   private tsCommand(args: string[]): string[] {
     const sub = (args[0] ?? "").toLowerCase();
     const rest = args.slice(1);
+    // The stream owns the timestamp engine: only `ts status` still answers.
+    if (this.stream && (sub === "arm" || sub === "disarm" || sub === "get")) {
+      throw new DeviceError("BUSY");
+    }
     switch (sub) {
       case "arm":
         return this.tsArm(rest);
@@ -992,11 +1679,18 @@ export class MockDeviceCore {
         this.tsArmed = false;
         this.tsRing = [];
         this.tsOverflow = false;
+        this.tsMaxUsed = 0;
         return ["OK"];
       case "status":
         noArgs(rest);
+        if (this.stream) {
+          return [
+            `OK armed=1 pending=${this.stream.pending.length} overflow=0 maxused=${this.streamMaxUsed}`,
+          ];
+        }
         return [
-          `OK armed=${this.tsArmed ? 1 : 0} pending=${this.tsRing.length} overflow=${this.tsOverflow ? 1 : 0}`,
+          `OK armed=${this.tsArmed ? 1 : 0} pending=${this.tsRing.length} ` +
+            `overflow=${this.tsOverflow ? 1 : 0} maxused=${this.tsMaxUsed}`,
         ];
       case "get":
         return this.tsGet(rest);
@@ -1020,9 +1714,13 @@ export class MockDeviceCore {
     this.tsMode = mode;
     this.tsRing = [];
     this.tsOverflow = false;
+    this.tsMaxUsed = 0;
     return ["OK"];
   }
 
+  /// `ts get`: the oldest events, in the time base the servo is in now (the
+  /// device converts on read: the global time is the local one less the
+  /// origin the master's marker set).
   private tsGet(args: string[]): string[] {
     if (args.length !== 1) throw new DeviceError("BAD_PARAM");
     const max = u32(args[0]);
@@ -1031,43 +1729,90 @@ export class MockDeviceCore {
     const taken = this.tsRing.splice(0, max);
     const overflow = this.tsOverflow ? 1 : 0;
     this.tsOverflow = false;
+    const { kind, origin } = this.timeBase();
     return [
       `OK count=${taken.length} overflow=${overflow}`,
-      ...taken.map((e) => `  in=${hex8(e.inputs)} c=${e.count} p=${e.phase} s=${e.sync ? 1 : 0}`),
+      ...taken.map((e) => {
+        const global = kind !== 0 && e.ticks >= origin;
+        return `  in=${hex8(e.inputs)} t=${global ? e.ticks - origin : e.ticks} k=${global ? kind : 0}`;
+      }),
     ];
   }
 
   // ----------------------------------------------------------------- sync
 
+  /// A period in ticks, 1000..=1500000000, or BAD_PARAM.
+  private periodArg(tok: string | undefined): number {
+    const v = parseU32(tok);
+    if (v === null || v < SYNC_PERIOD_MIN || v > SYNC_PERIOD_MAX) throw new DeviceError("BAD_PARAM");
+    return v;
+  }
+
+  private syncStatusLine(): string {
+    const view = this.servoView();
+    return (
+      `OK state=${view.state} gen=${this.syncGen} freq_ppm=+0.0000 residual_tick=+0 ` +
+      `holdover_ms=${view.holdoverMs} period_tick=${this.syncPeriod} seen_tick=${view.seenTick} ` +
+      "start=idle"
+    );
+  }
+
   private syncCommand(args: string[]): string[] {
     const sub = (args[0] ?? "").toLowerCase();
-    noArgs(args.slice(1));
+    const rest = args.slice(1);
     switch (sub) {
       case "arm":
-        if (this.syncState !== "idle") throw new DeviceError("SYNC_STATE");
-        this.syncState = "slave-armed";
+        noArgs(rest);
+        if (this.syncRole !== "none") throw new DeviceError("SYNC_STATE");
+        this.syncRole = "slave";
+        this.syncGen += 1;
+        this.syncArmTick = ticksAt(this.nowNs);
         return ["OK"];
-      case "master":
-        if (this.syncState !== "idle") throw new DeviceError("SYNC_STATE");
-        this.syncState = "master-armed";
+      case "master": {
+        // The parameter is checked before the state.
+        if (rest.length > 1) throw new DeviceError("BAD_PARAM");
+        const period = rest.length === 1 ? this.periodArg(rest[0]) : SYNC_PERIOD_DEFAULT;
+        if (this.syncRole !== "none") throw new DeviceError("SYNC_STATE");
+        this.syncRole = "master-ready";
+        this.syncPeriod = period;
         return ["OK"];
+      }
       case "start":
-        if (this.syncState !== "master-armed") throw new DeviceError("SYNC_STATE");
-        this.syncState = "master-clocking";
-        this.syncOriginNs = this.nowNs;
+        noArgs(rest);
+        if (this.syncRole !== "master-ready") throw new DeviceError("SYNC_STATE");
+        this.syncRole = "master-sending";
+        this.syncGen += 1;
+        this.ownTrain = { startTick: ticksAt(this.nowNs), period: this.syncPeriod, stopTick: null };
         return ["OK"];
       case "stop":
-        if (this.syncState !== "master-clocking") throw new DeviceError("SYNC_STATE");
-        this.syncState = "idle";
-        return ["OK"];
-      case "disarm":
-        this.syncState = "idle";
-        return ["OK"];
-      case "count":
-        if (this.syncState !== "slave-clocking" && this.syncState !== "master-clocking") {
+        noArgs(rest);
+        if (this.syncRole !== "master-ready" && this.syncRole !== "master-sending") {
           throw new DeviceError("SYNC_STATE");
         }
-        return [`OK clocks=${Math.floor((this.nowNs - this.syncOriginNs) / 1000)}`];
+        if (this.ownTrain) this.ownTrain = { ...this.ownTrain, stopTick: ticksAt(this.nowNs) };
+        this.syncRole = "master-stopped";
+        return ["OK"];
+      case "disarm":
+        noArgs(rest);
+        this.syncRole = "none";
+        this.ownTrain = null;
+        return ["OK"];
+      case "status":
+        noArgs(rest);
+        return [this.syncStatusLine()];
+      case "period": {
+        if (rest.length > 1) throw new DeviceError("BAD_PARAM");
+        if (rest.length === 0) return [`OK period_tick=${this.syncPeriod}`];
+        const period = this.periodArg(rest[0]);
+        if (this.syncRole !== "none") throw new DeviceError("SYNC_STATE");
+        this.syncPeriod = period;
+        return [`OK period_tick=${period}`];
+      }
+      case "start_at":
+        // Only the refusal of a device that is not locked is modelled: the
+        // PIO-latched start of a pattern needs the trigger of the firmware.
+        if (this.servoView().state !== "locked") throw new DeviceError("SYNC_STATE");
+        throw new UnsupportedCommand("sync start_at while locked is not modelled");
       default:
         throw new DeviceError("UNKNOWN_CMD");
     }
