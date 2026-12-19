@@ -367,6 +367,22 @@ class UnsupportedFirmwareError(SdkError):
         super().__init__(f"unsupported protocol: {detail}")
 
 
+class OldWireError(SdkError):
+    """The device speaks the wire that came before the dio main wire
+    (HOST-013): its ``caps`` answer has no ``tick_hz``, or its ``map get``
+    answer is ``v=2``. Both still say ``proto=2``, so the connection opens;
+    the first command that shows the difference fails with this error and
+    returns no value."""
+
+    code = "OLD_WIRE"
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(
+            f"old wire firmware: {detail}; "
+            "update the device firmware to the dio main wire"
+        )
+
+
 _DEVICE_ERRORS: dict[str, tuple[type[SdkError], str]] = {
     "BAD_CMD": (BadCommandError, "unknown command"),
     "FLASH": (FlashError, "flash write/read failed"),

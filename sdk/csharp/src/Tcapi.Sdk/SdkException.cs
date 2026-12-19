@@ -82,6 +82,12 @@ public enum ErrorCode
     Disconnected,
     UnsupportedFirmware,
 
+    /// <summary>The device speaks the wire that came before the dio main wire:
+    /// its <c>caps</c> has no <c>tick_hz</c>, or its <c>map get</c> is
+    /// <c>v=2</c>. It still says <c>proto=2</c>, so the connection opens and
+    /// the first command that shows the difference fails with this code.</summary>
+    OldWire,
+
     /// <summary>The <c>safety</c> / <c>excl get</c> read-back after
     /// <see cref="Connection.ApplySafety"/> differs from the applied file (the
     /// message lists the differences).</summary>
@@ -285,6 +291,13 @@ public class SdkException : Exception
     /// speaks; never parsed leniently.</summary>
     public static SdkException UnsupportedFirmware(string detail) =>
         new(ErrorCode.UnsupportedFirmware, $"unsupported protocol: {detail}");
+
+    /// <summary>The device answered in the old wire (<c>caps</c> without
+    /// <c>tick_hz</c>, <c>map get</c> <c>v=2</c>); no value is returned.</summary>
+    public static SdkException OldWire(string detail) =>
+        new(
+            ErrorCode.OldWire,
+            $"old wire firmware: {detail}; update the device firmware to the dio main wire");
 }
 
 /// <summary><c>ERR BAD_PARAM [fn=&lt;id&gt;]</c>: a parameter is invalid.

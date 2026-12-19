@@ -334,12 +334,36 @@ public static class Protocol
 
     // --- caps ---
 
+    /// <summary>The value of the first <c>key=value</c> token of
+    /// <paramref name="data"/> named <paramref name="key"/>, or null.</summary>
+    private static string? TokenValue(string data, string key)
+    {
+        foreach (var token in SplitWhitespace(data))
+        {
+            var eq = token.IndexOf('=', StringComparison.Ordinal);
+            if (eq > 0 && token.AsSpan(0, eq).SequenceEqual(key))
+            {
+                return token[(eq + 1)..];
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Parse <c>dio=25 out=0 in=25 tick_hz=150000000
     /// pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000
     /// sync_period_max=1500000000 feat=0x000001ff evbuf=16384
-    /// warp_max=1500000000</c>.</summary>
+    /// warp_max=1500000000</c>. A reply without <c>tick_hz</c> is the old wire
+    /// and fails with <see cref="ErrorCode.OldWire"/>, checked before the strict
+    /// key set so the old keys are not reported as a malformed line.</summary>
     public static Capabilities ParseCaps(string data)
     {
+        if (TokenValue(data, "tick_hz") is null)
+        {
+            throw SdkException.OldWire(
+                $"`caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): {data}");
+        }
+
         var f = new FieldSet(
             "caps", data, "dio", "out", "in", "tick_hz", "pattern_tick_hz", "pattern", "ring",
             "sync_period_min", "sync_period_max", "feat", "evbuf", "warp_max");
@@ -390,9 +414,16 @@ public static class Protocol
 
     /// <summary>Parse the <c>map get</c> response <c>v=3 fn_count=0 flags=0x00
     /// dir=... edge=...</c> and validate it: a device reporting an invalid or
-    /// non-v3 map is an error, not a value.</summary>
+    /// non-v3 map is an error, not a value. <c>v=2</c> is the old wire and fails
+    /// with <see cref="ErrorCode.OldWire"/>, whatever else the line carries.</summary>
     public static MapView ParseMap(string data)
     {
+        if (TokenValue(data, "v") == "2")
+        {
+            throw SdkException.OldWire(
+                $"`map get` answers v=2 (this SDK speaks v={MapVersion}): {data}");
+        }
+
         var f = new FieldSet(
             "map", data, "v", "fn_count", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge");
         var version = f.Dec8("v");

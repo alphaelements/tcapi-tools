@@ -375,15 +375,26 @@ public class CapsTests
             Protocol.ParseCaps(Good.Replace("ring=16384", "ring=4294967295")).Ring);
 
     [Theory]
-    [InlineData("dio=25 out=12 in=11")]
+    [InlineData("dio=25 out=12 in=11 tick_hz=150000000")]
     [InlineData("dio=banana out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x3 evbuf=16384 warp_max=1500000000")]
     [InlineData("dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 pattern=65536 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x3 evbuf=16384 warp_max=1500000000")]
     [InlineData("dio=25 out=2 in=23 tick_hz=4294967296 pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 feat=0x3 evbuf=16384 warp_max=1500000000")]
-    [InlineData("dio=25 out=2 in=23 pattern=256 ring=256 feat=0x3")]
-    // The old format (ts_res_ns / tick_ns).
-    [InlineData("dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003")]
     public void Malformed(string data) =>
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => Protocol.ParseCaps(data));
+
+    // HOST-013: a caps without tick_hz is the old wire.
+    [Theory]
+    [InlineData("dio=25 out=12 in=11")]
+    [InlineData("dio=25 out=2 in=23 pattern=256 ring=256 feat=0x3")]
+    [InlineData("dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003")]
+    [InlineData("dio=23 out=12 in=11 ts_res=40ns pattern=256 ring=256 feat=0x1")]
+    [Trait("Category", "Negative")]
+    public void ACapsWithoutTickHzIsTheOldWire(string data)
+    {
+        var ex = TestHelpers.AssertSdkThrows(ErrorCode.OldWire, () => Protocol.ParseCaps(data));
+        Assert.Contains("old wire firmware", ex.Message);
+        Assert.Contains("tick_hz", ex.Message);
+    }
 
     [Fact]
     public void AMissingEvbufIsRejected() =>
@@ -453,17 +464,23 @@ public class MapTests
             ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("fn_count=0 ", "")));
     }
 
-    [Theory]
-    [InlineData("v=2")]
-    [InlineData("v=1")]
-    public void RejectsAWrongVersion(string replacement) =>
-        TestHelpers.AssertSdkThrows(
-            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("v=3", replacement)));
-
     [Fact]
-    public void RejectsTheV2FormWithoutFnCount() =>
+    public void RejectsAWrongVersion() =>
         TestHelpers.AssertSdkThrows(
-            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("v=3 fn_count=0", "v=2")));
+            ErrorCode.Parse, () => Protocol.ParseMap(Doc.Replace("v=3", "v=1")));
+
+    // HOST-013: v=2 is the old wire, with or without the v3 keys.
+    [Theory]
+    [InlineData("v=3", "v=2")]
+    [InlineData("v=3 fn_count=0", "v=2")]
+    [Trait("Category", "Negative")]
+    public void AMapGetOfV2IsTheOldWire(string from, string to)
+    {
+        var ex = TestHelpers.AssertSdkThrows(
+            ErrorCode.OldWire, () => Protocol.ParseMap(Doc.Replace(from, to)));
+        Assert.Contains("old wire firmware", ex.Message);
+        Assert.Contains("v=2", ex.Message);
+    }
 
     [Fact]
     public void RejectsRangeBasedLegacyShape() =>

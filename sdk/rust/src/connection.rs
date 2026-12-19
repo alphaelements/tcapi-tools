@@ -113,7 +113,8 @@ impl Connection {
         self.transport.ping(value)
     }
 
-    /// `caps` — device capabilities. Pre-v2 firmware fails to parse.
+    /// `caps` — device capabilities. A reply without `tick_hz` is the old wire
+    /// and fails with [`SdkError::OldWire`].
     pub fn caps(&mut self) -> Result<Capabilities> {
         let data = self.transport.command("caps")?;
         protocol::parse_caps(&data)
@@ -161,7 +162,8 @@ impl Connection {
     // --- pin map ---
 
     /// `map get` — the digital I/O part of the current map and the number of
-    /// function instances.
+    /// function instances. A `v=2` reply is the old wire and fails with
+    /// [`SdkError::OldWire`].
     pub fn map_get(&mut self) -> Result<MapView> {
         let data = self.transport.command("map get")?;
         protocol::parse_map(&data)

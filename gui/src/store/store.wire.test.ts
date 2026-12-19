@@ -442,3 +442,39 @@ describe("function instances", () => {
     expect(error).toContain("\n  detail=x");
   });
 });
+
+describe("a device of the old wire (HOST-013)", () => {
+  const OLD_WIRE =
+    "old wire firmware: `caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): " +
+    "dio=25 out=2 in=23 ts_res_ns=40; update the device firmware to the dio main wire";
+
+  it("fails the connection with the explicit error and shows no value", async () => {
+    healthy({
+      connect: () => {
+        throw OLD_WIRE;
+      },
+    });
+    TcapiStore.get().devices = [{ uid: "u", num: 1, port: "/dev/x", fw: "0.1.3" }];
+    await TcapiStore.connect("u");
+    const s = TcapiStore.get();
+    expect(s.connStatus).toBe("error");
+    expect(s.log.some((l) => l.direction === "error" && l.text.includes("old wire firmware"))).toBe(
+      true,
+    );
+    // Nothing of the device is kept: the connection is released again.
+    expect(calls.map((c) => c.cmd)).toContain("disconnect");
+    expect(calls.map((c) => c.cmd)).not.toContain("get_caps");
+  });
+
+  it("fails when the map get of the device answers v=2", async () => {
+    healthy({
+      map_get: () => {
+        throw "old wire firmware: `map get` answers v=2 (this SDK speaks v=3); update the device firmware to the dio main wire";
+      },
+    });
+    TcapiStore.get().devices = [{ uid: "u", num: 1, port: "/dev/x", fw: "0.1.3" }];
+    await TcapiStore.connect("u");
+    expect(TcapiStore.get().connStatus).toBe("error");
+    expect(TcapiStore.get().log.slice(-1)[0]?.text).toContain("old wire firmware");
+  });
+});

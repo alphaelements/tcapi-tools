@@ -916,7 +916,7 @@ public class E2eTests
             }
             else if (line == "caps")
             {
-                fw.Port.Feed("OK dio=25 out=oops");
+                fw.Port.Feed("OK dio=25 out=oops tick_hz=150000000");
             }
             else
             {
@@ -926,6 +926,28 @@ public class E2eTests
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => conn.Caps());
         Assert.Equal(new VersionInfo(0, 1, 3, 2), conn.Version());
         Assert.StartsWith("ping ", fw.Port.Written[^2], StringComparison.Ordinal);
+    }
+
+    // HOST-013: an old wire device still says proto=2, so it opens; the first
+    // command that shows the difference fails with the dedicated error.
+    [Fact]
+    [Trait("Category", "Negative")]
+    public void AnOldWireDeviceOpensAndCapsAndMapGetFailWithTheOldWireError()
+    {
+        var port = new FakePort();
+        port.OnCommand = line => port.Feed(line switch
+        {
+            "version" => "OK fw=0.1.3 proto=2",
+            "caps" => "OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003",
+            "map get" => "OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0",
+            _ => "ERR UNKNOWN_CMD",
+        });
+        using var conn = Connection.FromPort(port);
+        var caps = TestHelpers.AssertSdkThrows(ErrorCode.OldWire, () => conn.Caps());
+        Assert.Contains("old wire firmware", caps.Message);
+        Assert.Contains("tick_hz", caps.Message);
+        var map = TestHelpers.AssertSdkThrows(ErrorCode.OldWire, () => conn.MapGet());
+        Assert.Contains("v=2", map.Message);
     }
 
     [Fact]

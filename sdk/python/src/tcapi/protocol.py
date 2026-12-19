@@ -23,6 +23,7 @@ from .bus import (
 )
 from .errors import (
     InvalidArgumentError,
+    OldWireError,
     ParseError,
     SdkError,
     UnknownEventError,
@@ -155,10 +156,28 @@ def parse_version(data: str) -> VersionInfo:
 # --- caps ---
 
 
+def _token_value(data: str, key: str) -> str | None:
+    """The value of the first ``key=value`` token of ``data`` named ``key``."""
+    for token in data.split():
+        name, sep, value = token.partition("=")
+        if sep and name == key:
+            return value
+    return None
+
+
 def parse_caps(data: str) -> Capabilities:
     """Parse ``dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000
     pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000
-    feat=0x000001ff evbuf=16384 warp_max=1500000000``."""
+    feat=0x000001ff evbuf=16384 warp_max=1500000000``.
+
+    A reply without ``tick_hz`` is the old wire (HOST-013) and fails with
+    :class:`~tcapi.errors.OldWireError`, checked before the strict key set so
+    the old keys (``ts_res_ns``, ``tick_ns``, ``ts_res=``) are not reported
+    as a malformed line."""
+    if _token_value(data, "tick_hz") is None:
+        raise OldWireError(
+            f"`caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): {data}"
+        )
     f = _Fields(
         "caps",
         data,
@@ -235,7 +254,13 @@ MAP_VERSION = 3
 def parse_map(data: str) -> MapView:
     """Parse the ``map get`` response ``v=3 fn_count=0 flags=0x00 dir=...
     edge=...`` and validate it (R-M1): a device reporting an invalid or
-    non-v3 map is an error, not a value."""
+    non-v3 map is an error, not a value. ``v=2`` is the old wire (HOST-013)
+    and fails with :class:`~tcapi.errors.OldWireError`, whatever else the
+    line carries."""
+    if _token_value(data, "v") == "2":
+        raise OldWireError(
+            f"`map get` answers v=2 (this SDK speaks v={MAP_VERSION}): {data}"
+        )
     f = _Fields(
         "map",
         data,

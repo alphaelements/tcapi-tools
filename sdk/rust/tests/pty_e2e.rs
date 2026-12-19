@@ -1553,9 +1553,32 @@ fn v1_shaped_replies_fail_loudly() {
         _ => vec!["ERR UNKNOWN_CMD".into()],
     });
     let mut conn = conn.expect("connect");
-    assert!(matches!(conn.caps().unwrap_err(), SdkError::Parse(_)));
+    assert!(matches!(conn.caps().unwrap_err(), SdkError::OldWire(_)));
     conn.ts_arm(0x01, EdgeMode::Rising).unwrap();
     assert!(matches!(conn.ts_get(10).unwrap_err(), SdkError::Parse(_)));
+}
+
+/// HOST-013: an old-wire device still says `proto=2`, so the connection
+/// opens; `caps` without `tick_hz` and `map get` with `v=2` then fail with
+/// the dedicated error and return no value.
+#[test]
+fn old_wire_replies_fail_with_the_dedicated_error() {
+    let (conn, _dev) = spawn_negative(|cmd| match cmd {
+        "version" => vec!["OK fw=0.1.3 proto=2".into()],
+        "caps" => vec![
+            "OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003"
+                .into(),
+        ],
+        "map get" => vec![
+            "OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 \
+             opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0"
+                .into(),
+        ],
+        _ => vec!["ERR UNKNOWN_CMD".into()],
+    });
+    let mut conn = conn.expect("an old wire device still opens on proto=2");
+    assert!(matches!(conn.caps().unwrap_err(), SdkError::OldWire(m) if m.contains("tick_hz")));
+    assert!(matches!(conn.map_get().unwrap_err(), SdkError::OldWire(m) if m.contains("v=2")));
 }
 
 #[test]

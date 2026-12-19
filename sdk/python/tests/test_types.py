@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import tcapi
-from tcapi.errors import InvalidArgumentError, ParseError
+from tcapi.errors import InvalidArgumentError, OldWireError, ParseError
 from tcapi.protocol import parse_map
 from tcapi.types import (
     DIO_CHANNELS,
@@ -236,7 +236,7 @@ def test_parse_map_rejects_invalid_device_map_and_wrong_version():
         parse_map(MAP_GET.replace("flags=0x00", "flags=0x01"))
     with pytest.raises(ParseError):
         parse_map(MAP_GET.replace("v=3", "v=1"))
-    with pytest.raises(ParseError):
+    with pytest.raises(OldWireError, match="v=2"):
         parse_map(MAP_GET.replace("v=3", "v=2"))
 
 

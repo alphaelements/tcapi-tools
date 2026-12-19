@@ -89,8 +89,7 @@ pub async fn connect(
         inner.release_connection();
         let mut conn = Connection::open(&port).map_err(err)?;
         conn.set_traffic_hook(Some(events::traffic_hook(app.clone())));
-        let info = conn.info().map_err(err)?;
-        let watchdog_capable = conn.caps().map_err(err)?.has(Feature::Wdog);
+        let (info, watchdog_capable) = identify(&mut conn)?;
         attach(
             inner,
             conn,
@@ -101,6 +100,16 @@ pub async fn connect(
         Ok(info)
     })
     .await
+}
+
+/// What connecting reads from a freshly opened connection: the device
+/// identification and whether it has a watchdog. The capabilities are read
+/// here, so a device of the old wire (`caps` without `tick_hz`, HOST-013)
+/// is refused on connect with the SDK's old-wire error.
+fn identify(conn: &mut Connection) -> Result<(DeviceInfo, bool), String> {
+    let info = conn.info().map_err(err)?;
+    let watchdog_capable = conn.caps().map_err(err)?.has(Feature::Wdog);
+    Ok((info, watchdog_capable))
 }
 
 /// Make `conn` the active connection. The watchdog outlives a host session:
@@ -2190,5 +2199,40 @@ mod map_flow_tests {
             device.commands(),
             ["pwm start pwm0", "pwm state pwm0", "pwm stop pwm0"]
         );
+    }
+
+    /// HOST-013: a device of the old wire still opens on `proto=2`; the
+    /// connect step that reads its capabilities fails with the SDK's
+    /// old-wire message, which the frontend shows as it is.
+    #[test]
+    fn connecting_to_an_old_wire_device_fails_with_an_explicit_error() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            match cmd {
+            "info" => vec!["OK uid=0123456789ABCDEF devnum=255".to_string()],
+            "caps" => vec![
+                "OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003"
+                    .to_string(),
+            ],
+            _ => vec!["ERR UNKNOWN_CMD".to_string()],
+        }
+        }));
+        let message = identify(&mut conn).unwrap_err();
+        assert!(message.starts_with("old wire firmware: "), "{message}");
+        assert!(message.contains("tick_hz"), "{message}");
+        assert_eq!(device.commands(), ["info", "caps"]);
+    }
+
+    #[test]
+    fn a_map_get_of_v2_is_an_old_wire_error_for_the_frontend() {
+        let (mut conn, _device) = open(Box::new(|_| {
+            vec![
+                "OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 \
+                 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0"
+                    .to_string(),
+            ]
+        }));
+        let message = conn.map_get().map_err(err).unwrap_err();
+        assert!(message.starts_with("old wire firmware: "), "{message}");
+        assert!(message.contains("v=2"), "{message}");
     }
 }

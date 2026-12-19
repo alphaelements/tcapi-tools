@@ -55,7 +55,7 @@ other languages follow the naming rule of section 1.
    built for (2) and nothing else, and it parses every response with the exact
    key set of the protocol reference. A firmware of an older wire (a `caps`
    answer without `tick_hz`, a `map get` answer with `v=2`) stops the SDK with
-   a parse error or `UnsupportedFirmware`; no value is ever taken from it.
+   the dedicated `OldWire` error; no value is ever taken from it.
 
 ## 2. Core Types
 
@@ -1083,6 +1083,7 @@ pub enum SdkError {
     MultipleDevices,
     Disconnected,
     UnsupportedFirmware(String),
+    OldWire(String),           // caps without tick_hz, or map get v=2 (proto=2 still)
 }
 ```
 
@@ -1103,6 +1104,7 @@ subclass per name (`BadParamError`, `BadMapError`, `BusyError`, `FlashError`,
 `UnknownDeviceError`, `ConnectionError_`, `IoError`, `ParseError`,
 `InvalidArgumentError`, `TimeoutError_`, `NoDeviceError`,
 `MultipleDevicesError`, `DisconnectedError`, `UnsupportedFirmwareError`,
+`OldWireError`,
 `SafetyMismatchError`).
 
 **C#:** `SdkException` carries `Code` of the enum `ErrorCode`, whose members
@@ -1172,7 +1174,8 @@ There is no `SYNC_TIMEOUT` error: a slave that sees no sync pulse goes through
 | NoDevice | No Tcapi-DIO device found during discovery |
 | MultipleDevices | Multiple devices found but no selector specified |
 | Disconnected | Device went away mid-session (unplug, reader thread exit), or resynchronisation failed |
-| UnsupportedFirmware | `version` reported a `proto` other than 2 ("unsupported protocol"). Never parsed leniently. A firmware of an older wire with `proto=2` is stopped by the strict parsers (`Parse`: a missing `tick_hz`, an unknown key, a `map get` version other than `v=3`) |
+| UnsupportedFirmware | `version` reported a `proto` other than 2 ("unsupported protocol"). Never parsed leniently. Not raised for an older wire, which still says `proto=2` (see `OldWire`) |
+| OldWire | The device speaks the wire that came before the dio main wire (HOST-013): its `caps` answer has no `tick_hz`, or its `map get` answer is `v=2`. The connection opens (`proto=2`); the first `caps` / `map get` fails with this error and returns no value. The message names what was seen and asks for a firmware update. Every other deviation (an unknown key, a `map get` version other than 2 or 3) stays a `Parse` error. Code `OLD_WIRE` in the TypeScript and Python SDKs, `ErrorCode.OldWire` in C#; the CLI exits with 1 and `kind` `old_wire` |
 | SafetyMismatch | The `safety` / `excl get` read-back after `apply_safety` differs from the applied file (the message lists the differences) |
 
 ## 5. Event Model

@@ -27,6 +27,7 @@ from tcapi.errors import (
     NoResourceError,
     NotArmedError,
     NotRunningError,
+    OldWireError,
     OutOfRangeError,
     OwnedByFnError,
     ParseError,
@@ -315,7 +316,6 @@ class TestCaps:
         "key",
         [
             "dio",
-            "tick_hz",
             "pattern_tick_hz",
             "ring",
             "sync_period_min",
@@ -333,10 +333,22 @@ class TestCaps:
     @pytest.mark.parametrize(
         "data",
         [
+            # Phase 9.6 reported ts_res_ns / tick_ns; v1 ts_res=40ns. Both have
+            # no tick_hz: the old wire (HOST-013).
             "",
-            GOOD + " extra=1",
-            # Phase 9.6 reported ts_res_ns / tick_ns; v1 ts_res=40ns.
             "dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x3",
+            "dio=23 out=12 in=11 ts_res=40ns pattern=256 ring=256 feat=0x1",
+            GOOD.replace("tick_hz=150000000 ", ""),
+        ],
+    )
+    def test_a_caps_without_tick_hz_is_the_old_wire(self, data):
+        with pytest.raises(OldWireError, match="tick_hz"):
+            protocol.parse_caps(data)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            GOOD + " extra=1",
             GOOD + " ts_res_ns=40",
             GOOD + " tick_ns=200",
             GOOD.replace("tick_hz=", "ts_res=40ns tick_hz="),
@@ -424,6 +436,18 @@ class TestMap:
         data = self.GOOD.replace("dir=0x00000003", "dir=3")
         assert protocol.parse_map(data).pins.direction == 3
 
+    @pytest.mark.parametrize(
+        "data",
+        [
+            GOOD.replace("v=3", "v=2"),  # the v2 version with the v3 shape
+            # v2 had no fn_count.
+            GOOD.replace("fn_count=2 ", "").replace("v=3", "v=2"),
+        ],
+    )
+    def test_a_map_get_of_v2_is_the_old_wire(self, data):
+        with pytest.raises(OldWireError, match="v=2"):
+            protocol.parse_map(data)
+
     def test_fn_count_boundaries(self):
         assert (
             protocol.parse_map(
@@ -441,10 +465,7 @@ class TestMap:
             "",
             GOOD.replace("v=3 ", ""),
             GOOD.replace("v=3", "v=1"),
-            GOOD.replace("v=3", "v=2"),  # the v2 version with the v3 shape
             GOOD.replace("v=3", "v=4"),
-            # v2 had no fn_count.
-            GOOD.replace("fn_count=2 ", "").replace("v=3", "v=2"),
             GOOD.replace("fn_count=2 ", ""),
             GOOD + " extra=1",
             GOOD.replace(" edge=0x0c7ffffc", ""),

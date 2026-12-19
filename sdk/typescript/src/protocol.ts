@@ -144,12 +144,30 @@ export function assertSupportedProtocol(version: VersionInfo): void {
 
 // --- caps ---
 
+/** The value of the first `key=value` token of `data` named `key`. */
+function tokenValue(data: string, key: string): string | undefined {
+  for (const token of data.split(/\s+/)) {
+    const eq = token.indexOf("=");
+    if (eq > 0 && token.slice(0, eq) === key) return token.slice(eq + 1);
+  }
+  return undefined;
+}
+
 /**
  * Parse `dio=25 out=0 in=25 tick_hz=150000000 pattern_tick_hz=5000000
  * pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000
  * feat=0x000001ff evbuf=16384 warp_max=1500000000`.
+ *
+ * A reply without `tick_hz` is the old wire (HOST-013) and fails with
+ * `OldWire`, checked before the strict key set so the old keys are not
+ * reported as a malformed line.
  */
 export function parseCaps(data: string): Capabilities {
+  if (tokenValue(data, "tick_hz") === undefined) {
+    throw SdkError.oldWire(
+      `\`caps\` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): ${data}`,
+    );
+  }
   const f = new Fields("caps", data, [
     "dio",
     "out",
@@ -203,9 +221,15 @@ export function parsePong(data: string): number {
 /**
  * Parse the `map get` response `v=3 fn_count=0 flags=0x00 dir=... edge=...` and
  * validate it (R-M1): a device reporting an invalid or non-v3 map is an error,
- * not a value.
+ * not a value. `v=2` is the old wire (HOST-013) and fails with `OldWire`,
+ * whatever else the line carries.
  */
 export function parseMap(data: string): MapView {
+  if (tokenValue(data, "v") === "2") {
+    throw SdkError.oldWire(
+      `\`map get\` answers v=2 (this SDK speaks v=${MAP_VERSION}): ${data}`,
+    );
+  }
   const f = new Fields("map", data, [
     "v",
     "fn_count",

@@ -332,7 +332,7 @@ describe("pin map", () => {
     await expectCode(conn.mapGet(), ErrorCode.Parse);
   });
 
-  it("the old v=2 map get response is a parse error (negative)", async () => {
+  it("the old v=2 map get response is the old wire error (negative, HOST-013)", async () => {
     const port = new FakePort();
     port.onCommand = (cmd) =>
       port.feed(
@@ -342,7 +342,21 @@ describe("pin map", () => {
               "opol=0x00000000 ipol=0x00000000 edge=0x00000000",
       );
     const conn = await Connection.fromPort(port);
-    await expectCode(conn.mapGet(), ErrorCode.Parse);
+    await expectCode(conn.mapGet(), ErrorCode.OldWire);
+  });
+});
+
+describe("old wire (HOST-013)", () => {
+  it("a caps without tick_hz fails with the old wire error and returns no value", async () => {
+    const port = new FakePort();
+    port.onCommand = (cmd) =>
+      port.feed(
+        cmd === "version"
+          ? "OK fw=0.1.3 proto=2"
+          : "OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003",
+      );
+    const conn = await Connection.fromPort(port);
+    await expectCode(conn.caps(), ErrorCode.OldWire);
   });
 });
 

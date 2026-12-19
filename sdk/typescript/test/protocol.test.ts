@@ -318,19 +318,20 @@ describe("parseCaps", () => {
     expect(hasSync(c)).toBe(false);
   });
 
-  it("rejects the old format (ts_res_ns / tick_ns)", () => {
-    parseError(() =>
-      protocol.parseCaps(`${LEGACY_DIO} out=12 in=11 ${LEGACY_TS_RES}40ns pattern=256 ring=256 feat=0x1`),
-    );
-    parseError(() =>
-      protocol.parseCaps(
-        "dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003",
-      ),
-    );
+  it("a caps without tick_hz is the old wire (HOST-013)", () => {
+    for (const old of [
+      `${LEGACY_DIO} out=12 in=11 ${LEGACY_TS_RES}40ns pattern=256 ring=256 feat=0x1`,
+      "dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003",
+      CAPS.replace("tick_hz=150000000 ", ""),
+      "dio=25 out=12 in=11",
+    ]) {
+      expect(code(() => protocol.parseCaps(old)), old).toBe(ErrorCode.OldWire);
+    }
+    expect(() => protocol.parseCaps("dio=25 out=12 in=11")).toThrow(/old wire firmware.*tick_hz/);
   });
 
   it("rejects missing, malformed, out-of-range and extra fields", () => {
-    parseError(() => protocol.parseCaps("dio=25 out=12 in=11"));
+    parseError(() => protocol.parseCaps("dio=25 out=12 in=11 tick_hz=150000000"));
     parseError(() => protocol.parseCaps(CAPS.replace("dio=25", "dio=banana")));
     parseError(() => protocol.parseCaps(CAPS.replace("pattern=256", "pattern=65536")));
     parseError(() => protocol.parseCaps(CAPS.replace("dio=25", "dio=256")));
@@ -414,12 +415,18 @@ describe("map", () => {
     ).toEqual(defaultPinMap());
   });
 
-  it("rejects a wrong version and the old formats", () => {
-    parseError(() => protocol.parseMap(MAP.replace("v=3", "v=2")));
+  it("rejects another version and the old formats", () => {
     parseError(() => protocol.parseMap(MAP.replace("v=3", "v=1")));
     parseError(() => protocol.parseMap("v=1 out=0:12 in=12:11 pull=up flags=0x01"));
+  });
+
+  it("a v=2 map get is the old wire, with or without fn_count (HOST-013)", () => {
+    expect(code(() => protocol.parseMap(MAP.replace("v=3", "v=2")))).toBe(ErrorCode.OldWire);
     // The v=2 form has no fn_count.
-    parseError(() => protocol.parseMap(MAP.replace("v=3 fn_count=0", "v=2")));
+    expect(code(() => protocol.parseMap(MAP.replace("v=3 fn_count=0", "v=2")))).toBe(
+      ErrorCode.OldWire,
+    );
+    expect(() => protocol.parseMap(MAP.replace("v=3", "v=2"))).toThrow(/old wire firmware.*v=2/);
   });
 
   it("rejects an invalid device map", () => {

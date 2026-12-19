@@ -80,7 +80,9 @@ transfer). Any baud rate value will work. The host must:
    `tick_hz` and its `map get` answer starts `v=2`. A host parses every response with the exact key set
    of this document: a missing key, an unknown key and a `map get` version
    other than `v=3` are errors, so the old wire stops the host with an error
-   message and no value is ever shown from it.
+   message and no value is ever shown from it. The two answers that tell the
+   old wire apart (no `tick_hz` in `caps`, `v=2` in `map get`) fail with the
+   dedicated old-wire error (`OldWire`, `OLD_WIRE`), not a parse error.
 4. Set a read timeout (recommended: 1000 ms for commands, longer for
    event-driven operations).
 

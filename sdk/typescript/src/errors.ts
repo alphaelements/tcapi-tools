@@ -53,6 +53,12 @@ export enum ErrorCode {
   MultipleDevices = "MULTIPLE_DEVICES",
   Disconnected = "DISCONNECTED",
   UnsupportedFirmware = "UNSUPPORTED_FIRMWARE",
+  /**
+   * The device speaks the wire that came before the dio main wire: its `caps`
+   * has no `tick_hz` or its `map get` is `v=2`. It still says `proto=2`, so
+   * the connection opens and the first command that shows it fails.
+   */
+  OldWire = "OLD_WIRE",
   /** The read-back after `applySafety` differs from the applied settings. */
   SafetyMismatch = "SAFETY_MISMATCH",
 }
@@ -170,6 +176,14 @@ export class SdkError extends Error {
 
   static unsupportedFirmware(detail: string): SdkError {
     return new SdkError(ErrorCode.UnsupportedFirmware, `unsupported firmware: ${detail}`);
+  }
+
+  /** The device answered in the old wire (`caps` without `tick_hz`, `map get` `v=2`). */
+  static oldWire(detail: string): SdkError {
+    return new SdkError(
+      ErrorCode.OldWire,
+      `old wire firmware: ${detail}; update the device firmware to the dio main wire`,
+    );
   }
 
   /** The `safety` / `excl get` read-back differs from the applied settings. */

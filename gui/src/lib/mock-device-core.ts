@@ -821,7 +821,7 @@ export class MockDeviceCore {
   }
 
   /// Drive the physical level of the input pins (bits of non-input pins are
-  /// ignored when read). Raises `! INPUT` and timestamp events for the edges.
+  /// ignored when read). Raises the timestamp events for the edges.
   driveInputs(word: number): void {
     const before = this.logicalInputs();
     this.phys = (word & VALID_DIO_MASK) >>> 0;

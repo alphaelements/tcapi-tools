@@ -129,6 +129,46 @@ class TestHandshake:
         assert port.closed
 
 
+# --- the old wire (HOST-013) ---
+
+OLD_WIRE_CAPS = "OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003"
+OLD_WIRE_MAP = (
+    "OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 "
+    "def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0"
+)
+
+
+class TestOldWire:
+    """An old wire device still says ``proto=2``: it opens, and the first
+    command that shows the difference fails with the dedicated error."""
+
+    @staticmethod
+    def old_device():
+        port = FakePort()
+        answers = {
+            "version": "OK fw=0.1.3 proto=2",
+            "caps": OLD_WIRE_CAPS,
+            "map get": OLD_WIRE_MAP,
+        }
+        port.on_command = lambda cmd: port.feed(answers.get(cmd, "ERR UNKNOWN_CMD"))
+        return Connection.from_port(port)
+
+    def test_caps_fails_with_the_old_wire_error(self):
+        conn = self.old_device()
+        with pytest.raises(tcapi.OldWireError, match=r"old wire firmware.*tick_hz"):
+            conn.caps()
+
+    def test_map_get_fails_with_the_old_wire_error(self):
+        conn = self.old_device()
+        with pytest.raises(tcapi.OldWireError, match=r"old wire firmware.*v=2"):
+            conn.map_get()
+
+    def test_the_error_is_an_sdk_error_with_its_own_code(self):
+        assert issubclass(tcapi.OldWireError, tcapi.SdkError)
+        assert tcapi.OldWireError.code == "OLD_WIRE"
+        assert not issubclass(tcapi.OldWireError, tcapi.ParseError)
+
+
 # --- device information ---
 
 

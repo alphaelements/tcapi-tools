@@ -100,6 +100,13 @@ pub(crate) fn parse_u32_hex_or_dec(s: &str) -> Result<u32> {
     }
 }
 
+/// The value of the first `key=value` token of `data` named `key`.
+fn token_value<'a>(data: &'a str, key: &str) -> Option<&'a str> {
+    data.split_whitespace()
+        .find_map(|token| token.split_once('=').filter(|(k, _)| *k == key))
+        .map(|(_, v)| v)
+}
+
 /// The `key=value` fields of one response, checked against the exact key set
 /// the protocol documents for it.
 pub(crate) struct Fields<'a> {
@@ -268,7 +275,17 @@ pub fn parse_version(data: &str) -> Result<VersionInfo> {
 /// Parse `dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000
 /// pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000
 /// feat=0x000001ff evbuf=16384 warp_max=1500000000`.
+///
+/// A `caps` answer without `tick_hz` is the old wire (HOST-013) and fails
+/// with [`SdkError::OldWire`], checked before the strict key set so that the
+/// old keys (`ts_res_ns`, `tick_ns`, `ts_res=`) are not reported as a
+/// malformed line.
 pub fn parse_caps(data: &str) -> Result<Capabilities> {
+    if token_value(data, "tick_hz").is_none() {
+        return Err(SdkError::OldWire(format!(
+            "`caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): {data}"
+        )));
+    }
     let f = Fields::parse(
         "caps",
         data,
@@ -329,8 +346,14 @@ pub const MAP_VERSION: u8 = 3;
 
 /// Parse the `map get` response `v=3 fn_count=0 flags=0x00 dir=... edge=...`
 /// and validate it (R-M1): a device reporting an invalid or non-v3 map is an
-/// error, not a value.
+/// error, not a value. `v=2` is the old wire (HOST-013) and fails with
+/// [`SdkError::OldWire`], whatever else the line carries.
 pub fn parse_map(data: &str) -> Result<MapView> {
+    if token_value(data, "v") == Some("2") {
+        return Err(SdkError::OldWire(format!(
+            "`map get` answers v=2 (this SDK speaks v={MAP_VERSION}): {data}"
+        )));
+    }
     let f = Fields::parse(
         "map",
         data,
@@ -1040,13 +1063,15 @@ mod tests {
     #[test]
     fn caps_old_format_is_rejected() {
         // Phase 9.6 reported `ts_res_ns` / `tick_ns`; v1 `ts_res=40ns`.
+        // Both have no `tick_hz`: the old wire, told apart from a malformed
+        // line by its own error.
         assert_matches!(
             parse_caps("dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x3"),
-            Err(SdkError::Parse(_))
+            Err(SdkError::OldWire(m)) if m.contains("tick_hz")
         );
         assert_matches!(
             parse_caps("dio=23 out=12 in=11 ts_res=40ns pattern=256 ring=256 feat=0x1"),
-            Err(SdkError::Parse(_))
+            Err(SdkError::OldWire(_))
         );
         // No `ts_res_ns` next to the new keys either.
         assert_matches!(
@@ -1057,7 +1082,11 @@ mod tests {
 
     #[test]
     fn caps_missing_or_malformed_field() {
-        assert_matches!(parse_caps("dio=25 out=12 in=11"), Err(SdkError::Parse(_)));
+        assert_matches!(
+            parse_caps("dio=25 out=12 in=11 tick_hz=150000000"),
+            Err(SdkError::Parse(_))
+        );
+        assert_matches!(parse_caps("dio=25 out=12 in=11"), Err(SdkError::OldWire(_)));
         for key in [
             "tick_hz",
             "pattern_tick_hz",
@@ -1071,11 +1100,13 @@ mod tests {
                 .split_whitespace()
                 .filter(|t| !t.starts_with(&format!("{key}=")))
                 .collect();
-            assert_matches!(
-                parse_caps(&without.join(" ")),
-                Err(SdkError::Parse(_)),
-                "{key}"
-            );
+            let reply = without.join(" ");
+            if key == "tick_hz" {
+                // The one key that tells the old wire apart.
+                assert_matches!(parse_caps(&reply), Err(SdkError::OldWire(_)), "{key}");
+            } else {
+                assert_matches!(parse_caps(&reply), Err(SdkError::Parse(_)), "{key}");
+            }
         }
         assert_matches!(
             parse_caps(&CAPS.replace("dio=25", "dio=banana")),
@@ -1181,17 +1212,22 @@ mod tests {
 
     #[test]
     fn map_rejects_other_versions_and_the_v2_shape() {
-        for v in ["v=1", "v=2", "v=4"] {
+        for v in ["v=1", "v=4"] {
             assert_matches!(
                 parse_map(&MAP.replace("v=3", v)),
                 Err(SdkError::Parse(_)),
                 "{v}"
             );
         }
+        // v=2 is the old wire, with or without the v3 keys.
+        assert_matches!(
+            parse_map(&MAP.replace("v=3", "v=2")),
+            Err(SdkError::OldWire(m)) if m.contains("v=2")
+        );
         // v2 had no fn_count.
         assert_matches!(
             parse_map(&MAP.replace("fn_count=2 ", "").replace("v=3", "v=2")),
-            Err(SdkError::Parse(_))
+            Err(SdkError::OldWire(_))
         );
         assert_matches!(
             parse_map(&MAP.replace("fn_count=2 ", "")),

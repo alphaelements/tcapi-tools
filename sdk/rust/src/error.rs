@@ -166,6 +166,14 @@ pub enum SdkError {
 
     #[error("unsupported firmware: {0}")]
     UnsupportedFirmware(String),
+
+    /// The device speaks the wire that came before the dio main wire
+    /// (HOST-013): its `caps` answer has no `tick_hz`, or its `map get`
+    /// answer is `v=2`. Both still say `proto=2`, so the connection opens;
+    /// the first command that shows the difference fails with this error and
+    /// no value is returned. The text names what was seen.
+    #[error("old wire firmware: {0}; update the device firmware to the dio main wire")]
+    OldWire(String),
 }
 
 pub type Result<T> = std::result::Result<T, SdkError>;
