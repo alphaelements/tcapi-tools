@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # Simulated time starts at 0 in every case and the device clock is exact: 1 us = 150 ticks
 # (tick_hz = 150000000, `caps`). Continuation lines are

@@ -205,9 +205,10 @@ number of addresses found as `count=<n>`). A multi-line response without a
 `count=` header does not exist. With `count=0`, no continuation line follows.
 
 The counted commands are `ts get`, `excl get`, `help`, `map check`,
-`map commit`, `map usage`, `caps fn` and `shift read` (the last two are listed
-in section 5). The header of `ts get` and `shift read` carries further keys next
-to `count=`; the header of `caps fn` may end with `next=<n>`.
+`map commit`, `map usage`, `map fn`, `caps fn` and `shift read` (the last two
+are listed in section 5). The header of `ts get` and `shift read` carries
+further keys next to `count=`; the header of `caps fn` and `map fn` may end with
+`next=<n>`.
 
 ```
 > ts arm 0x1 both
@@ -342,6 +343,18 @@ repeats `caps fn <next>` until no `next=` is given. A `from` that is out of
 range is `ERR BAD_PARAM`. A host reads every page and keeps a row of a kind it
 does not know (it does not fail on it). Details: `20-pin-map.md` section 7.1 in
 the `tcapi-dio` repository.
+
+#### `map fn`
+
+`map fn [<from>]` lists the function instances of the map the device runs:
+`OK count=<rows> [next=<n>]` followed by one row per instance,
+`  fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>` (the signals in the order
+of the map). A map without instances answers `OK count=0`. The answer is paged
+like `caps fn`; the host repeats `map fn <next>` until no `next=` is given. A
+`from` at or past the last instance is `ERR BAD_PARAM`, so `map fn <from>` on an
+empty map is refused. The rows add up to the `fn_count` of `map get`, which
+stays one line. Details: `30-usb-protocol.md` section 11.4a in the `tcapi-dio`
+repository.
 
 #### `info`
 
@@ -1496,6 +1509,7 @@ by `<id>`; `<id>` is the instance name in the map (`[fn.<id>]`).
 | `version` | -- | `OK fw=<maj>.<min>.<patch> proto=2` |
 | `caps` | -- | `OK dio=25 out=<n> in=<n> tick_hz=<n> pattern_tick_hz=<n> pattern=<max_steps> ring=<n> sync_period_min=<n> sync_period_max=<n> feat=0x%08x evbuf=<n> warp_max=<n>` |
 | `caps fn [<from>]` | -- / kind number | `OK count=<rows> [next=<n>]` + rows (per kind: capabilities) |
+| `map fn [<from>]` | -- / instance number | `OK count=<rows> [next=<n>]` + rows `fn=<id> kind=<kind> <signal>=GP<n>... running=<0\|1>` |
 | `info` | -- | `OK uid=<16 hex> devnum=<0-255>` |
 | `devnum <n>` | 0-254, 255 = clear | `OK` |
 | `ping <u32>` | u32 | `OK pong=<u32>` |

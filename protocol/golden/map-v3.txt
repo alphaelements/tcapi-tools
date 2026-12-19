@@ -1,9 +1,9 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # Unified pin map v3 (docs/20-pin-map.md): [pins] + [fn.*] + [target.*],
-# `caps fn`, `map usage`, and the stage/check/commit sequence that replaces
+# `caps fn`, `map usage`, `map fn`, and the stage/check/commit sequence that replaces
 # the v2 single-shot `map set`. Written ahead of the firmware (revision 6),
 # replayed against it since `vbus-fw-map` (revision 9: the numbers the
 # allocator and the device table decide, and four wire-format slips, were
@@ -200,6 +200,104 @@
 <   fn=pwm0 state=removed
 > map get
 < OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+
+# --- map fn: the list of the function instances (PFN-004 AC4, docs/30 section 11.4a) ---
+# No instance: an empty counted answer. A start given on the command line has to name an instance,
+# so `map fn 0` is refused when there is none.
+> map fn
+< OK count=0
+> map fn 0
+< ERR BAD_PARAM
+
+# --- map fn: one row per instance, in the order of the map: name, kind, the pin of each signal, running ---
+# `servo0` has autostart, so it runs; the others are stopped. The three rows are one page (no
+# next=). The rows add up to the fn_count of `map get`, which stays one line.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10;;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit
+< OK count=3
+<   fn=pwm0 state=added
+<   fn=uart0 state=added
+<   fn=servo0 state=added
+> map fn
+< OK count=3
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+<   fn=servo0 kind=servo out=GP8 running=1
+> map get
+< OK v=3 fn_count=3 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7ff87f def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ff87f
+
+# --- map fn <from>: the page that starts at instance <from>; <from> past the last instance is refused ---
+# (Every case starts on a fresh device: the three instances of the case above are committed again.)
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10;;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit
+< OK count=3
+<   fn=pwm0 state=added
+<   fn=uart0 state=added
+<   fn=servo0 state=added
+> map fn 0
+< OK count=3
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+<   fn=servo0 kind=servo out=GP8 running=1
+> map fn 2
+< OK count=1
+<   fn=servo0 kind=servo out=GP8 running=1
+> map fn 3
+< ERR BAD_PARAM
+> map fn 255
+< ERR BAD_PARAM
+> map fn 256
+< ERR BAD_PARAM
+> map fn 1 2
+< ERR BAD_PARAM
+
+# --- map fn follows the commit: a removed instance has no row, a started one runs ---
+# `servo0` runs, so removing it needs force. The refused commit changes nothing.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10;;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit
+< OK count=3
+<   fn=pwm0 state=added
+<   fn=uart0 state=added
+<   fn=servo0 state=added
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< ERR BUSY fn=servo0
+> map fn
+< OK count=3
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+<   fn=servo0 kind=servo out=GP8 running=1
+> map commit force
+< OK count=3
+<   fn=pwm0 state=unchanged
+<   fn=uart0 state=unchanged
+<   fn=servo0 state=removed
+> map fn
+< OK count=2
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins]
+< OK
+> map commit
+< OK count=2
+<   fn=pwm0 state=removed
+<   fn=uart0 state=removed
+> map fn
+< OK count=0
 
 # --- map commit of a running function instance without force is refused and leaves it running ---
 # `map get` reports the masks DIO really uses: GP7 belongs to servo0, so it is in

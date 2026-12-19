@@ -241,6 +241,11 @@ fn identity_and_capabilities_match_the_golden_values() {
     let map = conn.map_get().unwrap();
     assert_eq!(map.fn_count, 0);
     assert_eq!(map.pins, PinMap::default());
+    assert!(conn.map_fn().unwrap().is_empty());
+    assert!(matches!(
+        conn.map_fn_page(Some(0)),
+        Err(SdkError::BadParam { .. })
+    ));
 
     // `ts` on the default map: arm, nothing pending, disarm.
     conn.ts_arm(0x1, EdgeMode::Both).unwrap();
@@ -269,6 +274,12 @@ fn a_map_draft_is_staged_checked_and_committed_and_a_bad_one_changes_nothing() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].function, "pwm0");
     assert_eq!(conn.map_get().unwrap().fn_count, 1);
+    let listed = conn.map_fn().unwrap();
+    assert_eq!(listed.len(), 1, "the rows add up to fn_count");
+    assert_eq!(listed[0].id, "pwm0");
+    assert_eq!(listed[0].kind, FnKind::Pwm);
+    assert_eq!(listed[0].pin_of("out"), Some(7));
+    assert!(!listed[0].running);
 
     // Two instances on one pin: BAD_MAP with a line per conflicting pin, and
     // the committed map stays as it was.

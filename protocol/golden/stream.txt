@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 #
 # Push delivery of `subscribe on` (docs/30-usb-protocol.md section 14.6): the event blocks of section 14.2 as `! TS <base64>`
 # lines. Every `< ! TS` line is one block; protocol/golden/xfer-events.txt documents how a block decodes, and

@@ -639,6 +639,8 @@ impl Connection {
     pub fn map_usage(&mut self) -> Result<Vec<KindUsage>>
     pub fn caps_fn(&mut self) -> Result<Vec<FnCaps>>
     pub fn caps_fn_page(&mut self, from: Option<u32>) -> Result<FnCapsPage>
+    pub fn map_fn(&mut self) -> Result<Vec<FnInstance>>
+    pub fn map_fn_page(&mut self, from: Option<u32>) -> Result<FnInstancePage>
 }
 ```
 
@@ -668,6 +670,17 @@ and returns one `FnCaps` per kind. `FnKind` names the ten kinds (`spi`, `i2c`,
 `pwm`, `servo`, `clk`, `clk_count`, `shift_in`, `shift_in_per`, `shift_out`,
 `uart`); a kind the SDK does not know is `FnKind::Unknown(name)` with its row
 kept (the kind-specific ranges are `key=value` pairs in `FnCaps::limits`).
+
+`map_fn` lists the function instances of the map the device runs (`map fn`),
+following `next=` the same way. Each `FnInstance` has the instance `id`, its
+`kind` (an unknown kind is kept as `FnKind::Unknown`), its `signals` (a
+`FnSignalPin { signal, pin }` for each signal, in the order of the map) and
+`running`. The rows add up to the `fn_count` of `map_get`. `map_fn_page(None)`
+asks for the first page, which is an empty list for a map without instances;
+`map_fn_page(Some(n))` starts at instance `n` and is `BadParam` when `n` is at
+or past the last instance. The other SDKs have the same two calls: Python
+`map_fn()` / `map_fn_page(from_index)`, TypeScript `mapFn()` /
+`mapFnPage(from)`, C# `MapFn()` / `MapFnPage(from)`.
 
 ### Pattern Commands
 

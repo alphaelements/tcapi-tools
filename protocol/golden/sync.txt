@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # Sync line (GP28) commands of the PIO-latched tick design (docs/30-usb-protocol.md section 10.4).
 # Command-layer state machine (unsynced at the start of every case):

@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # PWM function instances of kind `pwm` (PFN-009, docs/30-usb-protocol.md section
 # 16.2): `pwm set/start/stop/state`. Written together with the firmware

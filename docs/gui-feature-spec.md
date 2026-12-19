@@ -760,6 +760,9 @@ fn map_apply_file(path: String, force: bool) -> Result<Vec<MapChange>, String>
 fn map_usage() -> Result<Vec<KindUsage>, String>
 
 #[tauri::command]
+fn map_fn() -> Result<Vec<FnInstance>, String>
+
+#[tauri::command]
 fn caps_fn() -> Result<Vec<FnCaps>, String>
 
 #[tauri::command]

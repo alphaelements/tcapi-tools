@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, State};
 use tcapi_sdk::config::MapDocument;
 use tcapi_sdk::{
     config, Capabilities, ClkMode, ClkSet, ClkSetResult, Connection, DeviceInfo, EdgeMode,
-    ErrorDetail, Feature, FnCaps, IoState, KindUsage, MapChange, MapView, PatternMode,
+    ErrorDetail, Feature, FnCaps, FnInstance, IoState, KindUsage, MapChange, MapView, PatternMode,
     PatternStatus, PatternStep, PinMap, PwmLevel, PwmSet, PwmSetResult, RunState, SafetyConfig,
     SafetyState, SdkError, ServoSetResult, ServoTarget, SyncStatus, TimeKind, TimestampResult,
     VersionInfo, TS_GET_MAX,
@@ -305,6 +305,14 @@ pub async fn map_apply_file(
 pub async fn map_usage(state: State<'_, SharedState>) -> Result<Vec<KindUsage>, String> {
     let shared = state.inner().clone();
     with_state(shared, |inner| inner.conn()?.map_usage().map_err(err)).await
+}
+
+/// `map fn`: the function instances of the current map (id, kind, the pin of
+/// each signal, running).
+#[tauri::command]
+pub async fn map_fn(state: State<'_, SharedState>) -> Result<Vec<FnInstance>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, |inner| inner.conn()?.map_fn().map_err(err)).await
 }
 
 /// `caps fn`: the function kinds the device offers and their limits.

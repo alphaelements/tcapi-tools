@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # Servo function instances of kind `servo` (PFN-010, docs/30-usb-protocol.md
 # section 16.3): `servo set/move/release/start/stop/state`. Written together with

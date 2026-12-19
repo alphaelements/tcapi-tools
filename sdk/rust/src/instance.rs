@@ -113,6 +113,41 @@ fn parse_run_state(ctx: &'static str, data: &str) -> Result<RunState> {
     })
 }
 
+// ------------------------------------------------------------ paged lists
+
+/// Most pages a paged list (`caps fn`, `map fn`) is followed through. The
+/// device answers in a few; the bound keeps a device that never stops paging
+/// from holding the caller.
+const MAX_PAGES: usize = 64;
+
+/// `<verb>` or `<verb> <from>`.
+fn paged_command(verb: &str, from: Option<u32>) -> String {
+    match from {
+        Some(from) => format!("{verb} {from}"),
+        None => verb.to_string(),
+    }
+}
+
+/// A page that does not move forward would loop a caller forever.
+fn check_page_moves_forward(
+    verb: &str,
+    from: Option<u32>,
+    next: Option<u32>,
+    header: &str,
+) -> Result<()> {
+    match next {
+        Some(next) if next <= from.unwrap_or(0) => Err(SdkError::Parse(format!(
+            "{verb} page asked for next={next} from {}: {header}",
+            from.unwrap_or(0)
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn too_many_pages(verb: &str) -> SdkError {
+    SdkError::Parse(format!("{verb} did not end after {MAX_PAGES} pages"))
+}
+
 // ---------------------------------------------------------------- caps fn
 
 /// The kind of a function instance (`kind=` of the map and of `caps fn`).
@@ -380,6 +415,121 @@ pub fn parse_fn_caps_page(header: &str, lines: &[String]) -> Result<FnCapsPage> 
         .map(|l| parse_fn_caps_row(l))
         .collect::<Result<Vec<_>>>()?;
     Ok(FnCapsPage { rows, next })
+}
+
+// ----------------------------------------------------------------- map fn
+
+/// One signal of a function instance and the pin it is wired to
+/// (`tx=GP9` in a `map fn` row).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnSignalPin {
+    /// The signal name of the kind (`tx`, `rx`, `out`, ...).
+    pub signal: String,
+    /// The GP number of the pin.
+    pub pin: u8,
+}
+
+/// One row of `map fn`: one function instance of the map the device runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnInstance {
+    /// The instance id (`fn=`), the name the map gave it.
+    pub id: String,
+    pub kind: FnKind,
+    /// The signals with their pins, in the order of the map.
+    pub signals: Vec<FnSignalPin>,
+    /// Whether the instance is running (`running=1`).
+    pub running: bool,
+}
+
+impl FnInstance {
+    /// The pin of the signal `signal`, if the instance has it.
+    pub fn pin_of(&self, signal: &str) -> Option<u8> {
+        self.signals
+            .iter()
+            .find(|s| s.signal == signal)
+            .map(|s| s.pin)
+    }
+}
+
+/// One page of `map fn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnInstancePage {
+    pub rows: Vec<FnInstance>,
+    /// The index to give `map fn <from>` for the next page; `None` on the
+    /// last page.
+    pub next: Option<u32>,
+}
+
+/// Parse one `map fn` row: `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`.
+/// The row has this shape or it is a protocol violation: `fn=` and `kind=`
+/// first, `running=` last, and a pin for every signal in between.
+pub fn parse_fn_instance_row(line: &str) -> Result<FnInstance> {
+    let line = line.trim();
+    let err = |msg: &str| SdkError::Parse(format!("{msg} in map fn row: {line}"));
+    let mut tokens = line
+        .split_whitespace()
+        .map(|t| t.split_once('=').ok_or_else(|| err("token without '='")));
+    let id = match tokens.next().transpose()? {
+        Some(("fn", id)) if !id.is_empty() => id.to_string(),
+        _ => return Err(err("missing fn= first")),
+    };
+    let kind = match tokens.next().transpose()? {
+        Some(("kind", kind)) if !kind.is_empty() => FnKind::from_name(kind),
+        _ => return Err(err("missing kind= second")),
+    };
+    let mut signals: Vec<FnSignalPin> = Vec::new();
+    let mut running = None;
+    for token in tokens {
+        let (key, value) = token?;
+        if running.is_some() {
+            return Err(err("token after running="));
+        }
+        if key == "running" {
+            running = Some(match value {
+                "0" => false,
+                "1" => true,
+                _ => return Err(err("running= is not 0 or 1")),
+            });
+            continue;
+        }
+        if signals.iter().any(|s| s.signal == key) {
+            return Err(err("duplicate signal"));
+        }
+        let pin = config::pin_number(value)
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| err("signal value is not a pin GP<n>"))?;
+        signals.push(FnSignalPin {
+            signal: key.to_string(),
+            pin,
+        });
+    }
+    Ok(FnInstance {
+        id,
+        kind,
+        signals,
+        running: running.ok_or_else(|| err("missing running="))?,
+    })
+}
+
+/// Parse a whole `map fn` page: the header data and its continuation lines.
+pub fn parse_fn_instance_page(header: &str, lines: &[String]) -> Result<FnInstancePage> {
+    let f = Fields::parse_with_optional("map fn", header, &["count"], &["next"])?;
+    let next = f
+        .opt("next")
+        .map(|v| f.dec_of::<u32>("next", v))
+        .transpose()?;
+    let count: u64 = f.dec("count")?;
+    if count != lines.len() as u64 {
+        return Err(SdkError::Parse(format!(
+            "map fn header announced {count} rows but {} lines were read",
+            lines.len()
+        )));
+    }
+    let rows = lines
+        .iter()
+        .map(|l| parse_fn_instance_row(l))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(FnInstancePage { rows, next })
 }
 
 // -------------------------------------------------------------- map usage
@@ -1178,21 +1328,10 @@ impl Connection {
     /// the `next` of the page before; `None` asks for the first page. A page
     /// past the last kind is `ERR BAD_PARAM`.
     pub fn caps_fn_page(&mut self, from: Option<u32>) -> Result<FnCapsPage> {
-        let cmd = match from {
-            Some(from) => format!("caps fn {from}"),
-            None => "caps fn".to_string(),
-        };
+        let cmd = paged_command("caps fn", from);
         let (header, lines) = self.transport.command_counted(&cmd)?;
         let page = parse_fn_caps_page(&header, &lines)?;
-        // A page that does not move forward would loop a caller forever.
-        if let Some(next) = page.next {
-            if next <= from.unwrap_or(0) {
-                return Err(SdkError::Parse(format!(
-                    "caps fn page asked for next={next} from {}: {header}",
-                    from.unwrap_or(0)
-                )));
-            }
-        }
+        check_page_moves_forward("caps fn", from, page.next, &header)?;
         Ok(page)
     }
 
@@ -1200,9 +1339,6 @@ impl Connection {
     /// following the `next=` of each page until a page has none. A kind this
     /// SDK does not know is returned as [`FnKind::Unknown`].
     pub fn caps_fn(&mut self) -> Result<Vec<FnCaps>> {
-        // The device has far fewer than this many kinds; the bound keeps a
-        // device that never stops paging from holding the caller.
-        const MAX_PAGES: usize = 64;
         let mut rows = Vec::new();
         let mut from = None;
         for _ in 0..MAX_PAGES {
@@ -1213,9 +1349,36 @@ impl Connection {
                 next => from = next,
             }
         }
-        Err(SdkError::Parse(format!(
-            "caps fn did not end after {MAX_PAGES} pages"
-        )))
+        Err(too_many_pages("caps fn"))
+    }
+
+    /// `map fn [<from>]` — one page of the function instances of the map the
+    /// device runs. `from` is the `next` of the page before; `None` asks for
+    /// the first page, which is an empty list when the map has no instance.
+    /// A `from` at or past the last instance is `ERR BAD_PARAM`.
+    pub fn map_fn_page(&mut self, from: Option<u32>) -> Result<FnInstancePage> {
+        let cmd = paged_command("map fn", from);
+        let (header, lines) = self.transport.command_counted(&cmd)?;
+        let page = parse_fn_instance_page(&header, &lines)?;
+        check_page_moves_forward("map fn", from, page.next, &header)?;
+        Ok(page)
+    }
+
+    /// `map fn` — every function instance of the map the device runs, in the
+    /// order of the map, following the `next=` of each page until a page has
+    /// none. The rows add up to the `fn_count` of `map get`.
+    pub fn map_fn(&mut self) -> Result<Vec<FnInstance>> {
+        let mut rows = Vec::new();
+        let mut from = None;
+        for _ in 0..MAX_PAGES {
+            let page = self.map_fn_page(from)?;
+            rows.extend(page.rows);
+            match page.next {
+                None => return Ok(rows),
+                next => from = next,
+            }
+        }
+        Err(too_many_pages("map fn"))
     }
 
     /// `map usage` — what is left of each kind next to the current map.
@@ -1603,6 +1766,90 @@ mod tests {
             ("next=6", &rows),
         ] {
             assert_matches!(parse_fn_caps_page(header, lines), Err(SdkError::Parse(_)));
+        }
+    }
+
+    // --- map fn ---
+
+    #[test]
+    fn map_fn_row_gives_id_kind_signal_pins_in_map_order_and_running() {
+        let row = parse_fn_instance_row("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0").unwrap();
+        assert_eq!(row.id, "u0");
+        assert_eq!(row.kind, FnKind::Uart);
+        assert_eq!(
+            row.signals,
+            [
+                FnSignalPin {
+                    signal: "tx".into(),
+                    pin: 9
+                },
+                FnSignalPin {
+                    signal: "rx".into(),
+                    pin: 10
+                }
+            ]
+        );
+        assert!(!row.running);
+        let servo = parse_fn_instance_row("  fn=servo0 kind=servo out=GP8 running=1").unwrap();
+        assert!(servo.running);
+        assert_eq!(servo.pin_of("out"), Some(8));
+        assert_eq!(servo.pin_of("tx"), None);
+    }
+
+    #[test]
+    fn map_fn_row_keeps_a_kind_this_sdk_does_not_know() {
+        let row =
+            parse_fn_instance_row("  fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0").unwrap();
+        assert_eq!(row.kind, FnKind::Unknown("x_unknown".into()));
+        assert_eq!(row.signals.len(), 2);
+    }
+
+    #[test]
+    fn map_fn_row_refuses_malformed_rows() {
+        for bad in [
+            "",
+            "fn=u0 kind=uart tx=GP9",
+            "fn=u0 kind=uart tx=GP9 running=2",
+            "fn=u0 kind=uart tx=GP9 running=",
+            "fn=u0 kind=uart tx=9 running=0",
+            "fn=u0 kind=uart tx=GP09 running=0",
+            "fn=u0 kind=uart tx=GP32 running=0",
+            "fn=u0 kind=uart tx=GP9 tx=GP10 running=0",
+            "fn=u0 kind=uart tx=GP9 running=0 running=1",
+            "kind=uart fn=u0 tx=GP9 running=0",
+            "fn=u0 tx=GP9 running=0",
+            "fn=u0 kind=uart tx=GP9 bare running=0",
+            "fn=u0 kind=uart tx=GP9 running=0 extra=GP1",
+            "fn= kind=uart tx=GP9 running=0",
+        ] {
+            assert_matches!(
+                parse_fn_instance_row(bad),
+                Err(SdkError::Parse(_)),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_fn_page_header_gives_next_and_checks_the_row_count() {
+        let rows = vec!["  fn=servo0 kind=servo out=GP8 running=1".to_string()];
+        let page = parse_fn_instance_page("count=1 next=3", &rows).unwrap();
+        assert_eq!((page.rows.len(), page.next), (1, Some(3)));
+        assert_eq!(parse_fn_instance_page("count=1", &rows).unwrap().next, None);
+        assert!(parse_fn_instance_page("count=0", &[])
+            .unwrap()
+            .rows
+            .is_empty());
+        for (header, lines) in [
+            ("count=2", rows.as_slice()),
+            ("count=0", rows.as_slice()),
+            ("count=1 next=x", rows.as_slice()),
+            ("next=3", rows.as_slice()),
+        ] {
+            assert_matches!(
+                parse_fn_instance_page(header, lines),
+                Err(SdkError::Parse(_))
+            );
         }
     }
 
@@ -2110,6 +2357,76 @@ mod tests {
             Some(vec![format!("OK count=1 next={}", from + 1), row.into()])
         });
         assert_matches!(conn.caps_fn(), Err(SdkError::Parse(m)) if m.contains("pages"));
+    }
+
+    #[test]
+    fn map_fn_asks_for_the_first_page_and_types_every_row() {
+        let page = golden_response("map-v3", "map fn", 1);
+        let (mut conn, device) = connect(move |cmd| (cmd == "map fn").then(|| page.clone()));
+        let rows = conn.map_fn().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["pwm0", "uart0", "servo0"]);
+        assert_eq!(rows[1].kind, FnKind::Uart);
+        assert_eq!(rows[1].pin_of("rx"), Some(10));
+        assert_eq!(
+            rows.iter().map(|r| r.running).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert_eq!(&device.commands()[1..], ["map fn"]);
+    }
+
+    #[test]
+    fn map_fn_with_no_instance_is_an_empty_list() {
+        let (mut conn, _device) =
+            connect(|cmd| (cmd == "map fn").then(|| vec!["OK count=0".to_string()]));
+        assert!(conn.map_fn().unwrap().is_empty());
+    }
+
+    #[test]
+    fn map_fn_follows_next_through_the_pages() {
+        let row = |id: &str| format!("  fn={id} kind=pwm out=GP7 running=0");
+        let (mut conn, device) = connect(move |cmd| match cmd {
+            "map fn" => Some(vec!["OK count=1 next=1".into(), row("a")]),
+            "map fn 1" => Some(vec!["OK count=1 next=2".into(), row("b")]),
+            "map fn 2" => Some(vec!["OK count=1".into(), row("c")]),
+            _ => None,
+        });
+        let ids: Vec<String> = conn.map_fn().unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(&device.commands()[1..], ["map fn", "map fn 1", "map fn 2"]);
+    }
+
+    #[test]
+    fn map_fn_page_from_past_the_last_instance_is_a_bad_param() {
+        let page = golden_response("map-v3", "map fn 2", 0);
+        let (mut conn, _device) = connect(move |cmd| match cmd {
+            "map fn 2" => Some(page.clone()),
+            "map fn 3" => Some(vec!["ERR BAD_PARAM".into()]),
+            _ => None,
+        });
+        assert_eq!(conn.map_fn_page(Some(2)).unwrap().rows.len(), 1);
+        assert_matches!(
+            conn.map_fn_page(Some(3)),
+            Err(SdkError::BadParam { function: None })
+        );
+    }
+
+    #[test]
+    fn map_fn_stops_a_device_whose_pages_do_not_move_forward() {
+        let row = "  fn=a kind=pwm out=GP7 running=0";
+        let (mut conn, _device) = connect(move |cmd| match cmd {
+            "map fn" => Some(vec!["OK count=1 next=2".into(), row.into()]),
+            "map fn 2" => Some(vec!["OK count=1 next=2".into(), row.into()]),
+            _ => None,
+        });
+        assert_matches!(conn.map_fn(), Err(SdkError::Parse(m)) if m.contains("next=2"));
+        let (mut conn, _device) = connect(move |cmd| {
+            let from: u32 = cmd
+                .strip_prefix("map fn ")
+                .map_or(0, |n| n.parse().expect("number"));
+            Some(vec![format!("OK count=1 next={}", from + 1), row.into()])
+        });
+        assert_matches!(conn.map_fn(), Err(SdkError::Parse(m)) if m.contains("pages"));
     }
 
     #[test]

@@ -56,10 +56,10 @@ pub use error::{ErrorDetail, NakAt, Result, SdkError, StuckLines};
 pub use heartbeat::{heartbeat_period, Heartbeat};
 pub use instance::{
     map_stage_lines, ActiveLevel, ClkMode, ClkSet, ClkSetResult, ClkStart, ClockIdle, FnCaps,
-    FnCapsPage, FnChange, FnKind, FnSafety, FnTime, KindUsage, LatchMode, MapChange, PwmLevel,
-    PwmSet, PwmSetResult, RunState, SampleEdge, ServoSetResult, ServoSpeed, ServoTarget,
-    ShiftBitOrder, ShiftBlock, ShiftBlockSample, ShiftCfg, ShiftChange, ShiftConfig, ShiftRead,
-    ShiftSample, ShiftStart, ShiftValue,
+    FnCapsPage, FnChange, FnInstance, FnInstancePage, FnKind, FnSafety, FnSignalPin, FnTime,
+    KindUsage, LatchMode, MapChange, PwmLevel, PwmSet, PwmSetResult, RunState, SampleEdge,
+    ServoSetResult, ServoSpeed, ServoTarget, ShiftBitOrder, ShiftBlock, ShiftBlockSample, ShiftCfg,
+    ShiftChange, ShiftConfig, ShiftRead, ShiftSample, ShiftStart, ShiftValue,
 };
 pub use protocol::TS_GET_MAX;
 pub use stream::XferDiag;

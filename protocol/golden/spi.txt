@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # SPI controller of a function instance of kind `spi` (VBUS-004,
 # docs/30-usb-protocol.md section 13.4): `spi caps`, `spi cfg`, `spi xfer`.

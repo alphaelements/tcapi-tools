@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # --- reset: acknowledges, the device then reboots and answers again ---
 > reset
@@ -129,19 +129,22 @@
 
 # --- help: counted response, one line per command family ---
 > help
-< OK count=25
+< OK count=36
 <   version                                  Get firmware version
 <   caps                                     Get device capabilities
+<   caps fn [<from>]                         Get what each function kind can do (paged, next=)
 <   info                                     Get device UID and number
 <   devnum <n>                               Set device number (0-254, 255=clear)
 <   ping <u32>                               Echo a number
 <   map get|save|default|stage|check|commit|usage  Pin map operations
+<   map fn [<from>]                          List the function instances (paged, next=)
 <   read                                     Read all inputs
 <   write <val> <mask>                       Set outputs
 <   state                                    Get inputs and outputs
 <   pattern add|run|stop|reset|status        Output pattern operations
 <   ts arm|disarm|get|status                 Timestamp operations
 <   subscribe on|off                         Input change events
+<   xfer diag                                Get the stream diagnostic counters
 <   sync arm|master|start|stop|disarm        Multi-device time sync
 <   sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time
 <   wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)
@@ -152,25 +155,36 @@
 <   usbsafe on|off                           Failsafe when the USB link is lost
 <   rstinfo                                  Get the reset cause and uptime
 <   pads                                     Read the output pad levels
+<   bus xfer|seq|burst <id> ...              Bus transaction, on-board sequence, burst transfer
+<   spi caps|cfg|xfer                        SPI bus limits, settings, transfer
+<   i2c caps|cfg|read|write|write_read|scan  I2C bus limits, settings, transfers, scan
+<   uart caps|cfg|send|rx                    UART limits, settings, send, receive
+<   pwm set|start|stop|state <id>            PWM output
+<   servo set|move|release|start|stop|state <id>  Servo output
+<   clk set|start|stop|state <id>            Clock output
+<   shift cfg|get|set|update|start|stop|read <id>  Shift register input and output
 <   reset                                    Reboot the device
 <   bootsel                                  Reboot into the USB bootloader
 <   help                                     Show this help
 
 # --- help: command name is case-insensitive and repeatable ---
 > HELP
-< OK count=25
+< OK count=36
 <   version                                  Get firmware version
 <   caps                                     Get device capabilities
+<   caps fn [<from>]                         Get what each function kind can do (paged, next=)
 <   info                                     Get device UID and number
 <   devnum <n>                               Set device number (0-254, 255=clear)
 <   ping <u32>                               Echo a number
 <   map get|save|default|stage|check|commit|usage  Pin map operations
+<   map fn [<from>]                          List the function instances (paged, next=)
 <   read                                     Read all inputs
 <   write <val> <mask>                       Set outputs
 <   state                                    Get inputs and outputs
 <   pattern add|run|stop|reset|status        Output pattern operations
 <   ts arm|disarm|get|status                 Timestamp operations
 <   subscribe on|off                         Input change events
+<   xfer diag                                Get the stream diagnostic counters
 <   sync arm|master|start|stop|disarm        Multi-device time sync
 <   sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time
 <   wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)
@@ -181,23 +195,34 @@
 <   usbsafe on|off                           Failsafe when the USB link is lost
 <   rstinfo                                  Get the reset cause and uptime
 <   pads                                     Read the output pad levels
+<   bus xfer|seq|burst <id> ...              Bus transaction, on-board sequence, burst transfer
+<   spi caps|cfg|xfer                        SPI bus limits, settings, transfer
+<   i2c caps|cfg|read|write|write_read|scan  I2C bus limits, settings, transfers, scan
+<   uart caps|cfg|send|rx                    UART limits, settings, send, receive
+<   pwm set|start|stop|state <id>            PWM output
+<   servo set|move|release|start|stop|state <id>  Servo output
+<   clk set|start|stop|state <id>            Clock output
+<   shift cfg|get|set|update|start|stop|read <id>  Shift register input and output
 <   reset                                    Reboot the device
 <   bootsel                                  Reboot into the USB bootloader
 <   help                                     Show this help
 > Help
-< OK count=25
+< OK count=36
 <   version                                  Get firmware version
 <   caps                                     Get device capabilities
+<   caps fn [<from>]                         Get what each function kind can do (paged, next=)
 <   info                                     Get device UID and number
 <   devnum <n>                               Set device number (0-254, 255=clear)
 <   ping <u32>                               Echo a number
 <   map get|save|default|stage|check|commit|usage  Pin map operations
+<   map fn [<from>]                          List the function instances (paged, next=)
 <   read                                     Read all inputs
 <   write <val> <mask>                       Set outputs
 <   state                                    Get inputs and outputs
 <   pattern add|run|stop|reset|status        Output pattern operations
 <   ts arm|disarm|get|status                 Timestamp operations
 <   subscribe on|off                         Input change events
+<   xfer diag                                Get the stream diagnostic counters
 <   sync arm|master|start|stop|disarm        Multi-device time sync
 <   sync status|period|start_at <time> ...   Sync state and period; start the pattern at a global time
 <   wdog <ms>                                Set the watchdog timeout (0=off, 100-10000)
@@ -208,6 +233,14 @@
 <   usbsafe on|off                           Failsafe when the USB link is lost
 <   rstinfo                                  Get the reset cause and uptime
 <   pads                                     Read the output pad levels
+<   bus xfer|seq|burst <id> ...              Bus transaction, on-board sequence, burst transfer
+<   spi caps|cfg|xfer                        SPI bus limits, settings, transfer
+<   i2c caps|cfg|read|write|write_read|scan  I2C bus limits, settings, transfers, scan
+<   uart caps|cfg|send|rx                    UART limits, settings, send, receive
+<   pwm set|start|stop|state <id>            PWM output
+<   servo set|move|release|start|stop|state <id>  Servo output
+<   clk set|start|stop|state <id>            Clock output
+<   shift cfg|get|set|update|start|stop|read <id>  Shift register input and output
 <   reset                                    Reboot the device
 <   bootsel                                  Reboot into the USB bootloader
 <   help                                     Show this help

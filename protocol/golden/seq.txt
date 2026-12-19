@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # The transaction command `bus xfer` and the on-board sequence `bus seq` (VBUS-007/VBUS-008,
 # docs/30-usb-protocol.md section 13.6). Written together with the firmware (vbus-fw-seq) and

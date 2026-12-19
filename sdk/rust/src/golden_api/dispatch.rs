@@ -353,6 +353,11 @@ pub(super) fn dispatch(rig: &mut Rig, request: &str) -> R<(&'static str, Call)> 
         ["map", "save"] => ("map_save", conn.map_save()),
         ["map", "default"] => ("map_default", conn.map_default()),
         ["map", "usage"] => ("map_usage", conn.map_usage().map(drop)),
+        ["map", "fn"] => ("map_fn_page", conn.map_fn_page(None).map(drop)),
+        ["map", "fn", from] => {
+            let from = num32(from).ok_or(Skip::Unrepresentable(NOT_UNSIGNED))?;
+            ("map_fn_page", conn.map_fn_page(Some(from)).map(drop))
+        }
         ["map", "check"] => ("map_check", conn.map_check()),
         ["map", "commit"] => ("map_commit", conn.map_commit(false).map(drop)),
         ["map", "commit", "force"] => ("map_commit", conn.map_commit(true).map(drop)),

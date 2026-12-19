@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # --- ERR BAD_PARAM: malformed or out-of-range argument ---
 > ping abc

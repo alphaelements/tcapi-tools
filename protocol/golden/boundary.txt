@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 # Lines are counted without the terminator. `# len=N` states the byte length of the
 # request line that follows. Filler steps are `0x0:1` / `0x0:10` (valid under every map).
 

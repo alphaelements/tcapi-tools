@@ -280,7 +280,7 @@ impl<'a> Src<'a> {
 
 /// Canonical pin name grammar: `GP(0|[1-9][0-9]*)` whose number is in
 /// [`VALID_DIO_MASK`].
-fn pin_number(name: &str) -> Option<u32> {
+pub(crate) fn pin_number(name: &str) -> Option<u32> {
     let digits = name.strip_prefix("GP")?;
     let canonical = digits == "0"
         || (digits.starts_with(|c: char| ('1'..='9').contains(&c))

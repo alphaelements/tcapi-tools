@@ -427,7 +427,7 @@ fn typed_methods_agree_with_every_golden_exchange() {
 }
 
 /// Every typed command method the golden transcripts must exercise.
-const COMMAND_METHODS: [&str; 98] = [
+const COMMAND_METHODS: [&str; 99] = [
     "version",
     "caps",
     "caps_fn_page",
@@ -441,6 +441,7 @@ const COMMAND_METHODS: [&str; 98] = [
     "map_save",
     "map_default",
     "map_usage",
+    "map_fn_page",
     "map_stage_begin",
     "map_stage_row",
     "map_check",

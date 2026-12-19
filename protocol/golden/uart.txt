@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=484f3af42834
+# fw_commit=a1df163b03a1
 
 # UART controller of a function instance of kind `uart` (VBUS-006, docs/30-usb-protocol.md
 # section 13.5): `uart caps`, `uart cfg`, `uart send`, `uart rx` and the events `! UART_RX` and
