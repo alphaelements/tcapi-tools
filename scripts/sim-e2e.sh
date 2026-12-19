@@ -93,8 +93,10 @@ for lang in "${langs[@]}"; do
   echo "== $lang"
   case "$lang" in
     rust)
-      # The test starts its own simulators; it takes the binary from TCAPI_DIO_SIM.
-      TCAPI_DIO_SIM="$sim" cargo test -p tcapi-sdk --test sim_e2e || status=1
+      # The tests start their own simulators and take the binary from TCAPI_DIO_SIM. They
+      # are #[ignore]d so that a plain `cargo test --workspace` does not need tcapi-dio;
+      # asked for here they fail, not skip, when the simulator is missing.
+      TCAPI_DIO_SIM="$sim" cargo test -p tcapi-sdk --test sim_e2e -- --ignored || status=1
       continue
       ;;
   esac

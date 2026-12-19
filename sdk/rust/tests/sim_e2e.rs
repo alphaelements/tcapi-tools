@@ -14,8 +14,18 @@
 //! ```
 //!
 //! (`--target` is required: the simulator builds for the host, not for the
-//! RP2350.) Without either the tests FAIL and say how to build it; only
-//! `TCAPI_SKIP_SIM=1` skips them, loudly. Unix only: the simulator is a pty.
+//! RP2350.) Unix only: the simulator is a pty.
+//!
+//! The tests are opt-in (`#[ignore]`, as `hw_smoke.rs` is): `tcapi-dio` is a
+//! private repository, so a plain `cargo test --workspace` (the pre-commit
+//! gate, a public checkout, a sibling worktree) must not need it. cargo lists
+//! them as ignored. Ask for them with `scripts/sim-e2e.sh rust`, or
+//!
+//! ```text
+//! cargo test -p tcapi-sdk --test sim_e2e -- --ignored
+//! ```
+//!
+//! and then, without a simulator, they FAIL and say how to build one.
 //!
 //! The SDK opens a port by path with DTR asserted, which a pty has no line
 //! for, so the tests open the pty themselves and hand it to
@@ -59,28 +69,23 @@ fn host_triple() -> String {
         .to_string()
 }
 
-/// The simulator binary, or `None` when the run asked to skip the tests
-/// (`TCAPI_SKIP_SIM=1`). Any other way of not having one is a failure.
-fn sim_binary() -> Option<&'static Path> {
-    static SIM: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// The simulator binary. The tests only run when asked for, so not having one
+/// is a failure.
+fn sim_binary() -> &'static Path {
+    static SIM: OnceLock<PathBuf> = OnceLock::new();
     SIM.get_or_init(|| {
         if let Some(path) = std::env::var_os("TCAPI_DIO_SIM") {
             let path = PathBuf::from(path);
             assert!(path.is_file(), "TCAPI_DIO_SIM {path:?} is not a file");
-            return Some(path);
+            return path;
         }
         let sim_dir = sdk_dir().join("../../../tcapi-dio/sim");
-        if !sim_dir.join("Cargo.toml").is_file() {
-            if std::env::var_os("TCAPI_SKIP_SIM").is_some_and(|v| v == "1") {
-                eprintln!("SKIPPED: TCAPI_SKIP_SIM=1, no tcapi-dio-sim");
-                return None;
-            }
-            panic!(
-                "no tcapi-dio-sim: set TCAPI_DIO_SIM=<binary>, or check out tcapi-dio next to \
-                 this repository and build it with `cd ../tcapi-dio/sim && cargo build \
-                 --target x86_64-unknown-linux-gnu` (or set TCAPI_SKIP_SIM=1 to skip these tests)"
-            );
-        }
+        assert!(
+            sim_dir.join("Cargo.toml").is_file(),
+            "no tcapi-dio-sim: set TCAPI_DIO_SIM=<binary>, or check out tcapi-dio next to \
+             this repository and build it with `cd ../tcapi-dio/sim && cargo build \
+             --target x86_64-unknown-linux-gnu`"
+        );
         let host = host_triple();
         let target_dir = sdk_dir().join("../../target/tcapi-dio-sim");
         let output = Command::new("cargo")
@@ -95,9 +100,8 @@ fn sim_binary() -> Option<&'static Path> {
             "building tcapi-dio-sim failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        Some(target_dir.join(&host).join("debug/tcapi-dio-sim"))
+        target_dir.join(&host).join("debug/tcapi-dio-sim")
     })
-    .as_deref()
 }
 
 /// A running simulator; killed (and only that process) when dropped.
@@ -107,8 +111,8 @@ struct Sim {
 }
 
 impl Sim {
-    fn start(extra: &[&str]) -> Option<Self> {
-        let binary = sim_binary()?;
+    fn start(extra: &[&str]) -> Self {
+        let binary = sim_binary();
         let mut child = Command::new(binary)
             .arg("--wall-clock")
             .args(extra)
@@ -121,7 +125,7 @@ impl Sim {
             .expect("read the pty path");
         let port = port.trim().to_string();
         assert!(port.starts_with('/'), "unexpected pty path {port:?}");
-        Some(Self { child, port })
+        Self { child, port }
     }
 
     /// The simulator's pty, opened by path.
@@ -148,10 +152,7 @@ impl Drop for Sim {
 
 macro_rules! sim {
     ($($arg:expr),*) => {
-        match Sim::start(&[$($arg),*]) {
-            Some(sim) => sim,
-            None => return,
-        }
+        Sim::start(&[$($arg),*])
     };
 }
 
@@ -191,6 +192,7 @@ fn start_toggling(conn: &mut Connection, hold_ticks: u32, repeat: u16) {
 // ------------------------------------------------------------- main commands
 
 #[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn identity_and_capabilities_match_the_golden_values() {
     let sim = sim!();
     let mut conn = sim.connect();
@@ -247,6 +249,7 @@ fn identity_and_capabilities_match_the_golden_values() {
 }
 
 #[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn a_map_draft_is_staged_checked_and_committed_and_a_bad_one_changes_nothing() {
     let sim = sim!();
     let mut conn = sim.connect();
@@ -288,6 +291,7 @@ fn a_map_draft_is_staged_checked_and_committed_and_a_bad_one_changes_nothing() {
 }
 
 #[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn a_pwm_instance_is_set_started_and_stopped() {
     let sim = sim!();
     let mut conn = sim.connect();
@@ -317,6 +321,7 @@ fn a_pwm_instance_is_set_started_and_stopped() {
 }
 
 #[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn the_buses_answer_the_default_target() {
     let sim = sim!();
     let mut conn = sim.connect();
@@ -357,6 +362,7 @@ fn the_buses_answer_the_default_target() {
 /// The events of the stream carry device ticks in local time, and a command
 /// is answered while the stream runs (SPEC-P4-E2E-004 AC1).
 #[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn commands_are_answered_while_the_stream_runs() {
     let sim = sim!("--loopback", "0:4");
     let mut conn = sim.connect();
@@ -401,6 +407,7 @@ fn commands_are_answered_while_the_stream_runs() {
 /// real stream; they are `! PATTERN_DONE` lines, which the simulator sends
 /// itself when a pattern ends.
 #[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn a_receiver_that_falls_behind_is_told_of_the_loss() {
     const FLOOD: usize = 6000;
     let sim = sim!("--loopback", "0:4");
@@ -536,6 +543,7 @@ impl Drop for Relay {
 /// reports it, counts the blocks missing, and goes on with the next block
 /// (SPEC-P4-E2E-004 AC2).
 #[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn a_block_missing_from_the_stream_is_a_counted_gap() {
     let sim = sim!("--loopback", "0:4");
     let (relay, slave) = Relay::start(&sim, Some(2), 0);
