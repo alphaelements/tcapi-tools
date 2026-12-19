@@ -75,6 +75,53 @@ public sealed partial class Connection
             $"caps fn did not end after {InstanceProtocol.MaxCapsPages} pages");
     }
 
+    /// <summary><c>map fn [&lt;from&gt;]</c> — one page of the function instances of the map
+    /// the device runs. <paramref name="from"/> is the <c>Next</c> of the page before; null
+    /// asks for the first page, which is an empty list for a map without instances. A start
+    /// at or past the last instance is <c>ERR BAD_PARAM</c>.</summary>
+    public FnInstancePage MapFnPage(uint? from = null, CancellationToken cancellationToken = default)
+    {
+        var command = from is { } index
+            ? string.Create(CultureInfo.InvariantCulture, $"map fn {index}")
+            : "map fn";
+        var page = Counted(command, InstanceProtocol.ParseFnInstancePage, cancellationToken);
+
+        // A page that does not move forward would loop a caller forever.
+        if (page.Next is { } next && next <= (from ?? 0))
+        {
+            _transport.MarkDesync();
+            throw new SdkException(
+                ErrorCode.Parse,
+                $"map fn page asked for next={next} from {from ?? 0}");
+        }
+
+        return page;
+    }
+
+    /// <summary><c>map fn</c> — every function instance of the map the device runs, in the
+    /// order of the map, following the <c>next=</c> of each page until a page has none. The
+    /// rows add up to the <c>fn_count</c> of <c>map get</c>.</summary>
+    public IReadOnlyList<FnInstance> MapFn(CancellationToken cancellationToken = default)
+    {
+        var rows = new List<FnInstance>();
+        uint? from = null;
+        for (var page = 0; page < InstanceProtocol.MaxCapsPages; page++)
+        {
+            var answer = MapFnPage(from, cancellationToken);
+            rows.AddRange(answer.Rows);
+            if (answer.Next is null)
+            {
+                return rows;
+            }
+
+            from = answer.Next;
+        }
+
+        throw new SdkException(
+            ErrorCode.Parse,
+            $"map fn did not end after {InstanceProtocol.MaxCapsPages} pages");
+    }
+
     /// <summary><c>map usage</c> — what is left of each kind next to the current map.</summary>
     public IReadOnlyList<KindUsage> MapUsage(CancellationToken cancellationToken = default) =>
         Counted("map usage", InstanceProtocol.ParseMapUsage, cancellationToken);

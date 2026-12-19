@@ -411,6 +411,8 @@ internal static class GoldenDispatch
             ["map", "save"] => Run("map_save", () => conn.MapSave()),
             ["map", "default"] => Run("map_default", () => conn.MapDefault()),
             ["map", "usage"] => Run("map_usage", () => conn.MapUsage()),
+            ["map", "fn"] => Run("map_fn_page", () => conn.MapFnPage(null)),
+            ["map", "fn", var from] => Run("map_fn_page", () => conn.MapFnPage(U32(from))),
             ["map", "check"] => Run("map_check", () => conn.MapCheck()),
             ["map", "commit"] => Run("map_commit", () => conn.MapCommit(false)),
             ["map", "commit", "force"] => Run("map_commit", () => conn.MapCommit(true)),

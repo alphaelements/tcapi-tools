@@ -158,6 +158,50 @@ public sealed record FnCaps(
 /// null on the last page.</param>
 public sealed record FnCapsPage(IReadOnlyList<FnCaps> Rows, uint? Next);
 
+/// <summary>One signal of a function instance and the pin it is wired to
+/// (<c>tx=GP9</c> in a <c>map fn</c> row).</summary>
+/// <param name="Signal">The signal name of the kind (<c>tx</c>, <c>rx</c>, <c>out</c>, ...).</param>
+/// <param name="Pin">The GP number of the pin.</param>
+public sealed record FnSignalPin(string Signal, byte Pin);
+
+/// <summary>One row of <c>map fn</c>: one function instance of the map the device runs.</summary>
+/// <param name="Id">The instance id (<c>fn=</c>), the name the map gave it.</param>
+/// <param name="Kind">The kind of the instance.</param>
+/// <param name="Signals">The signals with their pins, in the order of the map.</param>
+/// <param name="Running">Whether the instance is running (<c>running=1</c>).</param>
+public sealed record FnInstance(
+    string Id, FnKind Kind, IReadOnlyList<FnSignalPin> Signals, bool Running)
+{
+    /// <summary>The pin of the signal <paramref name="signal"/>, if the instance has it.</summary>
+    public byte? PinOf(string signal)
+    {
+        foreach (var s in Signals)
+        {
+            if (s.Signal == signal)
+            {
+                return s.Pin;
+            }
+        }
+
+        return null;
+    }
+
+    public bool Equals(FnInstance? other) =>
+        other is not null
+        && Id == other.Id
+        && Kind == other.Kind
+        && Signals.SequenceEqual(other.Signals)
+        && Running == other.Running;
+
+    public override int GetHashCode() => HashCode.Combine(Id, Kind, Running);
+}
+
+/// <summary>One page of <c>map fn</c>.</summary>
+/// <param name="Rows">The rows of the page.</param>
+/// <param name="Next">The index to give <c>map fn &lt;from&gt;</c> for the next page;
+/// null on the last page.</param>
+public sealed record FnInstancePage(IReadOnlyList<FnInstance> Rows, uint? Next);
+
 /// <summary>One row of <c>map usage</c>: what is left of one kind next to the current map.</summary>
 /// <param name="Kind">The kind of the row.</param>
 /// <param name="Left">Instances of the kind the allocator would still accept.</param>
@@ -520,9 +564,9 @@ public static class InstanceProtocol
     /// are <c>[fn.&lt;id&gt;]</c> items, <c>docs/20-pin-map.md</c> section 2).</summary>
     public const int FnIdMaxChars = 12;
 
-    /// <summary>The caps fn pages followed at most by <c>CapsFn</c>: the device has far
-    /// fewer kinds; the bound keeps a device that never stops paging from holding the
-    /// caller.</summary>
+    /// <summary>The pages followed at most by <c>CapsFn</c> and <c>MapFn</c>: the device
+    /// has far fewer kinds and instances; the bound keeps a device that never stops
+    /// paging from holding the caller.</summary>
     internal const int MaxCapsPages = 64;
 
     private static SdkException Invalid(string message) =>
@@ -742,6 +786,103 @@ public static class InstanceProtocol
                 ErrorCode.Parse,
                 $"caps fn header announced {count} rows but {lines.Count} lines were read")
             : new FnCapsPage(lines.Select(ParseFnCapsRow).ToArray(), next);
+    }
+
+    // ------------------------------------------------------------- map fn
+
+    /// <summary>Parse one <c>map fn</c> row: <c>fn=&lt;id&gt; kind=&lt;kind&gt;
+    /// &lt;signal&gt;=GP&lt;n&gt;... running=&lt;0|1&gt;</c>. The row has this shape or it is a
+    /// protocol violation: <c>fn=</c> and <c>kind=</c> first, <c>running=</c> last, and a pin
+    /// for every signal in between.</summary>
+    public static FnInstance ParseFnInstanceRow(string line)
+    {
+        var text = line.Trim();
+        SdkException Err(string message) =>
+            new(ErrorCode.Parse, $"{message} in map fn row: {text}");
+        var pairs = new List<(string Key, string Value)>();
+        foreach (var token in text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = token.IndexOf('=');
+            pairs.Add(eq < 0 ? throw Err("token without '='") : (token[..eq], token[(eq + 1)..]));
+        }
+
+        if (pairs.Count < 1 || pairs[0].Key != "fn" || pairs[0].Value.Length == 0)
+        {
+            throw Err("missing fn= first");
+        }
+
+        if (pairs.Count < 2 || pairs[1].Key != "kind" || pairs[1].Value.Length == 0)
+        {
+            throw Err("missing kind= second");
+        }
+
+        var signals = new List<FnSignalPin>();
+        bool? running = null;
+        foreach (var (key, value) in pairs.Skip(2))
+        {
+            if (running is not null)
+            {
+                throw Err("token after running=");
+            }
+
+            if (key == "running")
+            {
+                running = value switch
+                {
+                    "0" => false,
+                    "1" => true,
+                    _ => throw Err("running= is not 0 or 1"),
+                };
+                continue;
+            }
+
+            if (signals.Any(s => s.Signal == key))
+            {
+                throw Err("duplicate signal");
+            }
+
+            signals.Add(new FnSignalPin(key, ParseGpPin(value) ?? throw Err("signal value is not a pin GP<n>")));
+        }
+
+        return new FnInstance(
+            pairs[0].Value,
+            new FnKind(pairs[1].Value),
+            signals,
+            running ?? throw Err("missing running="));
+    }
+
+    /// <summary>The number of a canonical pin name <c>GP(0|[1-9][0-9]*)</c> that is a DIO
+    /// pin; null for any other text.</summary>
+    private static byte? ParseGpPin(string value)
+    {
+        if (!value.StartsWith("GP", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var digits = value[2..];
+        var canonical = digits == "0"
+            || (digits.Length > 0 && digits[0] is >= '1' and <= '9' && digits.All(char.IsAsciiDigit));
+        return canonical
+            && uint.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var pin)
+            && pin < 32
+            && (Pins.ValidDioMask & (1U << (int)pin)) != 0
+                ? (byte)pin
+                : null;
+    }
+
+    /// <summary>Parse a whole <c>map fn</c> page: the header data (<c>count=&lt;n&gt;
+    /// [next=&lt;index&gt;]</c>) and its continuation lines.</summary>
+    public static FnInstancePage ParseFnInstancePage(string header, IReadOnlyList<string> lines)
+    {
+        var f = new Fields("map fn", header, ["count"], ["next"]);
+        uint? next = f.Opt("next") is { } raw ? (uint)f.DecOf("next", raw, uint.MaxValue) : null;
+        var count = f.Dec64("count");
+        return count != (ulong)lines.Count
+            ? throw new SdkException(
+                ErrorCode.Parse,
+                $"map fn header announced {count} rows but {lines.Count} lines were read")
+            : new FnInstancePage(lines.Select(ParseFnInstanceRow).ToArray(), next);
     }
 
     // ---------------------------------------------------------- map usage

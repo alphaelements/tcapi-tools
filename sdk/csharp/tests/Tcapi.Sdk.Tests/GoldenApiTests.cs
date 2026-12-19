@@ -50,6 +50,7 @@ public class GoldenApiTests
     [
         "caps_fn_page",
         "map_usage",
+        "map_fn_page",
         "map_stage_begin",
         "map_stage_row",
         "map_check",

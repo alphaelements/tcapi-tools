@@ -75,6 +75,147 @@ public class FnIdTests
     }
 }
 
+public class MapFnTests
+{
+    [Fact]
+    public void ARowGivesIdKindSignalPinsInMapOrderAndRunning()
+    {
+        var row = InstanceProtocol.ParseFnInstanceRow("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0");
+        Assert.Equal("u0", row.Id);
+        Assert.Equal(new FnKind("uart"), row.Kind);
+        Assert.Equal(
+            [new FnSignalPin("tx", 9), new FnSignalPin("rx", 10)], row.Signals);
+        Assert.False(row.Running);
+        var servo = InstanceProtocol.ParseFnInstanceRow("  fn=servo0 kind=servo out=GP8 running=1");
+        Assert.True(servo.Running);
+        Assert.Equal((byte?)8, servo.PinOf("out"));
+        Assert.Null(servo.PinOf("tx"));
+        Assert.Equal(
+            servo, InstanceProtocol.ParseFnInstanceRow("fn=servo0 kind=servo out=GP8 running=1"));
+    }
+
+    [Fact]
+    public void AKindThisSdkDoesNotKnowIsKept()
+    {
+        var row = InstanceProtocol.ParseFnInstanceRow("fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0");
+        Assert.Equal(new FnKind("x_unknown"), row.Kind);
+        Assert.False(row.Kind.IsKnown);
+        Assert.Equal(2, row.Signals.Count);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("fn=u0 kind=uart tx=GP9")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=2")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=")]
+    [InlineData("fn=u0 kind=uart tx=9 running=0")]
+    [InlineData("fn=u0 kind=uart tx=GP09 running=0")]
+    [InlineData("fn=u0 kind=uart tx=GP32 running=0")]
+    [InlineData("fn=u0 kind=uart tx=GP9 tx=GP10 running=0")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 running=1")]
+    [InlineData("kind=uart fn=u0 tx=GP9 running=0")]
+    [InlineData("fn=u0 tx=GP9 running=0")]
+    [InlineData("fn=u0 kind=uart tx=GP9 bare running=0")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 extra=GP1")]
+    [InlineData("fn= kind=uart tx=GP9 running=0")]
+    public void AMalformedRowIsAParseError(string row) =>
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => InstanceProtocol.ParseFnInstanceRow(row));
+
+    [Fact]
+    public void APageAnnouncesItsRowsAndTheNextIndex()
+    {
+        const string Row = "  fn=servo0 kind=servo out=GP8 running=1";
+        var page = InstanceProtocol.ParseFnInstancePage("count=1 next=3", [Row]);
+        Assert.Single(page.Rows);
+        Assert.Equal(3u, page.Next);
+        Assert.Null(InstanceProtocol.ParseFnInstancePage("count=1", [Row]).Next);
+        Assert.Empty(InstanceProtocol.ParseFnInstancePage("count=0", []).Rows);
+        foreach (var (header, lines) in new (string, string[])[]
+        {
+            ("count=2", [Row]),
+            ("count=0", [Row]),
+            ("count=1 next=x", [Row]),
+            ("next=3", [Row]),
+        })
+        {
+            TestHelpers.AssertSdkThrows(
+                ErrorCode.Parse, () => InstanceProtocol.ParseFnInstancePage(header, lines));
+        }
+    }
+
+    [Fact]
+    public void MapFnTypesTheRowsOfTheGoldenAnswer()
+    {
+        var device = new ScriptedDevice(line => line == "map fn"
+            ? GoldenText.Response("map-v3", "map fn", "fn=uart0")
+            : null);
+        using var conn = device.Connect();
+
+        var rows = conn.MapFn();
+
+        Assert.Equal(["map fn"], device.Commands());
+        Assert.Equal(["pwm0", "uart0", "servo0"], rows.Select(r => r.Id));
+        Assert.Equal((byte?)10, rows[1].PinOf("rx"));
+        Assert.Equal([false, false, true], rows.Select(r => r.Running));
+    }
+
+    [Fact]
+    public void MapFnOfAMapWithoutInstancesIsAnEmptyList()
+    {
+        var device = new ScriptedDevice(line => line == "map fn" ? ["OK count=0"] : null);
+        using var conn = device.Connect();
+
+        Assert.Empty(conn.MapFn());
+    }
+
+    [Fact]
+    public void MapFnFollowsNextToTheLastPage()
+    {
+        static string Row(string id) => $"  fn={id} kind=pwm out=GP7 running=0";
+        var device = new ScriptedDevice(line => line switch
+        {
+            "map fn" => ["OK count=1 next=1", Row("a")],
+            "map fn 1" => ["OK count=1 next=2", Row("b")],
+            "map fn 2" => ["OK count=1", Row("c")],
+            _ => null,
+        });
+        using var conn = device.Connect();
+
+        var rows = conn.MapFn();
+
+        Assert.Equal(["a", "b", "c"], rows.Select(r => r.Id));
+        Assert.Equal(["map fn", "map fn 1", "map fn 2"], device.Commands());
+    }
+
+    [Fact]
+    public void APagePastTheLastInstanceIsABadParamThatKeepsItsType()
+    {
+        var device = new ScriptedDevice(line => line == "map fn 3" ? ["ERR BAD_PARAM"] : null);
+        using var conn = device.Connect();
+
+        var error = Assert.IsType<BadParamException>(
+            Assert.ThrowsAny<SdkException>(() => conn.MapFnPage(3)));
+        Assert.Null(error.Function);
+    }
+
+    [Fact]
+    public void PagesThatDoNotMoveForwardAreAParseErrorNotALoop()
+    {
+        const string Row = "  fn=a kind=pwm out=GP7 running=0";
+        var device = new ScriptedDevice(line => line == "map fn" ? ["OK count=1 next=0", Row] : null);
+        using var conn = device.Connect();
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => conn.MapFn());
+        Assert.Single(device.Commands());
+
+        var endless = 0;
+        var forever = new ScriptedDevice(line => line.StartsWith("map fn", StringComparison.Ordinal)
+            ? [$"OK count=1 next={++endless}", Row]
+            : null);
+        using var second = forever.Connect();
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => second.MapFn());
+    }
+}
+
 public class CapsFnTests
 {
     private const string SpiRow =
