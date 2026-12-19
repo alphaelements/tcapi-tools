@@ -7,7 +7,10 @@ except the explicitly marked malformed-input (negative) tests.
 
 File format: see ``protocol/golden/README.md``. A blank line ends a test
 case; ``> `` is a request, ``< OK`` / ``< ERR`` a response header,
-``<   `` a continuation line, ``< ! `` an event, ``~ `` a harness directive.
+``<   `` a continuation line, ``< ! `` an event, ``~ `` a harness directive. A push line may sit between a request and its
+response header (``subscribe off``); the directives ``~ stream_loss`` and
+``~ host_read`` and the push lines of ``stream.txt`` are kept as steps like
+every other directive and event.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ GOLDEN_FILES = (
     "boundary",
     "events",
     "safety",
+    "stream",
 )
 
 
@@ -43,6 +47,10 @@ class Request:
     text: str
     response: list[str] = field(default_factory=list)
     line_no: int = 0
+    #: Push lines (``! TS ...``) the device sends between the request and its
+    #: response header (``subscribe off`` ends the stream with an ``END``
+    #: block ahead of its ``OK``), as wire lines.
+    pre_events: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -53,7 +61,7 @@ class Directive:
 
 @dataclass
 class Event:
-    """An asynchronous event; ``wire`` is the line as sent (``! INPUT ...``)."""
+    """An asynchronous event; ``wire`` is the line as sent (``! TS ...``)."""
 
     wire: str
     line_no: int = 0
@@ -97,6 +105,25 @@ def _decode_send_hex(args: str) -> tuple[str, str | None]:
     return "binary", None
 
 
+def _read_response(lines: list[str], i: int, req: Request) -> int:
+    """Read the response that follows the request at ``lines[i - 1]``:
+    optional push lines, then the header (``< OK`` / ``< ERR``) and its
+    continuation lines. Push lines with no header after them are not part of
+    the request (they stay events of the case). Returns the next line."""
+    j = i
+    while j < len(lines) and lines[j].startswith("< ! "):
+        j += 1
+    if j >= len(lines) or not lines[j].startswith(("< OK", "< ERR")):
+        return i
+    req.pre_events = [ln[2:] for ln in lines[i:j]]
+    req.response.append(lines[j][2:])
+    j += 1
+    while j < len(lines) and lines[j].startswith("<   "):
+        req.response.append(lines[j][2:])
+        j += 1
+    return j
+
+
 def parse_file(name: str) -> list[Case]:
     path = GOLDEN_DIR / f"{name}.txt"
     lines = path.read_text().split("\n")
@@ -113,7 +140,7 @@ def parse_file(name: str) -> list[Case]:
         if line.startswith("# --- ") and line.endswith(" ---"):
             title = line[6:-4]
             continue
-        if line.startswith("# "):
+        if line == "#" or line.startswith("# "):
             continue
         if case is None:
             case = Case(file=name, title=title)
@@ -121,13 +148,7 @@ def parse_file(name: str) -> list[Case]:
         if line.startswith("> "):
             req = Request(text=line[2:], line_no=i)
             case.steps.append(req)
-            # Header + continuation lines directly after the request.
-            if i < len(lines) and lines[i].startswith(("< OK", "< ERR")):
-                req.response.append(lines[i][2:])
-                i += 1
-                while i < len(lines) and lines[i].startswith("<   "):
-                    req.response.append(lines[i][2:])
-                    i += 1
+            i = _read_response(lines, i, req)
         elif line.startswith("< ! "):
             case.steps.append(Event(wire=line[2:], line_no=i))
         elif line.startswith("~ send_hex "):
@@ -138,12 +159,7 @@ def parse_file(name: str) -> list[Case]:
                 assert text is not None
                 req = Request(text=text, line_no=i)
                 case.steps.append(req)
-                if i < len(lines) and lines[i].startswith(("< OK", "< ERR")):
-                    req.response.append(lines[i][2:])
-                    i += 1
-                    while i < len(lines) and lines[i].startswith("<   "):
-                        req.response.append(lines[i][2:])
-                        i += 1
+                i = _read_response(lines, i, req)
         elif line.startswith("~ "):
             case.steps.append(Directive(text=line[2:], line_no=i))
         elif case.binary and line.startswith(("< OK", "< ERR", "<   ")):
@@ -197,8 +213,7 @@ def find_request(file: str, prefix: str, header_has: str = "") -> Request:
 
 def canon(request: str) -> tuple:
     """Canonical form of a request for comparison: command words are
-    case-insensitive, numbers may be decimal or hex, ``map set`` keys may
-    come in any order and a leading ``v=2`` is optional (all allowed by the
+    case-insensitive and numbers may be decimal or hex (both allowed by the
     spec, so an SDK may spell them differently from the transcript)."""
 
     def value(tok: str) -> object:
@@ -207,16 +222,7 @@ def canon(request: str) -> tuple:
         except ValueError:
             return tok.lower()
 
-    words = request.split()
-    if len(words) >= 2 and words[0].lower() == "map" and words[1].lower() == "set":
-        pairs = []
-        for tok in words[2:]:
-            key, sep, val = tok.partition("=")
-            if sep and key.lower() == "v" and val == "2":
-                continue
-            pairs.append((key.lower(), value(val) if sep else None))
-        return ("map", "set", tuple(sorted(pairs, key=lambda p: p[0])))
-    return tuple(value(w) for w in words)
+    return tuple(value(w) for w in request.split())
 
 
 class ReplayPort(FakePort):
@@ -265,7 +271,7 @@ class ReplayPort(FakePort):
                 f"(golden line {expected.line_no})"
             )
             return
-        self.feed(*expected.response)
+        self.feed(*expected.pre_events, *expected.response)
         self._push_events()
 
     @property

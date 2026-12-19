@@ -44,11 +44,11 @@ def main() -> None:
         caps = conn.caps()
         print("caps:", caps, "has_sync:", caps.has_sync())
         assert caps.dio == 25
-        assert caps.ts_res_ns == 40
+        assert caps.tick_hz == 150_000_000
         assert version.protocol_version == 2
         assert conn.info().uid == device.uid
 
-        original_map = conn.map_get()
+        original_map = conn.map_get().pins
         print("original map:", original_map)
 
         # GP0-GP11 outputs, every other DIO pin an input with pull-up.
@@ -110,11 +110,10 @@ def main() -> None:
 
         conn.sync_master()
         conn.sync_start()
-        c1 = conn.sync_count()
         time.sleep(0.01)
-        c2 = conn.sync_count()
-        print(f"sync counts: {c1} -> {c2}")
-        assert c2 > c1, "sync clock not advancing"
+        status = conn.sync_status()
+        print("sync status:", status)
+        assert status.period_tick == conn.sync_period()
         conn.sync_stop()
         conn.sync_disarm()
 

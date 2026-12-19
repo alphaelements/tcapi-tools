@@ -34,7 +34,10 @@ from .types import (
     Capabilities,
     DeviceInfo,
     EdgeMode,
+    EventBlock,
     IoState,
+    MapView,
+    OverflowLoss,
     Pads,
     PatternMode,
     PatternStatus,
@@ -43,6 +46,7 @@ from .types import (
     PushEvent,
     ResetInfo,
     SafetyState,
+    SyncStatus,
     TimestampResult,
     TsStatus,
     VersionInfo,
@@ -54,19 +58,36 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
 
+#: Pushes a subscriber may leave unread before the SDK starts dropping for
+#: it. A block carries up to 128 events and arrives at most every 2 ms, so
+#: this holds several seconds of a saturated stream.
+EVENT_QUEUE_CAPACITY = 4096
+
+
 class EventSubscription:
-    """A subscriber of the connection's push events (``! INPUT``,
-    ``! PATTERN_DONE``, ``! PATTERN_TIMEOUT``).
+    """A subscriber of the connection's push events (``! TS`` blocks as
+    :class:`~tcapi.types.EventBlock`, ``! PATTERN_DONE``,
+    ``! PATTERN_TIMEOUT``, ``! FAILSAFE``), and of the losses the host finds
+    (:class:`~tcapi.types.SeqGapLoss`, :class:`~tcapi.types.CorruptLoss`,
+    :class:`~tcapi.types.OverflowLoss`), delivered in order.
 
     Events are queued as they arrive, including while commands are in
-    flight. :meth:`close` (or leaving the ``with`` block) detaches the
-    subscriber; the last one to leave turns the device subscription off.
+    flight. The queue holds :data:`EVENT_QUEUE_CAPACITY` pushes; a subscriber
+    that falls further behind loses pushes, which is reported (as an
+    :class:`~tcapi.types.OverflowLoss`) ahead of the next push that fits. The
+    reader thread never blocks on a subscriber, so responses keep flowing.
+    :meth:`close` (or leaving the ``with`` block) detaches the subscriber; the
+    last one to leave turns the device subscription off.
     """
 
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
-        self._events: queue.Queue[PushEvent] = queue.Queue()
+        self._events: queue.Queue[PushEvent] = queue.Queue(EVENT_QUEUE_CAPACITY)
         self._closed = False
+        # What was dropped since the last push that fitted (reader thread
+        # only).
+        self._dropped_pushes = 0
+        self._dropped_events = 0
 
     def get(self, timeout: float | None = None) -> PushEvent:
         """Next event; blocks up to ``timeout`` seconds (forever when
@@ -93,7 +114,29 @@ class EventSubscription:
         self.close()
 
     def _deliver(self, event: PushEvent) -> None:
-        self._events.put(event)
+        """Queue ``event`` without ever blocking. A full queue drops the push
+        and remembers it; the loss is announced before the next push that
+        fits."""
+        if self._dropped_pushes:
+            notice = OverflowLoss(
+                pushes=self._dropped_pushes, events=self._dropped_events
+            )
+            try:
+                self._events.put_nowait(notice)
+            except queue.Full:
+                self._note_drop(event)
+                return
+            self._dropped_pushes = 0
+            self._dropped_events = 0
+        try:
+            self._events.put_nowait(event)
+        except queue.Full:
+            self._note_drop(event)
+
+    def _note_drop(self, event: PushEvent) -> None:
+        self._dropped_pushes += 1
+        if isinstance(event, EventBlock):
+            self._dropped_events += len(event.events)
 
 
 class Connection:
@@ -268,16 +311,24 @@ class Connection:
 
     # --- pin map ---
 
-    def map_get(self) -> PinMap:
-        """``map get`` — current pin map (validated)."""
+    def map_get(self) -> MapView:
+        """``map get`` — the digital I/O part of the current map (validated)
+        and the number of function instances."""
         return protocol.parse_map(self._transport.command("map get"))
 
     def map_set(self, pin_map: PinMap) -> None:
-        """``map set`` from a typed :class:`PinMap`; validated (R-M1)
-        before anything is sent. Fails with ``BusyError`` while a pattern
-        runs; on success the device returns the pattern engine to idle and
-        disarms the timestamp recorder."""
-        self._transport.command(protocol.map_set_command(pin_map))
+        """Replace the map with ``pin_map``: ``map stage`` (count line, then
+        the rows), then ``map commit``. Validated (R-M1) before anything is
+        sent.
+
+        The draft states only the digital I/O pins, so a successful commit
+        leaves no function instances; the device refuses with ``ERR BUSY
+        fn=<id>`` while one runs. ``map commit`` also resets the pattern
+        engine and disarms the timestamp engine."""
+        for line in pin_map.to_stage_commands():
+            self._transport.command(line)
+        data, _changes = self._transport.command_counted("map commit")
+        protocol.parse_count_field(data)
 
     def map_save(self) -> None:
         """``map save`` — persist the current map to flash."""
@@ -350,12 +401,13 @@ class Connection:
 
     def ts_get(self, max_events: int) -> TimestampResult:
         """``ts get <max>`` — retrieve captured events (counted read).
-        ``max_events`` is 1-85; anything else is refused before sending.
+        ``max_events`` is 1-63; anything else is refused before sending.
 
-        The result carries no nanosecond values: use
-        :meth:`tcapi.types.TimestampEvent.ns` or the reconcile API with
-        :attr:`Capabilities.ts_res_ns`. ``overflow`` is ``True`` if the
-        ring overwrote events since the last ``ts get``."""
+        Times are device ticks (:attr:`Capabilities.tick_hz` per second) on
+        the time base each event's :class:`~tcapi.types.TimeKind` names;
+        nothing is corrected on the host. ``overflow`` is ``True`` if the
+        ring overwrote events since the last ``ts get``. While
+        ``subscribe on`` is in effect the device answers ``ERR BUSY``."""
         command = protocol.ts_get_command(max_events)
         data, lines = self._transport.command_counted(command)
         count, overflow = protocol.parse_ts_get_header(data)
@@ -391,6 +443,8 @@ class Connection:
                 self._subscribers.append(sub)
             if first:
                 try:
+                    # A new device subscription numbers its blocks from 0.
+                    self._transport.restart_stream()
                     self._transport.command("subscribe on")
                 except BaseException:
                     with self._list_lock:
@@ -412,7 +466,7 @@ class Connection:
     def _fan_out(self, event: PushEvent) -> None:
         """Transport event callback (reader thread): deliver to every
         subscriber. With none attached the event is dropped (the device
-        only sends INPUT events while subscribed)."""
+        only sends ``! TS`` blocks while subscribed)."""
         with self._list_lock:
             subscribers = list(self._subscribers)
         for sub in subscribers:
@@ -424,22 +478,50 @@ class Connection:
         """``sync arm`` — prepare as slave."""
         self._transport.command("sync arm")
 
-    def sync_master(self) -> None:
-        """``sync master`` — prepare as master."""
-        self._transport.command("sync master")
+    def sync_master(self, period_tick: int | None = None) -> None:
+        """``sync master [<period_tick>]`` — prepare as master. ``None`` uses
+        the device's default period; the accepted range is ``caps``
+        ``sync_period_min..=sync_period_max`` (the device answers
+        ``BadParamError`` outside it)."""
+        self._transport.command(protocol.sync_master_command(period_tick))
 
     def sync_start(self) -> None:
-        """``sync start`` — start sync pulse + 1 MHz clock (master only)."""
+        """``sync start`` — start the sync pulses (master only)."""
         self._transport.command("sync start")
 
     def sync_stop(self) -> None:
-        """``sync stop`` — stop clock output (master only)."""
+        """``sync stop`` — stop the sync pulses (master only)."""
         self._transport.command("sync stop")
 
-    def sync_count(self) -> int:
-        """``sync count`` — sync clock edges since the sync edge. A single
-        ``OK clocks=<n>`` line, not a counted response."""
-        return protocol.parse_sync_count(self._transport.command("sync count"))
+    def sync_status(self) -> SyncStatus:
+        """``sync status`` — servo state, frequency estimate, periods and the
+        fate of the last ``sync start_at``."""
+        return protocol.parse_sync_status(self._transport.command("sync status"))
+
+    def sync_period(self) -> int:
+        """``sync period`` — the pulse period the device expects, in
+        ticks."""
+        return protocol.parse_sync_period(
+            self._transport.command(protocol.sync_period_command())
+        )
+
+    def sync_set_period(self, period_tick: int) -> int:
+        """``sync period <ticks>`` — set the expected pulse period (only
+        while unsynced, else ``SyncStateError``). Returns the period now in
+        effect."""
+        return protocol.parse_sync_period(
+            self._transport.command(protocol.sync_period_command(period_tick))
+        )
+
+    def sync_start_at(
+        self, time: int, mode: PatternMode = PatternMode.ONCE, repeat: int = 0
+    ) -> None:
+        """``sync start_at <time> [loop <repeat>]`` — run the loaded pattern
+        when the global time reaches ``time`` (ticks). Needs
+        :attr:`~tcapi.types.Feature.START_AT` and a locked servo; a time that
+        has passed is :class:`~tcapi.errors.SyncStartPastError`. A dropped
+        start shows in :meth:`sync_status`."""
+        self._transport.command(protocol.sync_start_at_command(time, mode, repeat))
 
     def sync_disarm(self) -> None:
         """``sync disarm`` — release sync state (safe in any state)."""

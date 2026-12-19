@@ -32,6 +32,7 @@ from tcapi.types import (
     FEAT_PADS,
     FEAT_RESET,
     FEAT_RSTINFO,
+    FEAT_START_AT,
     FEAT_SYNC,
     FEAT_USBSAFE,
     FEAT_WDOG,
@@ -53,7 +54,10 @@ from tcapi.types import (
 
 
 def caps_with(features: int) -> Capabilities:
-    return Capabilities(25, 4, 21, 40, 200, 256, 256, features)
+    return Capabilities(
+        25, 4, 21, 150_000_000, 5_000_000, 256, 16384, 1000, 1_500_000_000,
+        features, 16384, 1_500_000_000,
+    )  # fmt: skip
 
 
 def test_safety_constants():
@@ -68,9 +72,10 @@ def test_feature_bits_and_constants():
         0x40,
         0x80,
     )
-    assert FEATURE_MASK == 0xFF
+    assert FEAT_START_AT == 0x100
+    assert FEATURE_MASK == 0x1FF
     # Iteration order is bit order.
-    assert [f.bit for f in Feature] == [1 << n for n in range(8)]
+    assert [f.bit for f in Feature] == [1 << n for n in range(9)]
     assert [f.name for f in Feature] == [
         "SYNC",
         "RESET",
@@ -80,6 +85,7 @@ def test_feature_bits_and_constants():
         "RSTINFO",
         "USBSAFE",
         "PADS",
+        "START_AT",
     ]
 
 
@@ -89,14 +95,14 @@ def test_has_and_feature_list():
     assert not caps.has(Feature.SYNC) and not caps.has(Feature.EXCL)
     assert caps.feature_list() == [Feature.WDOG, Feature.PADS]
     assert caps_with(0).feature_list() == []
-    assert caps_with(0xFF).feature_list() == list(Feature)
+    assert caps_with(0x1FF).feature_list() == list(Feature)
     # The older helpers agree with `has`.
     assert caps_with(FEAT_SYNC).has_sync() and not caps_with(FEAT_SYNC).has_reset()
     assert caps_with(FEAT_RESET).has_reset() and not caps_with(FEAT_RESET).has_sync()
 
 
 def test_undefined_feature_bits_are_not_listed():
-    assert caps_with(0x100 | FEAT_EXCL).feature_list() == [Feature.EXCL]
+    assert caps_with(0x200 | FEAT_EXCL).feature_list() == [Feature.EXCL]
 
 
 # --- command builders ---

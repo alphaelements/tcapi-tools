@@ -20,18 +20,19 @@ from .errors import (
     SdkError,
     UnknownEventError,
     from_error_code,
+    from_error_lines,
 )
+from .stream import decode_ts_payload
 from .types import (
     MAX_EXCLUSIVE_GROUPS,
-    PROTO_VERSION,
     WDOG_MAX_MS,
     WDOG_MIN_MS,
     Capabilities,
     EdgeMode,
     FailsafeCause,
     FailsafeEvent,
-    InputChangeEvent,
     IoState,
+    MapView,
     Pads,
     PatternDoneEvent,
     PatternMode,
@@ -44,6 +45,11 @@ from .types import (
     ResetCause,
     ResetInfo,
     SafetyState,
+    StartDropReason,
+    SyncServo,
+    SyncStart,
+    SyncStatus,
+    TimeKind,
     TimestampEvent,
     TsStatus,
     VersionInfo,
@@ -54,12 +60,9 @@ from .types import (
 #: (R-T1).
 MAX_LINE_BYTES = 256
 
-#: Highest valid ``p=`` (raw phase) value of a timestamp event.
-_MAX_RAW_PHASE = 24
-
 #: ``ts get <max>``: accepted range (a single response is limited by the
 #: device line buffer).
-TS_GET_MAX_EVENTS = 85
+TS_GET_MAX_EVENTS = 63
 
 #: ``pattern run loop <repeat>``: accepted range (u16, no infinite mode).
 PATTERN_LOOP_MAX = 0xFFFF
@@ -209,22 +212,40 @@ def parse_version(data: str) -> VersionInfo:
 
 
 def parse_caps(data: str) -> Capabilities:
-    """Parse ``dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256
-    ring=256 feat=0x00000003``."""
+    """Parse ``dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000
+    pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000
+    feat=0x000001ff evbuf=16384 warp_max=1500000000``."""
     f = _Fields(
         "caps",
         data,
-        ("dio", "out", "in", "ts_res_ns", "tick_ns", "pattern", "ring", "feat"),
+        (
+            "dio",
+            "out",
+            "in",
+            "tick_hz",
+            "pattern_tick_hz",
+            "pattern",
+            "ring",
+            "sync_period_min",
+            "sync_period_max",
+            "feat",
+            "evbuf",
+            "warp_max",
+        ),
     )
     return Capabilities(
         dio=f.dec("dio", _U8),
         out=f.dec("out", _U8),
         in_=f.dec("in", _U8),
-        ts_res_ns=f.dec("ts_res_ns", _U32),
-        tick_ns=f.dec("tick_ns", _U32),
+        tick_hz=f.dec("tick_hz", _U32),
+        pattern_tick_hz=f.dec("pattern_tick_hz", _U32),
         pattern_max=f.dec("pattern", _U16),
-        ring=f.dec("ring", _U16),
+        ring=f.dec("ring", _U32),
+        sync_period_min=f.dec("sync_period_min", _U32),
+        sync_period_max=f.dec("sync_period_max", _U32),
         features=f.mask("feat"),
+        evbuf=f.dec("evbuf", _U32),
+        warp_max=f.dec("warp_max", _U32),
     )
 
 
@@ -263,20 +284,23 @@ def ping_command(value: int) -> str:
 
 # --- map ---
 
+#: The map version ``map get`` reports and ``map stage`` speaks.
+MAP_VERSION = 3
 
-def parse_map(data: str) -> PinMap:
-    """Parse the ``map get`` response ``v=2 flags=0x00 dir=... edge=...`` and
-    validate it (R-M1): a device reporting an invalid or non-v2 map is an
-    error, not a value."""
+
+def parse_map(data: str) -> MapView:
+    """Parse the ``map get`` response ``v=3 fn_count=0 flags=0x00 dir=...
+    edge=...`` and validate it (R-M1): a device reporting an invalid or
+    non-v3 map is an error, not a value."""
     f = _Fields(
         "map",
         data,
-        ("v", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge"),
+        ("v", "fn_count", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge"),
     )
     version = f.dec("v", _U8)
-    if version != PROTO_VERSION:
+    if version != MAP_VERSION:
         raise ParseError(f"unsupported map version v={version} in map: {data}")
-    pin_map = PinMap(
+    pins = PinMap(
         flags=f.mask("flags", _U8),
         direction=f.mask("dir"),
         pull_up=f.mask("pu"),
@@ -287,17 +311,12 @@ def parse_map(data: str) -> PinMap:
         edge=f.mask("edge"),
     )
     try:
-        pin_map.validate()
+        pins.validate()
     except InvalidArgumentError as exc:
         raise ParseError(
             f"device reported an invalid map ({exc.message}): {data}"
         ) from exc
-    return pin_map
-
-
-def map_set_command(pin_map: PinMap) -> str:
-    """Build the ``map set`` command for ``pin_map`` (validated first)."""
-    return f"map set {pin_map.to_set_args()}"
+    return MapView(pins=pins, fn_count=f.dec("fn_count", _U16))
 
 
 # --- read / write / state ---
@@ -395,7 +414,7 @@ def ts_arm_command(mask: int, mode: EdgeMode) -> str:
 
 
 def ts_get_command(max_events: int) -> str:
-    """Build the ``ts get <max>`` command (1-85 events per response)."""
+    """Build the ``ts get <max>`` command (1-63 events per response)."""
     if not 1 <= max_events <= TS_GET_MAX_EVENTS:
         raise InvalidArgumentError(
             f"ts get max {max_events} is out of range (1-{TS_GET_MAX_EVENTS})"
@@ -404,12 +423,14 @@ def ts_get_command(max_events: int) -> str:
 
 
 def parse_ts_status(data: str) -> TsStatus:
-    """Parse the ``ts status`` response ``armed=1 pending=2 overflow=0``."""
-    f = _Fields("ts status", data, ("armed", "pending", "overflow"))
+    """Parse the ``ts status`` response ``armed=1 pending=2 overflow=0
+    maxused=2``."""
+    f = _Fields("ts status", data, ("armed", "pending", "overflow", "maxused"))
     return TsStatus(
         armed=f.flag("armed"),
         pending=f.dec("pending", _U32),
         overflow=f.flag("overflow"),
+        maxused=f.dec("maxused", _U32),
     )
 
 
@@ -421,27 +442,118 @@ def parse_ts_get_header(data: str) -> tuple[int, bool]:
 
 
 def parse_ts_event_line(line: str) -> TimestampEvent:
-    """Parse one ``ts get`` event line: ``in=0x00000001 c=1000 p=7 s=1``
+    """Parse one ``ts get`` event line: ``in=0x00000001 t=150000 k=1``
     (surrounding whitespace, including the two leading spaces of a
     continuation line, is ignored)."""
-    f = _Fields("ts event", line.strip(), ("in", "c", "p", "s"))
-    raw_phase = f.dec("p", _U8)
-    if raw_phase > _MAX_RAW_PHASE:
-        raise f._invalid("p")
-    return TimestampEvent(
-        inputs=f.mask("in"),
-        raw_count=f.dec("c", _U32),
-        raw_phase=raw_phase,
-        sync_active=f.flag("s"),
-    )
+    f = _Fields("ts event", line.strip(), ("in", "t", "k"))
+    try:
+        kind = TimeKind(f.dec("k", _U8))
+    except ValueError:
+        raise f._invalid("k") from None
+    return TimestampEvent(inputs=f.mask("in"), ticks=f.dec("t", _U64), kind=kind)
 
 
 # --- sync ---
 
 
-def parse_sync_count(data: str) -> int:
-    """Parse the ``sync count`` response ``clocks=1000000``."""
-    return _Fields("sync count", data, ("clocks",)).dec("clocks", _U64)
+def sync_master_command(period_tick: int | None = None) -> str:
+    """Build ``sync master [<period_tick>]``. The range is the device's
+    (``caps`` ``sync_period_min``..``sync_period_max``); the SDK leaves the
+    check to the device, which answers ``ERR BAD_PARAM``."""
+    if period_tick is None:
+        return "sync master"
+    _check_u32("sync master period", period_tick)
+    return f"sync master {period_tick}"
+
+
+def sync_period_command(period_tick: int | None = None) -> str:
+    """Build ``sync period [<ticks>]``: a read without an argument, a set
+    with one."""
+    if period_tick is None:
+        return "sync period"
+    _check_u32("sync period", period_tick)
+    return f"sync period {period_tick}"
+
+
+def _check_u32(what: str, value: int) -> None:
+    if not 0 <= value <= _U32:
+        raise InvalidArgumentError(f"{what} {value} is not a u32")
+
+
+def parse_sync_period(data: str) -> int:
+    """Parse the ``sync period`` response ``period_tick=150000``."""
+    return _Fields("sync period", data, ("period_tick",)).dec("period_tick", _U32)
+
+
+def sync_start_at_command(time: int, mode: PatternMode, repeat: int = 0) -> str:
+    """Build ``sync start_at <time> [loop <repeat>]``: start the loaded
+    pattern when the global time reaches ``time`` (ticks). ``once`` is sent
+    without a repeat count (the device ignores one); ``loop`` needs 1-65535."""
+    if not 0 <= time <= _U64:
+        raise InvalidArgumentError(f"sync start_at time {time} is not a u64")
+    if mode is PatternMode.ONCE:
+        return f"sync start_at {time}"
+    if not 1 <= repeat <= PATTERN_LOOP_MAX:
+        raise InvalidArgumentError(
+            f"sync start_at loop needs a repeat of 1-{PATTERN_LOOP_MAX}"
+        )
+    return f"sync start_at {time} loop {repeat}"
+
+
+_PPM = re.compile(r"[+-]?[0-9]+\.[0-9]+")
+_SIGNED = re.compile(r"[+-]?[0-9]+")
+
+
+def parse_sync_status(data: str) -> SyncStatus:
+    """Parse the ``sync status`` response ``state=locked gen=1
+    freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000
+    seen_tick=150000 start=idle``; a dropped start adds
+    ``start_reason=<reason>``."""
+    has_reason = any(t.startswith("start_reason=") for t in data.split())
+    keys = (
+        "state",
+        "gen",
+        "freq_ppm",
+        "residual_tick",
+        "holdover_ms",
+        "period_tick",
+        "seen_tick",
+        "start",
+    )
+    f = _Fields("sync status", data, (*keys, "start_reason") if has_reason else keys)
+    try:
+        state = SyncServo(f.raw("state"))
+    except ValueError:
+        raise f._invalid("state") from None
+    try:
+        start = SyncStart(f.raw("start"))
+    except ValueError:
+        raise f._invalid("start") from None
+    if (start is SyncStart.DROPPED) != has_reason:
+        raise f._invalid("start")
+    reason: StartDropReason | None = None
+    if has_reason:
+        try:
+            reason = StartDropReason(f.raw("start_reason"))
+        except ValueError:
+            raise f._invalid("start_reason") from None
+    ppm = f.raw("freq_ppm")
+    residual = f.raw("residual_tick")
+    if not _PPM.fullmatch(ppm):
+        raise f._invalid("freq_ppm")
+    if not _SIGNED.fullmatch(residual) or not -(2**31) <= int(residual) < 2**31:
+        raise f._invalid("residual_tick")
+    return SyncStatus(
+        state=state,
+        generation=f.dec("gen", _U8),
+        freq_ppm=float(ppm),
+        residual_tick=int(residual),
+        holdover_ms=f.dec("holdover_ms", _U32),
+        period_tick=f.dec("period_tick", _U32),
+        seen_tick=f.dec("seen_tick", _U32),
+        start=start,
+        start_reason=reason,
+    )
 
 
 # --- safety functions ---
@@ -560,9 +672,14 @@ def parse_push_event(payload: str) -> PushEvent:
     logs and discards it)."""
     trimmed = payload.strip()
     kind, _, rest = trimmed.partition(" ")
-    if kind == "INPUT":
-        f = _Fields("INPUT event", rest, ("in", "t"))
-        return InputChangeEvent(inputs=f.mask("in"), t_us=f.dec("t", _U64))
+    if kind == "TS":
+        # Only version 1 (input event) blocks are decoded here; blocks of
+        # another version belong to function instances and are not
+        # supported yet (they are discarded like an unknown event).
+        block = decode_ts_payload(rest)
+        if block is None:
+            raise UnknownEventError(f"unsupported ! TS block version: {trimmed}")
+        return block
     if kind == "PATTERN_DONE":
         f = _Fields("PATTERN_DONE event", rest, ("loops",))
         return PatternDoneEvent(loops=f.dec("loops", _U16))
@@ -583,6 +700,7 @@ def parse_push_event(payload: str) -> PushEvent:
 
 
 __all__ = [
+    "MAP_VERSION",
     "MAX_LINE_BYTES",
     "PATTERN_LOOP_MAX",
     "TS_GET_MAX_EVENTS",
@@ -592,7 +710,7 @@ __all__ = [
     "devnum_command",
     "excl_set_command",
     "from_error_code",
-    "map_set_command",
+    "from_error_lines",
     "parse_caps",
     "parse_count_field",
     "parse_excl_get",
@@ -608,7 +726,8 @@ __all__ = [
     "parse_rstinfo",
     "parse_safety",
     "parse_state",
-    "parse_sync_count",
+    "parse_sync_period",
+    "parse_sync_status",
     "parse_ts_event_line",
     "parse_ts_get_header",
     "parse_ts_status",
@@ -616,6 +735,9 @@ __all__ = [
     "pattern_add_commands",
     "pattern_run_command",
     "ping_command",
+    "sync_master_command",
+    "sync_period_command",
+    "sync_start_at_command",
     "ts_arm_command",
     "ts_get_command",
     "usbsafe_command",

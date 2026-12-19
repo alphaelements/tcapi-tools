@@ -6,34 +6,49 @@ whole corpus); the negative vectors are hand-written malformed input, which
 is the one place a hand-written device line is allowed (R-C4).
 """
 
+import base64
+
 import pytest
 
 from tcapi import protocol
 from tcapi.errors import (
+    ArbLostError,
     BadMapError,
     BadParamError,
+    BusStuckError,
+    BusTimeoutError,
     BusyError,
+    ErrorDetail,
     FlashError,
     InvalidArgumentError,
     LineTooLongError,
+    NakAt,
+    NakError,
     NoResourceError,
     NotArmedError,
     NotRunningError,
+    OutOfRangeError,
+    OwnedByFnError,
     ParseError,
+    StuckLines,
+    SyncStartPastError,
     SyncStateError,
     TooLongError,
     UnknownCmdError,
     UnknownDeviceError,
 )
 from tcapi.types import (
-    EdgeMode,
-    InputChangeEvent,
+    EventBlock,
+    Feature,
     PatternDoneEvent,
     PatternMode,
-    PatternState,
     PatternStep,
     PatternTimeoutEvent,
     PinMap,
+    StartDropReason,
+    SyncServo,
+    SyncStart,
+    TimeKind,
 )
 
 # --- parse_response ---
@@ -53,8 +68,8 @@ class TestParseResponse:
         assert (r.kind, r.data) == ("err", "BAD_MAP")
 
     def test_push(self):
-        r = protocol.parse_response("! INPUT in=0x00000005 t=99")
-        assert (r.kind, r.data) == ("push", "INPUT in=0x00000005 t=99")
+        r = protocol.parse_response("! PATTERN_DONE loops=99")
+        assert (r.kind, r.data) == ("push", "PATTERN_DONE loops=99")
 
     @pytest.mark.parametrize("line", ["garbage", "OKAY nope", "", "  OK", "ok"])
     def test_garbage_rejected(self, line):
@@ -69,7 +84,7 @@ class TestParseResponse:
 
     def test_ok_data_rejects_push_in_response_position(self):
         with pytest.raises(ParseError):
-            protocol.parse_response("! INPUT in=0x0 t=1").ok_data()
+            protocol.parse_response("! PATTERN_DONE loops=1").ok_data()
 
 
 class TestErrorMapping:
@@ -78,6 +93,11 @@ class TestErrorMapping:
         [
             ("BAD_PARAM", BadParamError),
             ("BAD_MAP", BadMapError),
+            ("BAD_MAP syntax", BadMapError),
+            ("SYNC_START_PAST", SyncStartPastError),
+            ("OUT_OF_RANGE", OutOfRangeError),
+            ("TIMEOUT", BusTimeoutError),
+            ("ARB_LOST", ArbLostError),
             ("BUSY", BusyError),
             ("FLASH", FlashError),
             ("TOO_LONG", TooLongError),
@@ -92,7 +112,81 @@ class TestErrorMapping:
     def test_each_text_error_has_its_own_class(self, code, cls):
         err = protocol.parse_response(f"ERR {code}").data
         assert type(protocol.from_error_code(err)) is cls
-        assert protocol.from_error_code(err).code == code
+        assert protocol.from_error_code(err).code == code.split()[0].replace(
+            "TIMEOUT", "BUS_TIMEOUT"
+        )
+
+    def test_bad_map_keeps_its_reason_word(self):
+        err = protocol.from_error_code("BAD_MAP duplicate")
+        assert isinstance(err, BadMapError) and err.word == "duplicate"
+        assert "duplicate" in err.message
+        assert protocol.from_error_code("BAD_MAP").word is None
+        # `count=N` is a continuation count, not a reason word.
+        assert protocol.from_error_code("BAD_MAP count=2").word is None
+
+    def test_data_errors_carry_their_data(self):
+        err = protocol.from_error_code("OWNED_BY_FN owner=fn.pwm0")
+        assert isinstance(err, OwnedByFnError) and err.owner == "fn.pwm0"
+        for text, at in (
+            ("addr", NakAt("addr")),
+            ("addr_r", NakAt("addr_r")),
+            ("data0", NakAt("data", 0)),
+            ("data65535", NakAt("data", 65535)),
+        ):
+            err = protocol.from_error_code(f"NAK at={text}")
+            assert isinstance(err, NakError) and err.at == at
+            assert str(err.at) == text
+        for text, lines in (
+            ("sda", StuckLines.SDA),
+            ("scl", StuckLines.SCL),
+            ("sda_scl", StuckLines.SDA_SCL),
+        ):
+            err = protocol.from_error_code(f"BUS_STUCK lines={text}")
+            assert isinstance(err, BusStuckError) and err.lines is lines
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "OWNED_BY_FN",
+            "OWNED_BY_FN owner=",
+            "OWNED_BY_FN pin=3",
+            "NAK",
+            "NAK at=",
+            "NAK at=data",
+            "NAK at=data65536",
+            "NAK at=data-1",
+            "NAK at=ADDR",
+            "NAK at=addr2",
+            "BUS_STUCK",
+            "BUS_STUCK lines=sda_scl_x",
+            "BUS_STUCK lines=",
+        ],
+    )
+    def test_a_data_error_without_its_data_is_a_parse_error(self, code):
+        assert type(protocol.from_error_code(code)) is ParseError
+
+    def test_continuation_lines_attach_to_bad_map_and_no_resource(self):
+        err = protocol.from_error_lines(
+            "BAD_MAP count=2", ["  pin=7 owner=fn.pwm0", "  pin=8 owner=dio"]
+        )
+        assert isinstance(err, BadMapError)
+        assert [d.get("pin") for d in err.details] == ["7", "8"]
+        assert err.details[0] == ErrorDetail((("pin", "7"), ("owner", "fn.pwm0")))
+        err = protocol.from_error_lines(
+            "NO_RESOURCE count=1",
+            ["  fn=pwm0 resource=slice need=1 have=0 reason=none"],
+        )
+        assert isinstance(err, NoResourceError)
+        assert err.details[0].get("have") == "0"
+        assert err.details[0].get("nothing") is None
+
+    def test_continuation_lines_of_other_errors_are_not_interpreted(self):
+        err = protocol.from_error_lines("BUSY count=1", ["  not key value"])
+        assert isinstance(err, BusyError)
+
+    def test_a_continuation_token_without_equals_is_a_parse_error(self):
+        err = protocol.from_error_lines("BAD_MAP count=1", ["  pin7"])
+        assert type(err) is ParseError
 
     def test_unknown_name_is_preserved_not_defaulted(self):
         err = protocol.from_error_code("SYNC_TIMEOUT")
@@ -165,30 +259,76 @@ class TestVersion:
 
 
 class TestCaps:
-    GOOD = "dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003"
+    GOOD = (
+        "dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 "
+        "pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 "
+        "feat=0x000001ff evbuf=16384 warp_max=1500000000"
+    )
 
     def test_ok(self):
         c = protocol.parse_caps(self.GOOD)
         assert (c.dio, c.out, c.in_) == (25, 2, 23)
-        assert (c.ts_res_ns, c.tick_ns, c.pattern_max, c.ring) == (40, 200, 256, 256)
-        assert c.features == 3 and c.has_sync() and c.has_reset()
+        assert (c.tick_hz, c.pattern_tick_hz) == (150_000_000, 5_000_000)
+        assert (c.pattern_max, c.ring) == (256, 16384)
+        assert (c.sync_period_min, c.sync_period_max) == (1000, 1_500_000_000)
+        assert (c.evbuf, c.warp_max) == (16384, 1_500_000_000)
+        assert c.features == 0x1FF
+        assert c.has_sync() and c.has_reset() and c.has(Feature.START_AT)
+        assert c.feature_list() == list(Feature)
+
+    def test_undefined_feature_bits_are_not_features(self):
+        c = protocol.parse_caps(self.GOOD.replace("0x000001ff", "0x00000fff"))
+        assert c.feature_list() == list(Feature)
+
+    def test_u32_ends_of_the_new_fields(self):
+        c = protocol.parse_caps(
+            self.GOOD.replace("warp_max=1500000000", "warp_max=4294967295")
+        )
+        assert c.warp_max == 0xFFFFFFFF
+        with pytest.raises(ParseError):
+            protocol.parse_caps(
+                self.GOOD.replace("warp_max=1500000000", "warp_max=4294967296")
+            )
 
     def test_key_order_is_free(self):
         shuffled = " ".join(reversed(self.GOOD.split()))
         assert protocol.parse_caps(shuffled) == protocol.parse_caps(self.GOOD)
 
     @pytest.mark.parametrize(
+        "key",
+        [
+            "dio",
+            "tick_hz",
+            "pattern_tick_hz",
+            "ring",
+            "sync_period_min",
+            "sync_period_max",
+            "evbuf",
+            "warp_max",
+            "feat",
+        ],
+    )
+    def test_every_key_is_required(self, key):
+        without = " ".join(t for t in self.GOOD.split() if not t.startswith(f"{key}="))
+        with pytest.raises(ParseError):
+            protocol.parse_caps(without)
+
+    @pytest.mark.parametrize(
         "data",
         [
             "",
-            GOOD.replace("dio=25 ", ""),
             GOOD + " extra=1",
-            GOOD.replace("ts_res_ns=40", "ts_res=40ns"),  # v1 key
-            GOOD.replace("feat=0x00000003", "feat=zz"),
+            # Phase 9.6 reported ts_res_ns / tick_ns; v1 ts_res=40ns.
+            "dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x3",
+            GOOD + " ts_res_ns=40",
+            GOOD + " tick_ns=200",
+            GOOD.replace("tick_hz=", "ts_res=40ns tick_hz="),
+            GOOD.replace("feat=0x000001ff", "feat=zz"),
             GOOD.replace("out=2", "out=-2"),
             GOOD.replace("out=2", "out=2 out=3"),
             GOOD.replace("dio=25", "dio=256"),  # exceeds u8
             GOOD.replace("pattern=256", "pattern=65536"),  # exceeds u16
+            GOOD.replace("ring=16384", "ring=4294967296"),  # exceeds u32
         ],
     )
     def test_rejects(self, data):
@@ -253,27 +393,42 @@ class TestInfoAndPing:
 
 class TestMap:
     GOOD = (
-        "v=2 flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 "
-        "opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc"
+        "v=3 fn_count=2 flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc "
+        "def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc"
     )
 
     def test_parse(self):
-        m = protocol.parse_map(self.GOOD)
-        assert m.direction == 3
-        assert m.pull_down == 0x0C7FFFFC
-        assert m.to_set_args() == self.GOOD
+        view = protocol.parse_map(self.GOOD)
+        assert view.fn_count == 2
+        assert view.pins.direction == 3
+        assert view.pins.pull_down == 0x0C7FFFFC
 
     def test_decimal_values_accepted(self):
         data = self.GOOD.replace("dir=0x00000003", "dir=3")
-        assert protocol.parse_map(data).direction == 3
+        assert protocol.parse_map(data).pins.direction == 3
+
+    def test_fn_count_boundaries(self):
+        assert (
+            protocol.parse_map(
+                self.GOOD.replace("fn_count=2", "fn_count=65535")
+            ).fn_count
+            == 65535
+        )
+        for bad in ("fn_count=65536", "fn_count=-1", "fn_count=", "fn_count=x"):
+            with pytest.raises(ParseError):
+                protocol.parse_map(self.GOOD.replace("fn_count=2", bad))
 
     @pytest.mark.parametrize(
         "data",
         [
             "",
-            GOOD.replace("v=2 ", ""),
-            GOOD.replace("v=2", "v=1"),
-            GOOD.replace("v=2", "v=3"),
+            GOOD.replace("v=3 ", ""),
+            GOOD.replace("v=3", "v=1"),
+            GOOD.replace("v=3", "v=2"),  # the v2 version with the v3 shape
+            GOOD.replace("v=3", "v=4"),
+            # v2 had no fn_count.
+            GOOD.replace("fn_count=2 ", "").replace("v=3", "v=2"),
+            GOOD.replace("fn_count=2 ", ""),
             GOOD + " extra=1",
             GOOD.replace(" edge=0x0c7ffffc", ""),
             GOOD.replace("flags=0x00", "flags=0x100"),  # does not fit u8
@@ -285,23 +440,62 @@ class TestMap:
             GOOD.replace("pu=0x00000000", "pu=0x00000000 pu=0x00000000"),
             # R-M1 violated by the device report: dir bit 23
             GOOD.replace("dir=0x00000003", "dir=0x00800000"),
-            "v=2 chN: OUT",  # v1/v2-draft detail style
-            "OK v=2",
+            "v=3 chN: OUT",
+            "OK v=3",
+            "v=3 fn_count=0 flags=0x00",
         ],
     )
     def test_rejects(self, data):
         with pytest.raises(ParseError):
             protocol.parse_map(data)
 
-    def test_map_set_command(self):
-        assert protocol.map_set_command(PinMap.default()) == (
-            "map set v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff "
-            "def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff"
-        )
+    def test_stage_commands_state_every_pin_and_stay_within_the_line_limit(self):
+        lines = PinMap.default().to_stage_commands()
+        n = len(lines) - 1
+        assert lines[0] == f"map stage count={n}"
+        assert lines[1].startswith(f"map stage row=0 of={n} data=version=3;[pins];GP0=")
+        assert all(len(line) <= protocol.MAX_LINE_BYTES for line in lines)
+        joined = ";".join(line.split(" data=", 1)[1] for line in lines[1:])
+        items = joined.split(";")
+        assert items[:2] == ["version=3", "[pins]"]
+        assert [i.split("=")[0] for i in items[2:]] == [
+            f"GP{gp}" for gp in [*range(23), 26, 27]
+        ]
+        # No item straddles a row.
+        for line in lines[1:]:
+            assert not line.endswith(";")
+            assert line.split(" data=", 1)[1].count("=") >= 1
 
-    def test_map_set_command_validates_first(self):
+    def test_stage_commands_encode_each_attribute(self):
+        pin_map = PinMap(
+            flags=0,
+            direction=0b0111,
+            pull_up=0b0001_0000,
+            pull_down=0b0010_0000,
+            out_default=0b0001,
+            out_polarity=0b0100,
+            in_polarity=0b0100_0000,
+            edge=0b0001_0000 | 0b0100_0000,
+        )
+        data = ";".join(
+            line.split(" data=", 1)[1] for line in pin_map.to_stage_commands()[1:]
+        )
+        items = dict(i.split("=", 1) for i in data.split(";")[2:])
+        assert items["GP0"] == "dir=out,def=true,invert=false"
+        assert items["GP1"] == "dir=out,def=false,invert=false"
+        assert items["GP2"] == "dir=out,def=false,invert=true"
+        assert items["GP3"] == "dir=in,pull=none,invert=false,edge=false"
+        assert items["GP4"] == "dir=in,pull=up,invert=false,edge=true"
+        assert items["GP5"] == "dir=in,pull=down,invert=false,edge=false"
+        assert items["GP6"] == "dir=in,pull=none,invert=true,edge=true"
+
+    def test_stage_commands_validate_first(self):
         with pytest.raises(InvalidArgumentError):
-            protocol.map_set_command(PinMap(0, 0x00800000, 0, 0, 0, 0, 0, 0))
+            PinMap(0, 0x00800000, 0, 0, 0, 0, 0, 0).to_stage_commands()
+
+    def test_map_set_is_gone(self):
+        assert not hasattr(protocol, "map_set_command")
+        assert not hasattr(PinMap, "to_set_args")
 
 
 # --- read / write / state ---
@@ -404,63 +598,25 @@ class TestPattern:
             protocol.pattern_run_command(PatternMode.LOOP, repeat)
 
     def test_status(self):
-        s = protocol.parse_pattern_status("state=running step=1 loops=0 total=2")
-        assert (s.state, s.step, s.loops, s.total) == (PatternState.RUNNING, 1, 0, 2)
-        for name in ("idle", "loaded", "running", "done"):
-            assert protocol.parse_pattern_status(
-                f"state={name} step=0 loops=0 total=0"
-            ).state is PatternState(name)
+        s = protocol.parse_ts_status("armed=1 pending=256 overflow=1 maxused=300")
+        assert (s.armed, s.pending, s.overflow, s.maxused) == (True, 256, True, 300)
+        s = protocol.parse_ts_status("armed=0 pending=0 overflow=0 maxused=0")
+        assert (s.armed, s.maxused) == (False, 0)
+        s = protocol.parse_ts_status("armed=1 pending=16384 overflow=0 maxused=16384")
+        assert s.maxused == 16384
 
     @pytest.mark.parametrize(
         "data",
         [
             "",
-            "state=idle step=0 loops=0",  # v1 shape: total is required
-            "state=paused step=0 loops=0 total=0",
-            "state=idle step=x loops=0 total=0",
-            "state=idle step=0 loops=65536 total=0",
-        ],
-    )
-    def test_status_rejects(self, data):
-        with pytest.raises(ParseError):
-            protocol.parse_pattern_status(data)
-
-
-# --- timestamp ---
-
-
-class TestTimestamp:
-    def test_arm_command(self):
-        assert protocol.ts_arm_command(0x1, EdgeMode.RISING) == "ts arm 0x1 rising"
-        assert (
-            protocol.ts_arm_command(0x0C000000, EdgeMode.BOTH)
-            == "ts arm 0xc000000 both"
-        )
-        assert protocol.ts_arm_command(2, EdgeMode.FALLING) == "ts arm 0x2 falling"
-
-    def test_arm_rejects_non_dio_bits(self):
-        with pytest.raises(InvalidArgumentError):
-            protocol.ts_arm_command(0x10000000, EdgeMode.BOTH)
-
-    def test_get_command_range(self):
-        assert protocol.ts_get_command(1) == "ts get 1"
-        assert protocol.ts_get_command(85) == "ts get 85"
-        for bad in (0, 86, -1):
-            with pytest.raises(InvalidArgumentError):
-                protocol.ts_get_command(bad)
-
-    def test_status(self):
-        s = protocol.parse_ts_status("armed=1 pending=256 overflow=1")
-        assert (s.armed, s.pending, s.overflow) == (True, 256, True)
-        assert protocol.parse_ts_status("armed=0 pending=0 overflow=0").armed is False
-
-    @pytest.mark.parametrize(
-        "data",
-        [
-            "",
-            "armed=2 pending=0 overflow=0",
+            "armed=2 pending=0 overflow=0 maxused=0",
+            "armed=1 pending=0 overflow=0",  # the old form: no maxused
             "armed=1 pending=0",
-            "armed=1 pending=x overflow=0",
+            "armed=1 pending=x overflow=0 maxused=0",
+            "armed=1 pending=0 overflow=0 maxused=-1",
+            "armed=1 pending=0 overflow=0 maxused=x",
+            "armed=1 pending=0 overflow=0 maxused=4294967296",
+            "armed=1 pending=0 overflow=0 maxused=0 extra=1",
         ],
     )
     def test_status_rejects(self, data):
@@ -468,30 +624,35 @@ class TestTimestamp:
             protocol.parse_ts_status(data)
 
     def test_event_line(self):
-        ev = protocol.parse_ts_event_line("  in=0x00000001 c=2 p=12 s=1")
-        assert (ev.inputs, ev.raw_count, ev.raw_phase, ev.sync_active) == (
-            1,
-            2,
-            12,
-            True,
-        )
-        assert ev.ns(40) == 2480
+        ev = protocol.parse_ts_event_line("  in=0x00000005 t=1000000 k=1")
+        assert (ev.inputs, ev.ticks, ev.kind) == (5, 1_000_000, TimeKind.GLOBAL)
 
-    def test_event_line_boundaries(self):
-        ev = protocol.parse_ts_event_line("  in=0x00000000 c=4294967295 p=24 s=0")
-        assert (ev.raw_count, ev.raw_phase, ev.sync_active) == (0xFFFFFFFF, 24, False)
+    def test_event_line_kinds_and_64_bit_time(self):
+        for k, kind in (
+            (0, TimeKind.LOCAL),
+            (1, TimeKind.GLOBAL),
+            (2, TimeKind.HOLDOVER),
+        ):
+            ev = protocol.parse_ts_event_line(f"in=0x1 t=0 k={k}")
+            assert ev.kind is kind and int(kind) == k
+        ev = protocol.parse_ts_event_line("in=0x1 t=18446744073709551615 k=0")
+        assert ev.ticks == 2**64 - 1
 
     @pytest.mark.parametrize(
         "line",
         [
             "",
-            "  in=0x1 c=1 p=25 s=1",  # phase above 24
-            "  in=0x1 c=1 p=0 s=2",
-            "  in=0x1 c=4294967296 p=0 s=0",
-            "  in=0x1 c=1 p=0",
-            "  in=0x1 c=1 p=0 s=1 x=1",
-            "  0x00000005 c=1000 p=7 s=1",  # pre-v2 bare input word
-            "  in=0x1 t=1234567890",  # pre-Phase 9.6 time format
+            "  in=0x05 t=1000",  # no k
+            "  t=1000 k=1",
+            "  in=0x05 k=1",
+            "  in=0x05 t=1000 k=3",
+            "  in=0x05 t=1000 k=-1",
+            "  in=0x05 t=-1 k=0",
+            "  in=0x05 t=18446744073709551616 k=0",
+            "  in=0x05 t=1 k=0 extra=1",
+            "  in=0x05 t=1 k=0 k=1",
+            "  0x00000005 t=1000 k=1",  # pre-v2 bare input word
+            "  in=0x00000005 c=1000 p=7 s=1",  # Phase 9.6: c= p= s=
         ],
     )
     def test_event_line_rejects(self, line):
@@ -503,36 +664,169 @@ class TestTimestamp:
 
 
 class TestSync:
-    def test_count(self):
-        assert protocol.parse_sync_count("clocks=1000000") == 1000000
-        assert protocol.parse_sync_count("clocks=18446744073709551615") == 2**64 - 1
+    SYNC = (
+        "state=locked gen=3 freq_ppm=+100.0101 residual_tick=-2 holdover_ms=0 "
+        "period_tick=150000 seen_tick=149985 start=idle"
+    )
+
+    def test_master_and_period_commands(self):
+        assert protocol.sync_master_command() == "sync master"
+        assert protocol.sync_master_command(150_000) == "sync master 150000"
+        assert protocol.sync_period_command() == "sync period"
+        assert protocol.sync_period_command(2**32 - 1) == "sync period 4294967295"
+        for bad in (-1, 2**32):
+            with pytest.raises(InvalidArgumentError):
+                protocol.sync_master_command(bad)
+            with pytest.raises(InvalidArgumentError):
+                protocol.sync_period_command(bad)
+        assert protocol.parse_sync_period("period_tick=150000") == 150_000
 
     @pytest.mark.parametrize(
         "data",
+        ["", "period_tick=", "period_tick=-1", "period=1", "period_tick=4294967296"],
+    )
+    def test_sync_period_rejects(self, data):
+        with pytest.raises(ParseError):
+            protocol.parse_sync_period(data)
+
+    def test_start_at_command_forms(self):
+        once, loop = PatternMode.ONCE, PatternMode.LOOP
+        assert (
+            protocol.sync_start_at_command(9_000_000, once) == "sync start_at 9000000"
+        )
+        # The repeat of `once` is not sent.
+        assert protocol.sync_start_at_command(1, once, 7) == "sync start_at 1"
+        assert (
+            protocol.sync_start_at_command(2**64 - 1, loop, 2)
+            == "sync start_at 18446744073709551615 loop 2"
+        )
+        assert (
+            protocol.sync_start_at_command(9, loop, 65535)
+            == "sync start_at 9 loop 65535"
+        )
+        for bad in (
+            lambda: protocol.sync_start_at_command(9, loop, 0),
+            lambda: protocol.sync_start_at_command(9, loop, 65536),
+            lambda: protocol.sync_start_at_command(-1, once),
+            lambda: protocol.sync_start_at_command(2**64, once),
+        ):
+            with pytest.raises(InvalidArgumentError):
+                bad()
+
+    def test_status_every_field(self):
+        st = protocol.parse_sync_status(self.SYNC)
+        assert st.state is SyncServo.LOCKED
+        assert st.generation == 3
+        assert abs(st.freq_ppm - 100.0101) < 1e-9
+        assert st.residual_tick == -2
+        assert st.holdover_ms == 0
+        assert (st.period_tick, st.seen_tick) == (150_000, 149_985)
+        assert st.start is SyncStart.IDLE and st.start_reason is None
+
+    def test_status_states_and_starts(self):
+        for name, state in (
+            ("unsynced", SyncServo.UNSYNCED),
+            ("acquiring", SyncServo.ACQUIRING),
+            ("locked", SyncServo.LOCKED),
+            ("holdover", SyncServo.HOLDOVER),
+        ):
+            assert (
+                protocol.parse_sync_status(self.SYNC.replace("locked", name)).state
+                is state
+            )
+        for name, start in (
+            ("idle", SyncStart.IDLE),
+            ("scheduled", SyncStart.SCHEDULED),
+            ("armed", SyncStart.ARMED),
+            ("started", SyncStart.STARTED),
+        ):
+            st = protocol.parse_sync_status(
+                self.SYNC.replace("start=idle", f"start={name}")
+            )
+            assert st.start is start and st.start_reason is None
+
+    def test_a_dropped_start_names_its_reason(self):
+        for reason in StartDropReason:
+            line = self.SYNC.replace(
+                "start=idle", f"start=dropped start_reason={reason.value}"
+            )
+            st = protocol.parse_sync_status(line)
+            assert st.start is SyncStart.DROPPED and st.start_reason is reason
+
+    @pytest.mark.parametrize(
+        "bad",
         [
-            "",
-            "count=5",
-            "clocks=",
-            "clocks=-1",
-            "clocks=18446744073709551616",
-            "clocks=1 x=2",
+            # A dropped start without a reason, a reason without a drop, an
+            # unknown reason and an unknown start.
+            SYNC.replace("start=idle", "start=dropped"),
+            SYNC.replace("start=idle", "start=started start_reason=past"),
+            SYNC.replace("start=idle", "start=dropped start_reason=cosmic"),
+            SYNC.replace("start=idle", "start=maybe"),
+            SYNC.replace("locked", "Locked"),
+            SYNC.replace("state=locked ", ""),
+            SYNC + " extra=1",
+            SYNC.replace("gen=3", "gen=256"),
+            SYNC.replace("freq_ppm=+100.0101", "freq_ppm=100"),
+            SYNC.replace("freq_ppm=+100.0101", "freq_ppm=+.5"),
+            SYNC.replace("freq_ppm=+100.0101", "freq_ppm=1e3"),
+            SYNC.replace("residual_tick=-2", "residual_tick=2147483648"),
+            SYNC.replace("residual_tick=-2", "residual_tick=-2147483649"),
+            SYNC.replace("residual_tick=-2", "residual_tick=x"),
+            SYNC.replace("holdover_ms=0", "holdover_ms=-1"),
+            SYNC.replace("period_tick=150000", "period_tick=4294967296"),
+            # The v2 `sync count` reply is the old wire.
+            "clocks=1000000",
         ],
     )
-    def test_count_rejects(self, data):
+    def test_status_rejects(self, bad):
         with pytest.raises(ParseError):
-            protocol.parse_sync_count(data)
+            protocol.parse_sync_status(bad)
+
+    def test_status_number_forms(self):
+        st = protocol.parse_sync_status(
+            self.SYNC.replace("freq_ppm=+100.0101", "freq_ppm=-99.9899").replace(
+                "residual_tick=-2", "residual_tick=+0"
+            )
+        )
+        assert abs(st.freq_ppm + 99.9899) < 1e-9 and st.residual_tick == 0
+        assert (
+            abs(
+                protocol.parse_sync_status(
+                    self.SYNC.replace("+100.0101", "0.4658")
+                ).freq_ppm
+                - 0.4658
+            )
+            < 1e-9
+        )
+        st = protocol.parse_sync_status(
+            self.SYNC.replace("residual_tick=-2", "residual_tick=-2147483648")
+        )
+        assert st.residual_tick == -(2**31)
+
+    def test_sync_count_is_gone(self):
+        assert not hasattr(protocol, "parse_sync_count")
 
 
 # --- push events ---
 
 
 class TestPushEvents:
-    def test_input(self):
-        assert protocol.parse_push_event("INPUT in=0x00000001 t=5") == InputChangeEvent(
-            inputs=1, t_us=5
-        )
-        big = protocol.parse_push_event("INPUT in=0x0c7fffff t=18446744073709551615")
-        assert big.t_us == 2**64 - 1
+    def test_ts_block(self):
+        # xfer-events.txt one_event_rise: time0=1000, dt=500, pin 0 rises.
+        ev = protocol.parse_push_event("TS EAEAAQAA6AcAAPQDAQ==")
+        assert isinstance(ev, EventBlock)
+        assert (ev.seq, ev.kind) == (1, TimeKind.LOCAL)
+        assert [(e.ticks, e.inputs) for e in ev.events] == [(1500, 1)]
+
+    def test_input_events_of_the_old_wire_are_unknown(self):
+        with pytest.raises(protocol.UnknownEventError):
+            protocol.parse_push_event("INPUT in=0x00000001 t=5")
+
+    def test_a_ts_block_of_another_version_is_not_delivered(self):
+        # Version 2 samples belong to the instance API (the next task).
+        text = base64.b64encode(bytes([0x20, 0, 0, 0, 0, 0, 0, 0, 0])).decode()
+        with pytest.raises(protocol.UnknownEventError):
+            protocol.parse_push_event(f"TS {text}")
 
     def test_pattern_done_and_timeout(self):
         assert protocol.parse_push_event("PATTERN_DONE loops=3") == PatternDoneEvent(
@@ -545,12 +839,11 @@ class TestPushEvents:
     @pytest.mark.parametrize(
         "payload",
         [
-            "INPUT",
-            "INPUT in=0x1",
-            "INPUT t=5",
-            "INPUT garbage",
-            "INPUT 0x00000001 t=5",  # v1 bare input word
-            "INPUT in=0x1 t=x",
+            "TS",
+            "TS ",
+            "TS garbage!",
+            "TS EAEAAQAA6AcAAPQD",  # cut inside the event
+            "TS EAEAAQAA6AcAAPQDAQ",  # padding missing
             "PATTERN_DONE",
             "PATTERN_DONE loops=x",
             "PATTERN_DONE loops=65536",

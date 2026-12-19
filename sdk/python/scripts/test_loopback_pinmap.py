@@ -236,7 +236,7 @@ def run_ts_cross_test(
         time.sleep(0.02)
 
     time.sleep(0.2)
-    ts = dev2.ts_get(85)
+    ts = dev2.ts_get(63)
     dev2.ts_disarm()
 
     count = len(ts.events)
@@ -245,7 +245,7 @@ def run_ts_cross_test(
     if verbose:
         print(f"  TS cross test: {count} events")
         for i, e in enumerate(ts.events[:5]):
-            print(f"    [{i}] inputs=0x{e.inputs:08x} c={e.raw_count} p={e.raw_phase}")
+            print(f"    [{i}] inputs=0x{e.inputs:08x} t={e.ticks} k={e.kind.name}")
     return ok, msg
 
 
@@ -268,7 +268,7 @@ def run_ts_self_test(
         time.sleep(0.02)
 
     time.sleep(0.2)
-    ts = dev1.ts_get(85)
+    ts = dev1.ts_get(63)
     dev1.ts_disarm()
 
     count = len(ts.events)
@@ -277,7 +277,7 @@ def run_ts_self_test(
     if verbose:
         print(f"  TS self test: {count} events")
         for i, e in enumerate(ts.events[:5]):
-            print(f"    [{i}] inputs=0x{e.inputs:08x} c={e.raw_count} p={e.raw_phase}")
+            print(f"    [{i}] inputs=0x{e.inputs:08x} t={e.ticks} k={e.kind.name}")
     return ok, msg
 
 
@@ -300,7 +300,7 @@ def run_ts_scattered_test(
         time.sleep(0.02)
 
     time.sleep(0.2)
-    ts = dev1.ts_get(85)
+    ts = dev1.ts_get(63)
     dev1.ts_disarm()
 
     count = len(ts.events)
