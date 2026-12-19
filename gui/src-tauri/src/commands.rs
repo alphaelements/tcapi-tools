@@ -1152,7 +1152,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.events.len(), 200);
-        // 63 + 63 + 63 + 11: the last call comes back short, which ends the drain.
+        // Four calls of 63 bring 63 + 63 + 63 + 11 events: the fourth comes back
+        // short, which ends the drain before the remaining 512 - 252 are asked.
         assert_eq!(asked, vec![63, 63, 63, 63]);
     }
 

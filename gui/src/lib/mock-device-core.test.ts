@@ -159,6 +159,30 @@ describe("hooks and unsupported verbs", () => {
     expect(dev.execute("sync status")[0]).toContain("state=unsynced");
   });
 
+  it("locks on the 33rd pulse: the marker anchors and the firmware needs 32 updates after it", () => {
+    const dev = rig();
+    dev.execute("sync arm");
+    dev.syncTrain(150_000);
+    // Pulse n rises at n ms and is complete 20 ticks (40 for the marker) later: pulse 31 is the 32nd.
+    dev.advance(31_001_000);
+    expect(dev.execute("sync status")[0]).toContain("state=acquiring");
+    dev.advance(1_000_000);
+    expect(dev.execute("sync status")[0]).toContain("state=locked");
+  });
+
+  it("stays locked for 4 silent periods after the last pulse, then holds over", () => {
+    const dev = rig();
+    dev.execute("sync arm");
+    dev.syncTrain(150_000);
+    dev.advance(60_000_000);
+    // The pulse that would rise at the stop instant (60 ms) is not sent: the last one rose at 59 ms.
+    dev.stopSyncTrain();
+    dev.advance(2_500_000); // 3.5 periods of silence
+    expect(dev.execute("sync status")[0]).toContain("state=locked");
+    dev.advance(1_000_000); // 4.5 periods
+    expect(dev.execute("sync status")[0]).toContain("state=holdover");
+  });
+
   it("syncEdge() alone gives a slave no interval to estimate from", () => {
     const dev = rig();
     dev.syncEdge();
