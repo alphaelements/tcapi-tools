@@ -9,6 +9,7 @@
 //! an [`SdkError::Parse`], never a silently defaulted value.
 
 use crate::error::{Result, SdkError};
+use crate::stream::TsBlock;
 use crate::types::{
     check_dio_mask, Capabilities, EdgeMode, FailsafeCause, IoState, MapView, Pads, PatternMode,
     PatternState, PatternStatus, PatternStep, PinMap, PushEvent, ResetCause, ResetInfo,
@@ -101,7 +102,7 @@ pub(crate) fn parse_u32_hex_or_dec(s: &str) -> Result<u32> {
 
 /// The `key=value` fields of one response, checked against the exact key set
 /// the protocol documents for it.
-struct Fields<'a> {
+pub(crate) struct Fields<'a> {
     ctx: &'static str,
     data: &'a str,
     pairs: Vec<(&'a str, &'a str)>,
@@ -110,14 +111,25 @@ struct Fields<'a> {
 impl<'a> Fields<'a> {
     /// Split `data` into `key=value` tokens. Every key in `keys` must be
     /// present exactly once and no other key may appear (order is free).
-    fn parse(ctx: &'static str, data: &'a str, keys: &[&str]) -> Result<Self> {
+    pub(crate) fn parse(ctx: &'static str, data: &'a str, keys: &[&str]) -> Result<Self> {
+        Self::parse_with_optional(ctx, data, keys, &[])
+    }
+
+    /// Like [`Fields::parse`], and the keys in `optional` may also appear
+    /// (at most once). Read them with [`Fields::opt`].
+    pub(crate) fn parse_with_optional(
+        ctx: &'static str,
+        data: &'a str,
+        keys: &[&str],
+        optional: &[&str],
+    ) -> Result<Self> {
         let err = |msg: String| SdkError::Parse(format!("{msg} in {ctx}: {data}"));
-        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(keys.len());
+        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(keys.len() + optional.len());
         for token in data.split_whitespace() {
             let (key, value) = token
                 .split_once('=')
                 .ok_or_else(|| err(format!("token without '=' ({token})")))?;
-            if !keys.contains(&key) {
+            if !keys.contains(&key) && !optional.contains(&key) {
                 return Err(err(format!("unexpected key {key}=")));
             }
             if pairs.iter().any(|(k, _)| *k == key) {
@@ -131,7 +143,7 @@ impl<'a> Fields<'a> {
         Ok(Self { ctx, data, pairs })
     }
 
-    fn raw(&self, key: &str) -> Result<&'a str> {
+    pub(crate) fn raw(&self, key: &str) -> Result<&'a str> {
         self.pairs
             .iter()
             .find(|(k, _)| *k == key)
@@ -139,7 +151,12 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| self.invalid(key))
     }
 
-    fn invalid(&self, key: &str) -> SdkError {
+    /// The value of an optional key, `None` when it is absent.
+    pub(crate) fn opt(&self, key: &str) -> Option<&'a str> {
+        self.pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    pub(crate) fn invalid(&self, key: &str) -> SdkError {
         SdkError::Parse(format!(
             "invalid {key}= value in {}: {}",
             self.ctx, self.data
@@ -147,30 +164,75 @@ impl<'a> Fields<'a> {
     }
 
     /// Plain decimal integer.
-    fn dec<T: std::str::FromStr>(&self, key: &str) -> Result<T> {
-        let raw = self.raw(key)?;
+    pub(crate) fn dec<T: std::str::FromStr>(&self, key: &str) -> Result<T> {
+        self.dec_of(key, self.raw(key)?)
+    }
+
+    /// Plain decimal integer of the value `raw` read for `key`.
+    pub(crate) fn dec_of<T: std::str::FromStr>(&self, key: &str, raw: &str) -> Result<T> {
         if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
             return Err(self.invalid(key));
         }
         raw.parse().map_err(|_| self.invalid(key))
     }
 
+    /// Signed decimal integer (`-8`, `+3`, `5`).
+    pub(crate) fn signed(&self, key: &str) -> Result<i64> {
+        let raw = self.raw(key)?;
+        let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(self.invalid(key));
+        }
+        raw.parse().map_err(|_| self.invalid(key))
+    }
+
+    /// A decimal number with an optional fraction (`1500`, `1500.0`,
+    /// `-38461.54`); no exponent, no `inf`, no `nan`.
+    pub(crate) fn number(&self, key: &str) -> Result<f64> {
+        self.number_of(key, self.raw(key)?)
+    }
+
+    /// The decimal number in `raw`, read for `key`.
+    pub(crate) fn number_of(&self, key: &str, raw: &str) -> Result<f64> {
+        let body = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        let (int, frac) = body.split_once('.').unwrap_or((body, "0"));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(int) || !digits(frac) {
+            return Err(self.invalid(key));
+        }
+        raw.parse().map_err(|_| self.invalid(key))
+    }
+
     /// Mask or bit value: `0x` hex (canonical) or decimal.
-    fn mask(&self, key: &str) -> Result<u32> {
+    pub(crate) fn mask(&self, key: &str) -> Result<u32> {
         parse_u32_hex_or_dec(self.raw(key)?).map_err(|_| self.invalid(key))
     }
 
-    fn u8_mask(&self, key: &str) -> Result<u8> {
+    pub(crate) fn u8_mask(&self, key: &str) -> Result<u8> {
         u8::try_from(self.mask(key)?).map_err(|_| self.invalid(key))
     }
 
     /// `0` or `1`.
-    fn flag(&self, key: &str) -> Result<bool> {
+    pub(crate) fn flag(&self, key: &str) -> Result<bool> {
         match self.raw(key)? {
             "0" => Ok(false),
             "1" => Ok(true),
             _ => Err(self.invalid(key)),
         }
+    }
+
+    /// `true` or `false`.
+    pub(crate) fn boolean(&self, key: &str) -> Result<bool> {
+        match self.raw(key)? {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(self.invalid(key)),
+        }
+    }
+
+    /// Hex digits, an even number of them (`data=aabbcc`), as bytes.
+    pub(crate) fn hex_bytes(&self, key: &str) -> Result<Vec<u8>> {
+        hex::decode(self.raw(key)?).map_err(|_| self.invalid(key))
     }
 }
 
@@ -696,16 +758,33 @@ pub fn parse_push_event(payload: &str) -> Result<PushEvent> {
     let (kind, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
 
     match kind {
-        // Only version 1 (input event) blocks are decoded here; blocks of
-        // another version (version 2: shift samples of function instances)
-        // are valid traffic surfaced as `Unknown`. The transport drops them
-        // silently until `p4-sdk-instance-api` decodes them.
+        // The block version tells the kind: 1 input events, 2 shift register
+        // samples. A version this SDK does not know is surfaced as `Unknown`.
         "TS" => match crate::stream::decode_ts_payload(rest)? {
-            Some(block) => Ok(PushEvent::Events(block)),
-            None => Ok(PushEvent::Unknown {
+            TsBlock::Events(block) => Ok(PushEvent::Events(block)),
+            TsBlock::Shift(block) => Ok(PushEvent::ShiftSamples(block)),
+            TsBlock::Other { .. } => Ok(PushEvent::Unknown {
                 raw: trimmed.to_string(),
             }),
         },
+        "BD" => Ok(PushEvent::BurstData(crate::bus::decode_burst_payload(
+            rest,
+        )?)),
+        "SEQ_DONE" => Ok(PushEvent::SeqDone(crate::bus::parse_seq_done(rest)?)),
+        "BURST_DONE" => Ok(PushEvent::BurstDone(crate::bus::parse_burst_done(rest)?)),
+        "UART_RX" => Ok(PushEvent::UartRx(crate::bus::parse_uart_rx(rest)?)),
+        "UART_TX_DONE" => Ok(PushEvent::UartTxDone {
+            function: crate::bus::parse_uart_tx_done(rest)?,
+        }),
+        "SHIFT_CHANGE" => Ok(PushEvent::ShiftChange(crate::instance::parse_shift_change(
+            rest,
+        )?)),
+        "CLK_DONE" => Ok(PushEvent::ClkDone {
+            function: crate::instance::parse_fn_only_event("CLK_DONE event", rest)?,
+        }),
+        "SERVO_DONE" => Ok(PushEvent::ServoDone {
+            function: crate::instance::parse_fn_only_event("SERVO_DONE event", rest)?,
+        }),
         "PATTERN_DONE" => Ok(PushEvent::PatternDone {
             loops: Fields::parse("PATTERN_DONE event", rest, &["loops"])?.dec("loops")?,
         }),
@@ -776,7 +855,10 @@ mod tests {
 
     #[test]
     fn ok_data_maps_err_codes() {
-        assert_matches!(Response::Err("BUSY".into()).ok_data(), Err(SdkError::Busy));
+        assert_matches!(
+            Response::Err("BUSY".into()).ok_data(),
+            Err(SdkError::Busy { .. })
+        );
         assert_matches!(
             Response::Err("WHAT".into()).ok_data(),
             Err(SdkError::UnknownDevice(_))
@@ -822,12 +904,32 @@ mod tests {
     }
 
     #[test]
-    fn version_2_blocks_are_unknown_not_an_error() {
-        // A shift-sample block (version 2) is valid traffic this decoder
-        // does not read.
-        assert_matches!(
-            parse_push_event("TS IAAAAAA=").unwrap(),
-            PushEvent::Unknown { raw } if raw == "TS IAAAAAA="
+    fn version_2_blocks_are_shift_samples() {
+        // pfn-shift.txt `shift_samples_ride_the_event_stream`: four samples
+        // of `keyp`, 16 bits, every 150000 ticks.
+        let ev =
+            parse_push_event("TS IAAABGtleXAQAAQAAPCTCQCrzQHwkwmrzQHwkwmrzQHwkwmrzQ==").unwrap();
+        let PushEvent::ShiftSamples(block) = ev else {
+            panic!("not shift samples: {ev:?}");
+        };
+        assert_eq!(
+            (block.seq, block.function.as_str(), block.bits),
+            (0, "keyp", 16)
+        );
+        assert_eq!((block.lost, block.kind), (0, Some(TimeKind::Local)));
+        let got: Vec<(u64, u64, Vec<u8>)> = block
+            .samples
+            .iter()
+            .map(|s| (s.period, s.ticks, s.value.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, 150_000, vec![0xab, 0xcd]),
+                (1, 300_000, vec![0xab, 0xcd]),
+                (2, 450_000, vec![0xab, 0xcd]),
+                (3, 600_000, vec![0xab, 0xcd]),
+            ]
         );
     }
 
@@ -1659,8 +1761,8 @@ mod tests {
     }
 
     #[test]
-    fn push_ts_block_of_another_version_is_unknown_not_an_error() {
-        let ev = parse_push_event("TS IAAAAAAAAAAA").unwrap();
+    fn push_ts_block_of_an_unknown_version_is_unknown_not_an_error() {
+        let ev = parse_push_event("TS MAAAAAA=").unwrap();
         assert_matches!(ev, PushEvent::Unknown { ref raw } if raw.starts_with("TS "));
     }
 

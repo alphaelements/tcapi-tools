@@ -74,6 +74,24 @@ pub fn route(event: &PushEvent) -> (&'static str, Value) {
             ("tcapi://pattern-timeout", json!({ "loops": loops }))
         }
         PushEvent::Failsafe { cause } => ("tcapi://failsafe", json!({ "cause": cause.as_str() })),
+        // Events of function instances (shift samples, sequences, bursts,
+        // UART, clock and servo notices). The GUI has no screen for them
+        // yet; they go to the webview in the SDK's own tagged JSON form, so
+        // none is dropped on the way.
+        other @ (PushEvent::ShiftSamples(_)
+        | PushEvent::ShiftChange(_)
+        | PushEvent::ClkDone { .. }
+        | PushEvent::ServoDone { .. }
+        | PushEvent::SeqDone(_)
+        | PushEvent::UartRx(_)
+        | PushEvent::UartTxDone { .. }
+        | PushEvent::BurstData(_)
+        | PushEvent::BurstDone(_)) => (
+            "tcapi://function-event",
+            // The event types serialize to plain JSON objects; a serializer
+            // failure cannot happen, and `null` would show as such.
+            serde_json::to_value(other).unwrap_or(Value::Null),
+        ),
         PushEvent::Unknown { raw } => ("tcapi://unknown-event", json!({ "raw": raw })),
     }
 }
@@ -247,6 +265,23 @@ mod tests {
         });
         assert_eq!(name, "tcapi://unknown-event");
         assert_eq!(payload["raw"], "WEIRD 1");
+    }
+
+    #[test]
+    fn function_events_route_in_the_sdks_tagged_form() {
+        let (name, payload) = route(&PushEvent::ClkDone {
+            function: "cnt0".to_string(),
+        });
+        assert_eq!(name, "tcapi://function-event");
+        assert_eq!(payload["type"], "clk_done");
+        assert_eq!(payload["function"], "cnt0");
+        let (name, payload) = route(&PushEvent::SeqDone(tcapi_sdk::SeqDone {
+            function: "i0".to_string(),
+            state: tcapi_sdk::JobState::Aborted,
+        }));
+        assert_eq!(name, "tcapi://function-event");
+        assert_eq!(payload["type"], "seq_done");
+        assert_eq!(payload["state"], "aborted");
     }
 
     // --- heartbeat monitor ---

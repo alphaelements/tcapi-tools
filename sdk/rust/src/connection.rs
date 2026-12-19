@@ -21,7 +21,7 @@ use crate::types::{
 /// eager shutdown. Closing or dropping never sends a command and never
 /// changes the outputs (protocol-reference.md section 2).
 pub struct Connection {
-    transport: SharedTransport,
+    pub(crate) transport: SharedTransport,
     port_path: String,
     firmware: String,
 }
@@ -167,27 +167,32 @@ impl Connection {
         protocol::parse_map(&data)
     }
 
-    /// Replace the map with `map`: `map stage` (count line, then the rows),
-    /// then `map commit`. Validated (R-M1) before anything is sent.
+    /// Replace the map with the digital I/O map `map`: `map stage` (count
+    /// line, then the rows), then `map commit`. Validated (R-M1) before
+    /// anything is sent.
     ///
-    /// The draft states only the digital I/O pins, so a successful commit
-    /// leaves no function instances; the device refuses with `ERR BUSY
-    /// fn=<id>` while one runs. `map commit` also resets the pattern engine
-    /// and disarms the timestamp engine.
+    /// **This is a full replacement and DIO only.** The draft states only the
+    /// `[pins]` part, so a successful commit leaves no function instances: it
+    /// removes every instance the device runs (their pins return to digital
+    /// input) unless one is running, which the device refuses with
+    /// `ERR BUSY fn=<id>`. To keep or change instances, build the whole draft
+    /// and use [`Connection::map_stage`] + [`Connection::map_check`] +
+    /// [`Connection::map_commit`]. `map commit` also resets the pattern engine
+    /// and disarms the timestamp engine. The method is kept for DIO-only
+    /// devices and callers; it exists for the DIO unit only (the function
+    /// instances belong to the draft API).
     ///
     /// # Errors / side effects
     ///
     /// Not atomic on the wire: if a `map stage` line is refused, the error is
     /// returned at once and nothing is sent to undo the rows already staged
     /// (the SDK does not invent wire semantics for that); the live map is
-    /// unchanged until `map commit` succeeds. Because only the `[pins]` part
-    /// is staged, a successful commit deletes every function instance.
+    /// unchanged until `map commit` succeeds.
     pub fn map_set(&mut self, map: &PinMap) -> Result<()> {
         for line in map.to_stage_commands()? {
             self.transport.command(&line)?;
         }
-        let (data, _changes) = self.transport.command_counted("map commit")?;
-        protocol::parse_count_field(&data)?;
+        self.map_commit(false)?;
         Ok(())
     }
 
@@ -1342,7 +1347,7 @@ mod tests {
             });
             assert_matches!(
                 c.apply_safety(&full_cfg()),
-                Err(SdkError::BadParam),
+                Err(SdkError::BadParam { .. }),
                 "{fail_on}"
             );
             let mut want = vec!["version"];

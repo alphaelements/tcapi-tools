@@ -435,7 +435,7 @@ fn failed_subscribe_on_registers_no_subscriber() {
         }
         basic_device(c)
     });
-    assert_matches!(t.subscribe_events(), Err(SdkError::Busy));
+    assert_matches!(t.subscribe_events(), Err(SdkError::Busy { .. }));
     assert_eq!(t.live_subscribers(), 0);
     // The device is still considered off: a retry sends `subscribe on` again.
     let _rx = t.subscribe_events().unwrap();
@@ -900,19 +900,91 @@ fn an_unconfirmed_subscribe_off_resyncs_the_monitor_instead_of_expecting_seq_0()
 }
 
 #[test]
-fn version_2_blocks_are_dropped_silently_without_a_loss_or_a_gap() {
+fn shift_blocks_are_delivered_with_a_numbering_of_their_own() {
+    // Version 2 blocks (shift samples) neither disturb the numbering of the
+    // input event blocks nor are judged by it; a gap in their own numbers is
+    // a loss.
     let (mut t, dev) = transport_with(basic_device);
     let rx = t.subscribe_events().unwrap();
     dev.inject(&format!("! TS {TS_SEQ0}"));
-    dev.inject("! TS IAAAAAA="); // version 2
+    dev.inject("! TS IAAABGtleXAQAAAA"); // shift seq 0
     dev.inject(&format!("! TS {TS_SEQ1}"));
+    dev.inject("! TS IAMABGtleXAQAAAA"); // shift seq 3: 1 and 2 are missing
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         PushEvent::Events(block(0, 750, 1))
     );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ShiftSamples(b) if b.seq == 0 && b.function == "keyp"
+    );
     assert_eq!(
         rx.recv_timeout(WAIT).unwrap(),
         PushEvent::Events(block(1, 1500, 1))
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::SeqGap {
+            expected: 1,
+            got: 3,
+            missing: 2
+        })
+    );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ShiftSamples(b) if b.seq == 3
+    );
+}
+
+#[test]
+fn a_corrupt_shift_block_is_a_loss_and_leaves_the_event_numbering_alone() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    dev.inject("! TS IAEABGtleXAQAA=="); // shift block cut short, seq 1
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    dev.inject("! TS IAIABGtleXAQAAAA"); // shift seq 2 follows the damaged 1
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::Events(_));
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { .. })
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(1, 1500, 1))
+    );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ShiftSamples(b) if b.seq == 2
+    );
+}
+
+#[test]
+fn the_new_instance_events_are_delivered_and_malformed_ones_are_losses() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject("! SEQ_DONE fn=i0 state=done");
+    dev.inject("! UART_RX fn=u0 len=1 data=41 lost=0 framing=0");
+    dev.inject("! BURST_DONE fn=s0 state=done dir=rx bytes=8 lost=0 blocks=1 stalls=0");
+    dev.inject("! SEQ_DONE fn=i0 state=sleeping"); // malformed: never silent
+    dev.inject("! BD !!!!"); // malformed: never silent
+    dev.inject("! CLK_DONE fn=cnt0");
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::SeqDone(_));
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::UartRx(_));
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::BurstDone(_));
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { reason }) if reason.contains("SEQ_DONE")
+    );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { reason }) if reason.contains("BD")
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ClkDone {
+            function: "cnt0".into()
+        }
     );
 }
 

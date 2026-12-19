@@ -40,9 +40,11 @@
 //!   full (reported ahead of the next push that fits).
 //! - **Unknown events (R-E2).** An unknown or malformed push line is logged
 //!   to stderr and dropped; it is never delivered and never queued as a
-//!   response. Exceptions: a version-2 (shift sample) `! TS` block is valid
-//!   traffic and dropped silently until `p4-sdk-instance-api` decodes it; a
-//!   malformed `! FAILSAFE` is delivered as a [`StreamLoss::Corrupt`] notice.
+//!   response. Exceptions: a malformed `! FAILSAFE`, `! BD`, `! BURST_DONE`,
+//!   `! SEQ_DONE`, `! SHIFT_CHANGE` or `! UART_RX` is delivered as a
+//!   [`StreamLoss::Corrupt`] notice, as is a `! TS` line that does not decode.
+//!   Both `! TS` block versions are decoded (version 1: input events,
+//!   version 2: shift register samples, each with its own block numbering).
 //! - **Line length.** The reader keeps at most [`MAX_LINE_BYTES`] of a line
 //!   (the longest legal one is 519 bytes). A longer line is discarded up to
 //!   its next newline and reported once as [`StreamLoss::Corrupt`].
@@ -397,7 +399,7 @@ impl Transport {
                 // A device error is a definite answer; silence is not.
                 self.subscribe_unconfirmed = !matches!(
                     e,
-                    SdkError::Busy | SdkError::BadCommand | SdkError::BadParam
+                    SdkError::Busy { .. } | SdkError::BadCommand | SdkError::BadParam { .. }
                 );
                 return Err(e);
             }
@@ -476,9 +478,9 @@ impl Transport {
         self.write_line(cmd)?;
         let first = self.recv_line()?;
         let count = match protocol::parse_response(&first) {
-            Ok(Response::Ok(data)) => self.header_count(&data)?,
+            Ok(Response::Ok(data)) => self.header_count(cmd, &data)?,
             // `ERR NAME count=N` is followed by N continuation lines too.
-            Ok(Response::Err(code)) => self.header_count(&code)?,
+            Ok(Response::Err(code)) => self.header_count(cmd, &code)?,
             Ok(Response::Push(_)) => {
                 // The reader routes push lines to the event path, so this
                 // cannot happen; treat it as stream corruption regardless.
@@ -499,10 +501,12 @@ impl Transport {
         Ok(lines)
     }
 
-    /// Number of continuation lines announced by an `OK` / `ERR` header (0 when
-    /// it has no `count=`). A corrupt or absurd count desynchronises.
-    fn header_count(&mut self, data: &str) -> Result<usize> {
-        if !data.split_whitespace().any(|t| t.starts_with("count=")) {
+    /// Number of continuation lines announced by an `OK` / `ERR` header of the
+    /// answer to `cmd` (0 when it has no `count=`, and for the one command
+    /// whose `count=` counts something else). A corrupt or absurd count
+    /// desynchronises.
+    fn header_count(&mut self, cmd: &str, data: &str) -> Result<usize> {
+        if !data.split_whitespace().any(|t| t.starts_with("count=")) || count_is_not_lines(cmd) {
             return Ok(0);
         }
         let count = protocol::parse_count_field(data).map_err(|e| self.desynchronised(e))?;
@@ -604,6 +608,17 @@ impl Transport {
             Err(RecvTimeoutError::Disconnected) => Err(SdkError::Disconnected),
         }
     }
+}
+
+/// `true` for the command whose `count=` is not the number of continuation
+/// lines: `i2c scan` answers `OK count=<n> addrs=<hex>,...` in one line, `n`
+/// being the number of addresses that acknowledged.
+fn count_is_not_lines(cmd: &str) -> bool {
+    let mut words = cmd.split_whitespace();
+    matches!(
+        (words.next(), words.next()),
+        (Some(a), Some(b)) if a.eq_ignore_ascii_case("i2c") && b.eq_ignore_ascii_case("scan")
+    )
 }
 
 /// A [`Transport`] that can be used from several threads, one command
@@ -782,18 +797,27 @@ fn reader_loop(
     // resp_tx drops here; pending recv calls observe Disconnected.
 }
 
+/// Push events whose loss must not pass unseen: a malformed one is delivered
+/// as a [`StreamLoss::Corrupt`] notice and not just logged (a failsafe trip,
+/// the data of a burst, the end of a sequence or burst, received bytes).
+const NEVER_SILENT_EVENTS: [&str; 6] = [
+    "FAILSAFE",
+    "BD",
+    "BURST_DONE",
+    "SEQ_DONE",
+    "SHIFT_CHANGE",
+    "UART_RX",
+];
+
 /// Decode one push line and fan the result out to every live subscriber,
 /// pruning the ones whose receiver is gone. Unknown and malformed events are
 /// logged and dropped (R-E2): they are neither delivered nor treated as
-/// responses; a `! TS` line that does not decode is the exception, it is a
-/// loss and is delivered as one.
+/// responses; a `! TS` line that does not decode and a malformed event of
+/// [`NEVER_SILENT_EVENTS`] are the exceptions, they are losses and are
+/// delivered as one.
 fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str, payload: &str) {
     let mut events: Vec<PushEvent> = Vec::with_capacity(2);
     match protocol::parse_push_event(payload) {
-        // A version-2 (shift sample) `! TS` block is valid traffic that
-        // `p4-sdk-instance-api` will decode; until then it is dropped without
-        // noise and without a loss monitor (it has its own numbering).
-        Ok(PushEvent::Unknown { raw }) if is_ts_push(&raw) => return,
         Ok(PushEvent::Unknown { .. }) => {
             eprintln!("tcapi-sdk: error: dropping unknown event: {line}");
             return;
@@ -803,13 +827,21 @@ fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str
             events.extend(loss.map(PushEvent::Loss));
             events.push(PushEvent::Events(block));
         }
+        Ok(PushEvent::ShiftSamples(block)) => {
+            let loss = monitor
+                .lock()
+                .expect("monitor poisoned")
+                .observe_shift(&block);
+            events.extend(loss.map(PushEvent::Loss));
+            events.push(PushEvent::ShiftSamples(block));
+        }
         Ok(event) => events.push(event),
         Err(err) => {
             let trimmed = payload.trim();
-            if trimmed == "FAILSAFE" || trimmed.starts_with("FAILSAFE ") {
-                // A failsafe trip that cannot be read must not vanish.
+            let name = trimmed.split(' ').next().unwrap_or_default();
+            if NEVER_SILENT_EVENTS.contains(&name) {
                 events.push(PushEvent::Loss(StreamLoss::Corrupt {
-                    reason: format!("malformed FAILSAFE event ({err}): {line}"),
+                    reason: format!("malformed {name} event ({err}): {line}"),
                 }));
                 deliver(subscribers, &events);
                 return;
@@ -829,12 +861,6 @@ fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str
         }
     }
     deliver(subscribers, &events);
-}
-
-/// `true` for the payload of a `! TS` line.
-fn is_ts_push(payload: &str) -> bool {
-    let payload = payload.trim();
-    payload == "TS" || payload.starts_with("TS ")
 }
 
 /// Fan `events` out to every live subscriber, pruning the gone ones.

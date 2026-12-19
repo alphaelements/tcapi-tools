@@ -556,9 +556,12 @@ fn map_set_refused_while_a_pattern_is_running() {
             conn.pattern_run_loop(1000).unwrap();
             assert!(matches!(
                 conn.map_set(&map_full()).unwrap_err(),
-                SdkError::Busy
+                SdkError::Busy { .. }
             ));
-            assert!(matches!(conn.map_default().unwrap_err(), SdkError::Busy));
+            assert!(matches!(
+                conn.map_default().unwrap_err(),
+                SdkError::Busy { .. }
+            ));
             // `map get` is still served while the pattern runs.
             assert_eq!(conn.map_get().unwrap().pins, map_out2());
             // After `pattern stop` the map can be replaced again.
@@ -679,7 +682,7 @@ fn pattern_reset_clears_the_loaded_steps() {
         // Nothing loaded: running is refused as BAD_PARAM.
         assert!(matches!(
             conn.pattern_run_once().unwrap_err(),
-            SdkError::BadParam
+            SdkError::BadParam { .. }
         ));
     });
 }
@@ -845,7 +848,7 @@ fn ts_arm_twice_is_busy() {
             conn.ts_arm(0x1, EdgeMode::Rising).unwrap();
             assert!(matches!(
                 conn.ts_arm(0x2, EdgeMode::Falling).unwrap_err(),
-                SdkError::Busy
+                SdkError::Busy { .. }
             ));
             let result = conn.ts_get(10).unwrap();
             assert_eq!(result.events.len(), 1);
@@ -958,7 +961,7 @@ fn sync_period_reads_and_sets_with_the_state_rules() {
             // The range is the device's: it answers, the SDK does not guess.
             assert!(matches!(
                 conn.sync_set_period(999).unwrap_err(),
-                SdkError::BadParam
+                SdkError::BadParam { .. }
             ));
         },
     );
@@ -1128,10 +1131,13 @@ fn commands_are_answered_while_the_stream_runs() {
             let _events = conn.subscribe_events().unwrap();
             assert!(matches!(
                 conn.ts_arm(0x1, EdgeMode::Both).unwrap_err(),
-                SdkError::Busy
+                SdkError::Busy { .. }
             ));
-            assert!(matches!(conn.ts_disarm().unwrap_err(), SdkError::Busy));
-            assert!(matches!(conn.ts_get(5).unwrap_err(), SdkError::Busy));
+            assert!(matches!(
+                conn.ts_disarm().unwrap_err(),
+                SdkError::Busy { .. }
+            ));
+            assert!(matches!(conn.ts_get(5).unwrap_err(), SdkError::Busy { .. }));
             let status = conn.ts_status().unwrap();
             assert!(status.armed);
             assert_eq!((status.pending, status.maxused), (0, 0));
@@ -1148,7 +1154,7 @@ fn a_subscribe_refused_while_ts_is_armed_leaves_no_subscriber() {
             conn.ts_arm(0x1, EdgeMode::Both).unwrap();
             assert!(matches!(
                 conn.subscribe_events().unwrap_err(),
-                SdkError::Busy
+                SdkError::Busy { .. }
             ));
             conn.ts_disarm().unwrap();
             let _events = conn.subscribe_events().unwrap();
@@ -1398,17 +1404,20 @@ fn busy_errors_are_typed() {
             conn.pattern_run_loop(5).unwrap();
             assert!(matches!(
                 conn.pattern_add(&[step(0x1, 5)]).unwrap_err(),
-                SdkError::Busy
+                SdkError::Busy { .. }
             ));
-            assert!(matches!(conn.map_default().unwrap_err(), SdkError::Busy));
+            assert!(matches!(
+                conn.map_default().unwrap_err(),
+                SdkError::Busy { .. }
+            ));
             assert!(matches!(
                 conn.pattern_run_once().unwrap_err(),
-                SdkError::Busy
+                SdkError::Busy { .. }
             ));
             conn.ts_arm(0x10, EdgeMode::Both).unwrap();
             assert!(matches!(
                 conn.ts_arm(0x10, EdgeMode::Both).unwrap_err(),
-                SdkError::Busy
+                SdkError::Busy { .. }
             ));
         },
     );

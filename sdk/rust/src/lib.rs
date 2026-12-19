@@ -4,6 +4,15 @@
 //! `ERR ...`, push lines `! ...`). Speaks protocol v2 only (`proto=2`); there is no
 //! compatibility with older firmware.
 //!
+//! Besides digital I/O, patterns, timestamps and sync, the connection drives
+//! the function instances of the unified pin map: the map draft sequence
+//! ([`Connection::map_stage`], [`Connection::map_check`],
+//! [`Connection::map_commit`]), the per-kind capabilities
+//! ([`Connection::caps_fn`]), PWM, servo, clock output and shift registers
+//! ([`instance`]), and the virtual SPI, I2C and UART buses with transactions,
+//! on-board sequences and bulk transfers ([`bus`]). Every `! ...` push the
+//! device sends is a typed [`PushEvent`].
+//!
 //! # Quick start
 //!
 //! ```no_run
@@ -17,11 +26,13 @@
 //! # Ok::<(), tcapi_sdk::SdkError>(())
 //! ```
 
+pub mod bus;
 pub mod config;
 pub mod connection;
 pub mod discovery;
 pub mod error;
 pub mod heartbeat;
+pub mod instance;
 pub mod protocol;
 pub mod stream;
 pub mod transport;
@@ -32,11 +43,25 @@ mod golden_api;
 #[cfg(test)]
 mod testutil;
 
+pub use bus::{
+    AbortCause, BurstBlock, BurstCaps, BurstDir, BurstDone, BurstRxStarted, BurstStat,
+    BurstTxStarted, BusFault, BusTarget, CsPolarity, I2cCaps, I2cCfg, I2cConfig, I2cScan, JobState,
+    SeqCaps, SeqDelay, SeqDone, SeqOp, SeqResult, SeqStarted, SeqStatus, SeqUntil, SpiBitOrder,
+    SpiCaps, SpiCfg, SpiConfig, UartCaps, UartCfg, UartConfig, UartRx, XferResult,
+};
 pub use connection::Connection;
 pub use discovery::{discover, discover_detailed, enumerate_ports, Discovery, ProbeFailure};
 pub use error::{ErrorDetail, NakAt, Result, SdkError, StuckLines};
 pub use heartbeat::{heartbeat_period, Heartbeat};
+pub use instance::{
+    map_stage_lines, ActiveLevel, ClkMode, ClkSet, ClkSetResult, ClkStart, ClockIdle, FnCaps,
+    FnCapsPage, FnChange, FnKind, FnSafety, FnTime, KindUsage, LatchMode, MapChange, PwmLevel,
+    PwmSet, PwmSetResult, RunState, SampleEdge, ServoSetResult, ServoSpeed, ServoTarget,
+    ShiftBitOrder, ShiftBlock, ShiftBlockSample, ShiftCfg, ShiftChange, ShiftConfig, ShiftRead,
+    ShiftSample, ShiftStart, ShiftValue,
+};
 pub use protocol::TS_GET_MAX;
+pub use stream::XferDiag;
 pub use transport::{EventReceiver, TrafficDirection, TrafficHook, EVENT_QUEUE_CAPACITY};
 pub use types::{
     ch_to_gp, check_dio_mask, gp_to_ch, hold_ticks_from_ns, pin_label, Capabilities, DeviceInfo,

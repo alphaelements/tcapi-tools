@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::bus::{BurstBlock, BurstDone, SeqDone, UartRx};
+use crate::instance::{ShiftBlock, ShiftChange};
+
 use crate::error::{Result, SdkError};
 use crate::protocol;
 
@@ -26,6 +29,37 @@ pub const PATTERN_TICK_NS: u32 = 200;
 /// `map stage row=<i> of=<n> data=` prefix a row stays far below the 256 byte
 /// line limit.
 const STAGE_ROW_DATA_BYTES: usize = 200;
+
+/// The `map stage` lines (`count=` line, then the rows) for the draft items.
+///
+/// Greedy rows: an item never straddles a row and a row's data stays within
+/// `STAGE_ROW_DATA_BYTES`, which is also what the firmware's own transcripts
+/// do (so the rows of the golden files are reproduced exactly). That leaves
+/// a wide margin to the line limit. An item longer than a row still gets a
+/// row of its own; the caller refuses such items first.
+pub(crate) fn stage_lines(items: &[String]) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for item in items {
+        match rows.last_mut() {
+            Some(row) if row.len() + 1 + item.len() <= STAGE_ROW_DATA_BYTES => {
+                row.push(';');
+                row.push_str(item);
+            }
+            _ => rows.push(item.clone()),
+        }
+    }
+    let n = rows.len();
+    let mut lines = vec![format!("map stage count={n}")];
+    lines.extend(
+        rows.iter()
+            .enumerate()
+            .map(|(i, data)| format!("map stage row={i} of={n} data={data}")),
+    );
+    lines
+}
+
+/// Most bytes of one draft item (`map stage` splits drafts at items).
+pub(crate) const STAGE_ITEM_MAX_BYTES: usize = STAGE_ROW_DATA_BYTES;
 
 /// First GP pin that is shifted past the unusable GP23-GP25 (ch23 -> GP26).
 const FIRST_RELOCATED_GP: u8 = 26;
@@ -506,28 +540,7 @@ impl PinMap {
             };
             items.push(format!("GP{gp}={attrs}"));
         }
-        // Greedy rows: an item never straddles a row and a row's data stays
-        // within `STAGE_ROW_DATA_BYTES`, which is also what the firmware's
-        // own transcripts do (so the rows of the golden files are
-        // reproduced exactly). That leaves a wide margin to the line limit.
-        let mut rows: Vec<String> = Vec::new();
-        for item in items {
-            match rows.last_mut() {
-                Some(row) if row.len() + 1 + item.len() <= STAGE_ROW_DATA_BYTES => {
-                    row.push(';');
-                    row.push_str(&item);
-                }
-                _ => rows.push(item),
-            }
-        }
-        let n = rows.len();
-        let mut lines = vec![format!("map stage count={n}")];
-        lines.extend(
-            rows.iter()
-                .enumerate()
-                .map(|(i, data)| format!("map stage row={i} of={n} data={data}")),
-        );
-        Ok(lines)
+        Ok(stage_lines(&items))
     }
 }
 
@@ -774,6 +787,31 @@ pub enum PushEvent {
     Failsafe {
         cause: FailsafeCause,
     },
+    /// `! TS <base64>` with a shift block (block version 2): periodic samples
+    /// of a `shift_in_per` instance while `subscribe on` is in effect.
+    ShiftSamples(ShiftBlock),
+    /// `! SHIFT_CHANGE`: a periodic shift register input changed.
+    ShiftChange(ShiftChange),
+    /// `! CLK_DONE fn=<id>`: a counted clock output sent its last pulse.
+    ClkDone {
+        function: String,
+    },
+    /// `! SERVO_DONE fn=<id>`: a speed-limited servo move reached its target.
+    ServoDone {
+        function: String,
+    },
+    /// `! SEQ_DONE`: an on-board bus sequence ended.
+    SeqDone(SeqDone),
+    /// `! UART_RX`: bytes (or a framing error) received by a UART instance.
+    UartRx(UartRx),
+    /// `! UART_TX_DONE fn=<id>`: the last stop bit of a `uart send` is out.
+    UartTxDone {
+        function: String,
+    },
+    /// `! BD <base64>`: one data block of a receive burst.
+    BurstData(BurstBlock),
+    /// `! BURST_DONE`: a burst ended.
+    BurstDone(BurstDone),
     Unknown {
         raw: String,
     },

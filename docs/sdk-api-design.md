@@ -579,18 +579,41 @@ no output pin configured is `NoResource`.
 
 ```rust
 impl Connection {
-    pub fn map_get(&mut self) -> Result<PinMap>
-    pub fn map_set(&mut self, map: &PinMap) -> Result<()>
+    pub fn map_get(&mut self) -> Result<MapView>          // DIO masks + fn_count
+    pub fn map_set(&mut self, map: &PinMap) -> Result<()> // DIO only, full replacement
     pub fn map_save(&mut self) -> Result<()>
     pub fn map_default(&mut self) -> Result<()>
+
+    // Draft sequence of the unified map (function instances)
+    pub fn map_stage(&mut self, draft: &str) -> Result<()>
+    pub fn map_stage_begin(&mut self, count: u32) -> Result<()>
+    pub fn map_stage_row(&mut self, index: u32, count: u32, data: &str) -> Result<()>
+    pub fn map_check(&mut self) -> Result<()>
+    pub fn map_commit(&mut self, force: bool) -> Result<Vec<MapChange>>
+    pub fn map_usage(&mut self) -> Result<Vec<KindUsage>>
+    pub fn caps_fn(&mut self) -> Result<Vec<FnCaps>>
+    pub fn caps_fn_page(&mut self, from: Option<u32>) -> Result<FnCapsPage>
 }
 ```
 
-`map_set` calls `PinMap::validate()` first and sends
-`map set <to_set_args()>`. `map_set` and `map_default` fail with `Busy`
-while a pattern is running; on success the device returns the pattern engine
-to idle (loaded steps are gone) and disarms the timestamp recorder.
-There is no hex-string form.
+`map_set` calls `PinMap::validate()` first and sends the `[pins]` draft with
+`map stage` and `map commit` (the text `map set` is gone). **It is a full
+replacement and DIO only**: the draft names no function instance, so a
+successful commit removes every instance the device holds (the pins return to
+digital input), and a running instance is refused with `Busy { function }`. It
+exists for the DIO unit. To keep or change instances, `map_stage` the whole
+draft (the text of a v3 map file; items separated by `;` or line breaks, packed
+into rows of at most 200 bytes), `map_check` it and `map_commit` it;
+`map_commit(true)` is `map commit force` and applies a change to a running
+instance. `map_commit` and `map_set` fail with `Busy` while a pattern runs; on
+success the device returns the pattern engine to idle and disarms the
+timestamp recorder.
+
+`caps_fn` follows the `next=` of every `caps fn` page until a page has none
+and returns one `FnCaps` per kind. `FnKind` names the ten kinds (`spi`, `i2c`,
+`pwm`, `servo`, `clk`, `clk_count`, `shift_in`, `shift_in_per`, `shift_out`,
+`uart`); a kind the SDK does not know is `FnKind::Unknown(name)` with its row
+kept (the kind-specific ranges are `key=value` pairs in `FnCaps::limits`).
 
 ### Pattern Commands
 
@@ -899,6 +922,40 @@ In languages with resource management (`Drop` in Rust, `IDisposable` in C#,
 context managers in Python), the connection automatically closes when the
 object is dropped/disposed.
 
+### Function Instance and Bus Commands
+
+The reference API of the instances of the unified pin map
+(`docs/30-usb-protocol.md` sections 13, 15 and 16 of the firmware). Every
+method sends one command, takes the instance id as `&str` (letters, digits and
+`_`, at most 12 characters; refused with `InvalidArgument` before anything is
+sent) and returns the typed answer. A request struct has an `Option` field for
+every optional key; a key the device does not have cannot be written.
+
+| Area | Methods (answer) |
+|---|---|
+| PWM | `pwm_set(id, &PwmSet)` (`PwmSetResult`), `pwm_start(&[ids])`, `pwm_stop(&[ids])`, `pwm_state(id)` (`RunState`) |
+| Servo | `servo_set(id, ServoTarget)` (`ServoSetResult`), `servo_move(id, ServoTarget, ServoSpeed)`, `servo_release(id)`, `servo_start`, `servo_stop`, `servo_state` |
+| Clock output | `clk_set(id, &ClkSet)` (`ClkSetResult`), `clk_start(&[ids], &ClkStart)`, `clk_stop`, `clk_state` |
+| Shift register | `shift_cfg(id, &ShiftCfg)` (`ShiftConfig`), `shift_get(id)` (`ShiftValue`), `shift_set(id, bits, &[u8])`, `shift_update(id, bit, level)`, `shift_start(id, &ShiftStart)`, `shift_stop(id)`, `shift_read(id, max)` (`ShiftRead`) |
+| SPI | `spi_caps()`, `spi_cfg(id, &SpiCfg)` (`SpiConfig`), `spi_xfer(id, cs, &[u8], rx)` (`XferResult`) |
+| I2C | `i2c_caps()`, `i2c_cfg(id, &I2cCfg)` (`I2cConfig`), `i2c_read`, `i2c_write`, `i2c_write_read` (`XferResult`), `i2c_scan(id, unstick)` (`I2cScan`) |
+| UART | `uart_caps()`, `uart_cfg(id, &UartCfg)` (`UartConfig`), `uart_send(id, &[u8])` (bytes queued), `uart_rx(id, on)` |
+| Transaction | `bus_xfer(id, BusTarget, &[u8], rx, unstick)` (`XferResult`; `BusTarget` is `None`, `Addr(a)` or `Cs(n)`) |
+| Sequence | `bus_seq_caps()`, `bus_seq_begin(id)`, `bus_seq_add(id, &[SeqOp])`, `bus_seq_run(id, &[SeqOp])` (`SeqStarted`), `bus_seq_abort(id)`, `bus_seq_result(id, offset, len)` (`SeqStatus`) |
+| Burst | `bus_burst_caps()`, `bus_burst_rx(...)`, `bus_burst_tx(...)`, `bus_burst_data(id, &[u8])` (free room), `bus_burst_abort(id)`, `bus_burst_stat(id)` (`BurstStat`) |
+| Stream | `xfer_diag()` (`XferDiag`) |
+
+`SeqOp` is the flat list of the wire (`Xfer`, `Wait`, `Set`, `WaitPin`,
+`Repeat`, `Loop`, `End`): the nesting is given by `End` markers and checked by
+the device. Data is passed as bytes; the SDK writes and reads the hex. A
+refused `bus_burst_data` is `Busy { free: Some(n) }`: nothing was taken, send
+the same bytes again later.
+
+The golden harness (`sdk/rust/src/golden_api.rs`) replays every exchange of
+`protocol/golden/*.txt` through these methods and fails when a request has
+neither a typed method nor an `ERR UNKNOWN_CMD` answer; a request the typed API
+cannot spell by design is accepted only where the device refused it too.
+
 ## 4. Error Handling
 
 ### Error Type
@@ -910,9 +967,9 @@ the device can answer over the text protocol, plus SDK-specific conditions.
 ```rust
 pub enum SdkError {
     // Device errors (from ERR responses)
-    BadParam,
-    BadMap,
-    Busy,
+    BadParam { function: Option<String> },   // `ERR BAD_PARAM [fn=<id>]`
+    BadMap { word: Option<String>, details: Vec<ErrorDetail> },
+    Busy { function: Option<String>, free: Option<u32> }, // `ERR BUSY [fn=<id>] [free=<n>]`
     Flash,
     TooLong,
     NotArmed,
@@ -1009,9 +1066,9 @@ public class SdkException : Exception {
 }
 
 public enum ErrorCode {
-    BadParam,
-    BadMap,
-    Busy,
+    BadParam { function: Option<String> },   // `ERR BAD_PARAM [fn=<id>]`
+    BadMap { word: Option<String>, details: Vec<ErrorDetail> },
+    Busy { function: Option<String>, free: Option<u32> }, // `ERR BUSY [fn=<id>] [free=<n>]`
     Flash,
     TooLong,
     NotArmed,
@@ -1094,14 +1151,23 @@ the device never produces.)
 
 ## 5. Event Model
 
-The device sends exactly four events: `! INPUT in=0x%08x t=<u64 us>`,
-`! PATTERN_DONE loops=<n>`, `! PATTERN_TIMEOUT loops=<n>` and
-`! FAILSAFE cause=<wdog|usb>` (a device with `FEAT_WDOG`; it can be missed, so
-`safety` is the source of truth; `cause` is never `none`). There is no other
-event type. The other SDKs name the new event like the existing ones
-(TypeScript `"failsafe"`, Python/C# `Failsafe`, each carrying `cause`). `INPUT` carries the logical levels of all input pins and is
-sent when `((in ^ previous) & edge) != 0` for the active map; `t` is the
-detection time in microseconds.
+The device sends twelve kinds of `! ...` push lines, each a typed event:
+
+| Line | Event |
+|---|---|
+| `! TS <base64>` (block version 1) | `Events(EventBlock)`: input changes with 64-bit tick times |
+| `! TS <base64>` (block version 2) | `ShiftSamples(ShiftBlock)`: periodic samples of a `shift_in_per` instance, numbered apart from the input blocks |
+| `! PATTERN_DONE` / `! PATTERN_TIMEOUT` | `PatternDone` / `PatternTimeout` |
+| `! FAILSAFE cause=<wdog\|usb>` | `Failsafe` (can be missed; `safety` is the source of truth) |
+| `! SEQ_DONE`, `! BURST_DONE` | `SeqDone`, `BurstDone` |
+| `! BD <base64>` | `BurstData(BurstBlock)`: one data block of a receive burst |
+| `! UART_RX`, `! UART_TX_DONE` | `UartRx`, `UartTxDone` |
+| `! SHIFT_CHANGE` | `ShiftChange` |
+| `! CLK_DONE`, `! SERVO_DONE` | `ClkDone`, `ServoDone` |
+
+A gap in the block numbers, a `! TS` line that does not decode and a malformed
+`! FAILSAFE`, `! BD`, `! BURST_DONE`, `! SEQ_DONE`, `! SHIFT_CHANGE` or
+`! UART_RX` arrive as `Loss`. Any other unknown line is logged and dropped.
 
 ### Rust
 
@@ -1120,13 +1186,24 @@ impl Connection {
 }
 
 pub enum PushEvent {
-    InputChange { inputs: u32, t_us: u64 },
+    Events(EventBlock),
+    Loss(StreamLoss),
     PatternDone { loops: u16 },
     /// Pattern aborted by the firmware wall-clock safety budget. The output
     /// latch keeps the last step; recover with `write` or `pattern_reset`.
     PatternTimeout { loops: u16 },
     /// The failsafe latch was set (`cause` is `Wdog` or `Usb`, never `None`).
     Failsafe { cause: FailsafeCause },
+    ShiftSamples(ShiftBlock),
+    ShiftChange(ShiftChange),
+    ClkDone { function: String },
+    ServoDone { function: String },
+    SeqDone(SeqDone),
+    UartRx(UartRx),
+    UartTxDone { function: String },
+    BurstData(BurstBlock),
+    BurstDone(BurstDone),
+    Unknown { raw: String },
 }
 ```
 

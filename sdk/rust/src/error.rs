@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::protocol;
@@ -7,8 +8,14 @@ pub enum SdkError {
     #[error("device error: BAD_CMD (unknown command)")]
     BadCommand,
 
-    #[error("device error: BAD_PARAM (invalid parameter)")]
-    BadParam,
+    /// `ERR BAD_PARAM [fn=<id>]`: a parameter is invalid. `function` is the
+    /// instance named by the `fn=` datum, which the device adds when the
+    /// target is not (or not the right kind of) function instance.
+    #[error("device error: BAD_PARAM (invalid parameter){}", fn_suffix(.function))]
+    BadParam {
+        /// The `fn=<id>` datum; `None` for a plain `ERR BAD_PARAM`.
+        function: Option<String>,
+    },
 
     /// `ERR BAD_MAP [<word>]` or `ERR BAD_MAP count=N` with N continuation
     /// lines (`pin=<n> owner=<dio|fn.sig>`).
@@ -22,8 +29,17 @@ pub enum SdkError {
         details: Vec<ErrorDetail>,
     },
 
-    #[error("device error: BUSY (device is busy)")]
-    Busy,
+    /// `ERR BUSY [fn=<id>] [free=<n>]`: the device (or the instance `fn`) is
+    /// busy. `free` is the room the on-board burst buffer has left for
+    /// `bus burst data`.
+    #[error("device error: BUSY (device is busy){}{}", fn_suffix(.function), free_suffix(.free))]
+    Busy {
+        /// The `fn=<id>` datum (a running function instance); `None` for a
+        /// plain `ERR BUSY`.
+        function: Option<String>,
+        /// The `free=<n>` datum of a refused `bus burst data`.
+        free: Option<u32>,
+    },
 
     #[error("device error: FLASH (flash write/read failed)")]
     Flash,
@@ -158,6 +174,16 @@ fn word_suffix(word: &Option<String>) -> String {
     word.as_ref().map_or_else(String::new, |w| format!(": {w}"))
 }
 
+fn fn_suffix(function: &Option<String>) -> String {
+    function
+        .as_ref()
+        .map_or_else(String::new, |f| format!(" fn={f}"))
+}
+
+fn free_suffix(free: &Option<u32>) -> String {
+    free.map_or_else(String::new, |n| format!(" free={n}"))
+}
+
 /// One continuation line of a multi-line `ERR` (`ERR BAD_MAP count=2` and
 /// its `  pin=7 owner=fn.pwm0` lines): the `key=value` pairs in wire order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -191,7 +217,8 @@ impl ErrorDetail {
 }
 
 /// Where an I2C NAK happened (`ERR NAK at=`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NakAt {
     /// The address of a write.
     Addr,
@@ -202,7 +229,7 @@ pub enum NakAt {
 }
 
 impl NakAt {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "addr" => Some(Self::Addr),
             "addr_r" => Some(Self::AddrRead),
@@ -227,7 +254,8 @@ impl std::fmt::Display for NakAt {
 }
 
 /// The lines of `ERR BUS_STUCK lines=`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StuckLines {
     Sda,
     Scl,
@@ -235,7 +263,7 @@ pub enum StuckLines {
 }
 
 impl StuckLines {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "sda" => Some(Self::Sda),
             "scl" => Some(Self::Scl),
@@ -269,12 +297,14 @@ impl SdkError {
         let name = tokens.next().unwrap_or_default();
         match name {
             "BAD_CMD" | "UNKNOWN_CMD" => Self::BadCommand,
-            "BAD_PARAM" => Self::BadParam,
+            "BAD_PARAM" => Self::BadParam {
+                function: Self::datum(code, "fn"),
+            },
             "BAD_MAP" => Self::BadMap {
                 word: tokens.find(|t| !t.contains('=')).map(str::to_string),
                 details: Vec::new(),
             },
-            "BUSY" => Self::Busy,
+            "BUSY" => Self::busy(code),
             "FLASH" => Self::Flash,
             "TOO_LONG" | "LINE_TOO_LONG" => Self::TooLong,
             "NOT_ARMED" => Self::NotArmed,
@@ -326,6 +356,37 @@ impl SdkError {
                 Err(e) => e,
             },
             other => other,
+        }
+    }
+
+    /// The value of the first `key=<value>` token of `code`, if any.
+    fn datum(code: &str, key: &str) -> Option<String> {
+        code.split_whitespace()
+            .filter_map(|t| t.split_once('='))
+            .find_map(|(k, v)| (k == key).then(|| v.to_string()))
+    }
+
+    /// `ERR BUSY` with its optional `fn=` and `free=` data. A `free=` that is
+    /// not a number is a protocol violation, not a default.
+    fn busy(code: &str) -> Self {
+        let free = match Self::datum(code, "free") {
+            None => None,
+            Some(v) => match v
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| v.parse().ok())
+            {
+                Some(Some(n)) => Some(n),
+                _ => {
+                    return Self::Parse(format!(
+                        "malformed ERR BUSY (free= is not a number): ERR {code}"
+                    ))
+                }
+            },
+        };
+        Self::Busy {
+            function: Self::datum(code, "fn"),
+            free,
         }
     }
 
@@ -385,7 +446,13 @@ mod tests {
             SdkError::from_error_code("BAD_CMD"),
             SdkError::BadCommand
         ));
-        assert!(matches!(SdkError::from_error_code("BUSY"), SdkError::Busy));
+        assert!(matches!(
+            SdkError::from_error_code("BUSY"),
+            SdkError::Busy {
+                function: None,
+                free: None
+            }
+        ));
         // The spec has no SYNC_TIMEOUT (status 0x09 is reserved): it is just
         // an unknown name.
         assert!(matches!(
@@ -458,7 +525,7 @@ mod tests {
     fn data_tokens_after_a_plain_name_are_ignored() {
         assert!(matches!(
             SdkError::from_error_code("BUSY detail=1"),
-            SdkError::Busy
+            SdkError::Busy { .. }
         ));
         assert!(matches!(
             SdkError::from_error_code("FAILSAFE cause=wdog"),
@@ -471,6 +538,47 @@ mod tests {
         match SdkError::from_error_code("NEW_ERR a=1") {
             SdkError::UnknownDevice(t) => assert_eq!(t, "NEW_ERR a=1"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn busy_and_bad_param_carry_their_data_tokens() {
+        match SdkError::from_error_code("BUSY fn=servo0") {
+            SdkError::Busy { function, free } => {
+                assert_eq!((function.as_deref(), free), (Some("servo0"), None));
+            }
+            other => panic!("{other:?}"),
+        }
+        match SdkError::from_error_code("BUSY free=8189") {
+            SdkError::Busy { function, free } => assert_eq!((function, free), (None, Some(8189))),
+            other => panic!("{other:?}"),
+        }
+        match SdkError::from_error_code("BAD_PARAM fn=ghost") {
+            SdkError::BadParam { function } => assert_eq!(function.as_deref(), Some("ghost")),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            SdkError::from_error_code("BAD_PARAM"),
+            SdkError::BadParam { function: None }
+        ));
+        assert_eq!(
+            SdkError::from_error_code("BUSY fn=a free=3").to_string(),
+            "device error: BUSY (device is busy) fn=a free=3"
+        );
+    }
+
+    #[test]
+    fn busy_with_a_malformed_free_is_a_parse_error_not_a_default() {
+        for bad in [
+            "BUSY free=",
+            "BUSY free=x",
+            "BUSY free=-1",
+            "BUSY free=99999999999",
+        ] {
+            assert!(
+                matches!(SdkError::from_error_code(bad), SdkError::Parse(_)),
+                "{bad}"
+            );
         }
     }
 }
