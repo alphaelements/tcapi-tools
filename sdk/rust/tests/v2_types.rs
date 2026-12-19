@@ -3,8 +3,8 @@
 
 use assert_matches::assert_matches;
 use tcapi_sdk::{
-    ch_to_gp, gp_to_ch, hold_ticks_from_ns, pin_label, PatternStep, PinMap, SdkError, TimeKind,
-    TimestampEvent, DIO_CHANNELS, PATTERN_TICK_NS, VALID_DIO_MASK,
+    ch_to_gp, gp_to_ch, hold_ticks_from_ns, map_stage_lines, pin_label, PatternStep, PinMap,
+    SdkError, TimeKind, TimestampEvent, DIO_CHANNELS, PATTERN_TICK_NS, VALID_DIO_MASK,
 };
 
 // --- pin convention (R-PIN1 / R-PIN2) ---
@@ -338,6 +338,35 @@ fn stage_commands_refuse_an_invalid_map() {
         ..base_map()
     };
     assert_matches!(bad.to_stage_commands(), Err(SdkError::InvalidArgument(_)));
+}
+
+#[test]
+fn the_draft_of_a_map_stages_to_the_rows_of_its_stage_commands() {
+    let outputs = PinMap {
+        direction: 0b0011,
+        out_default: 0b0001,
+        pull_down: base_map().pull_down & !0b0011,
+        edge: base_map().edge & !0b0011,
+        ..base_map()
+    };
+    for map in [PinMap::default(), outputs] {
+        let draft = map.to_draft().unwrap();
+        assert!(draft.starts_with("version=3;[pins];GP0="), "{draft}");
+        assert!(!draft.contains("[fn."), "{draft}");
+        assert_eq!(
+            map_stage_lines(&draft).unwrap(),
+            map.to_stage_commands().unwrap()
+        );
+    }
+}
+
+#[test]
+fn the_draft_of_an_invalid_map_is_refused() {
+    let bad = PinMap {
+        flags: 1,
+        ..base_map()
+    };
+    assert_matches!(bad.to_draft(), Err(SdkError::InvalidArgument(_)));
 }
 
 // --- pattern step / ticks (R-PT5) ---

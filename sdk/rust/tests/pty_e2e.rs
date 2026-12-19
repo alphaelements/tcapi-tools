@@ -30,10 +30,24 @@ use std::time::Duration;
 
 use serialport::{SerialPort, TTYPort};
 use tcapi_sdk::{
-    Connection, EdgeMode, EventBlock, InputEvent, PatternMode, PatternState, PatternStep, PinMap,
-    PushEvent, ResetCause, SdkError, SyncServo, SyncStart, TimeKind, TimestampEvent, TS_GET_MAX,
-    VALID_DIO_MASK,
+    Connection, EdgeMode, EventBlock, InputEvent, MapChange, PatternMode, PatternState,
+    PatternStep, PinMap, PushEvent, ResetCause, SdkError, SyncServo, SyncStart, TimeKind,
+    TimestampEvent, TS_GET_MAX, VALID_DIO_MASK,
 };
+
+/// Replace the whole map with `pins` (no function instance): `map stage` of
+/// its draft, then `map commit`. The golden transcripts record no `map check`
+/// between the two, so the replay sends none.
+trait ApplyPins {
+    fn apply_pins(&mut self, pins: &PinMap) -> Result<Vec<MapChange>, SdkError>;
+}
+
+impl ApplyPins for Connection {
+    fn apply_pins(&mut self, pins: &PinMap) -> Result<Vec<MapChange>, SdkError> {
+        self.map_stage(&pins.to_draft()?)?;
+        self.map_commit(false)
+    }
+}
 
 // ------------------------------------------------------------ golden loading
 
@@ -485,7 +499,7 @@ fn caps_matches_golden() {
 #[test]
 fn caps_follows_the_direction_mask() {
     run_case("version-info", "caps follows the direction mask", |conn| {
-        conn.map_set(&map_out2()).unwrap();
+        conn.apply_pins(&map_out2()).unwrap();
         let caps = conn.caps().unwrap();
         assert_eq!((caps.out, caps.r#in), (2, 23));
     });
@@ -521,12 +535,12 @@ fn ping_echoes_the_u32() {
 // ----------------------------------------------------------- scenarios: map
 
 #[test]
-fn map_set_then_get_echoes_the_map() {
+fn a_replaced_map_is_echoed_by_map_get() {
     run_case(
         "map",
         "map stage+commit: full map, then get echoes it",
         |conn| {
-            conn.map_set(&map_full()).unwrap();
+            conn.apply_pins(&map_full()).unwrap();
             assert_eq!(conn.map_get().unwrap().pins, map_full());
         },
     );
@@ -546,16 +560,16 @@ fn map_default_and_save_on_the_default_map() {
 }
 
 #[test]
-fn map_set_refused_while_a_pattern_is_running() {
+fn a_map_commit_is_refused_while_a_pattern_is_running() {
     run_case(
         "map",
         "map stage+commit and map default are refused while a pattern is running",
         |conn| {
-            conn.map_set(&map_out2()).unwrap();
+            conn.apply_pins(&map_out2()).unwrap();
             conn.pattern_add(&[step(0x1, 100), step(0x0, 100)]).unwrap();
             conn.pattern_run_loop(1000).unwrap();
             assert!(matches!(
-                conn.map_set(&map_full()).unwrap_err(),
+                conn.apply_pins(&map_full()).unwrap_err(),
                 SdkError::Busy { .. }
             ));
             assert!(matches!(
@@ -566,7 +580,7 @@ fn map_set_refused_while_a_pattern_is_running() {
             assert_eq!(conn.map_get().unwrap().pins, map_out2());
             // After `pattern stop` the map can be replaced again.
             conn.pattern_stop().unwrap();
-            conn.map_set(&map_full()).unwrap();
+            conn.apply_pins(&map_full()).unwrap();
             assert_eq!(conn.map_get().unwrap().pins, map_full());
         },
     );
@@ -588,7 +602,7 @@ fn state_combines_inputs_and_the_output_latch() {
         "io",
         "state: combines inputs and the output latch",
         |conn| {
-            conn.map_set(&map_b()).unwrap();
+            conn.apply_pins(&map_b()).unwrap();
             let state = conn.state().unwrap();
             assert_eq!((state.inputs, state.outputs), (0x30, 0x05));
         },
@@ -598,12 +612,12 @@ fn state_combines_inputs_and_the_output_latch() {
 #[test]
 fn write_changes_the_masked_outputs() {
     run_case("io", "write: full-mask write", |conn| {
-        conn.map_set(&map_b()).unwrap();
+        conn.apply_pins(&map_b()).unwrap();
         conn.write(0xa, 0xf).unwrap();
         assert_eq!(conn.state().unwrap().outputs, 0x0a);
     });
     run_case("io", "write: only the masked pins change", |conn| {
-        conn.map_set(&map_b()).unwrap();
+        conn.apply_pins(&map_b()).unwrap();
         conn.write(0x2, 0x3).unwrap();
         assert_eq!(conn.state().unwrap().outputs, 0x06);
     });
@@ -617,7 +631,7 @@ fn pattern_loop_reports_progress_and_done() {
         "pattern",
         "pattern run loop 3: loops counts completed passes",
         |conn| {
-            conn.map_set(&map_out2()).unwrap();
+            conn.apply_pins(&map_out2()).unwrap();
             assert_eq!(conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap(), 2);
             conn.pattern_run(PatternMode::Loop, 3).unwrap();
             let seen: Vec<_> = (0..4)
@@ -642,7 +656,7 @@ fn pattern_loop_reports_progress_and_done() {
 #[test]
 fn pattern_stop_keeps_the_steps_loaded() {
     run_case("pattern", "pattern stop: running pattern stops", |conn| {
-        conn.map_set(&map_out2()).unwrap();
+        conn.apply_pins(&map_out2()).unwrap();
         conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
         conn.pattern_run_loop(5).unwrap();
         conn.pattern_stop().unwrap();
@@ -661,7 +675,7 @@ fn pattern_stop_when_not_running_is_typed() {
                 SdkError::NotRunning
             ));
         };
-        conn.map_set(&map_out2()).unwrap();
+        conn.apply_pins(&map_out2()).unwrap();
         not_running(conn); // idle
         conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
         not_running(conn); // loaded
@@ -674,7 +688,7 @@ fn pattern_stop_when_not_running_is_typed() {
 #[test]
 fn pattern_reset_clears_the_loaded_steps() {
     run_case("pattern", "pattern reset: clears loaded steps", |conn| {
-        conn.map_set(&map_out2()).unwrap();
+        conn.apply_pins(&map_out2()).unwrap();
         conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
         conn.pattern_reset().unwrap();
         let s = conn.pattern_status().unwrap();
@@ -693,7 +707,7 @@ fn pattern_add_after_reset_counts_from_zero() {
         "pattern",
         "pattern reset: a fresh add after reset starts counting from zero",
         |conn| {
-            conn.map_set(&map_out2()).unwrap();
+            conn.apply_pins(&map_out2()).unwrap();
             assert_eq!(conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap(), 2);
             conn.pattern_reset().unwrap();
             assert_eq!(conn.pattern_add(&[step(0x1, 5)]).unwrap(), 1);
@@ -1165,7 +1179,7 @@ fn a_subscribe_refused_while_ts_is_armed_leaves_no_subscriber() {
 #[test]
 fn pattern_done_and_input_blocks_arrive_in_order() {
     run_case("stream", "stream_does_not_hold_back_other_events", |conn| {
-        conn.map_set(&map_out2()).unwrap();
+        conn.apply_pins(&map_out2()).unwrap();
         let events = conn.subscribe_events().unwrap();
         conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
         conn.pattern_run_once().unwrap();
@@ -1192,7 +1206,7 @@ fn pattern_done_is_pushed_without_input_changes() {
         "events",
         "PATTERN_DONE: with subscribe on it is still a single event",
         |conn| {
-            conn.map_set(&map_out2()).unwrap();
+            conn.apply_pins(&map_out2()).unwrap();
             let events = conn.subscribe_events().unwrap();
             conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
             conn.pattern_run_once().unwrap();
@@ -1255,7 +1269,7 @@ fn safety_map_a() -> PinMap {
 #[test]
 fn exclusive_violations_are_typed_with_group_and_mask() {
     run_case("safety", "safety_excl_violation_rejected_whole", |conn| {
-        conn.map_set(&safety_map_a()).unwrap();
+        conn.apply_pins(&safety_map_a()).unwrap();
         conn.excl_set(&[0xc]).unwrap();
         conn.write(0x4, 0x4).unwrap();
         let violation = |r: Result<(), SdkError>| match r {
@@ -1291,7 +1305,7 @@ fn exclusive_violations_are_typed_with_group_and_mask() {
 #[test]
 fn exclusive_groups_round_trip_through_excl_get() {
     run_case("safety", "safety_excl_set_get_roundtrip", |conn| {
-        conn.map_set(&parse_pins(
+        conn.apply_pins(&parse_pins(
             "flags=0x00 dir=0x0000ffff pu=0x00000000 pd=0x0c7f0000 def=0x00000000 \
              opol=0x00000000 ipol=0x00000000 edge=0x0c7f0000",
         ))
@@ -1346,7 +1360,7 @@ fn exclusive_groups_round_trip_through_excl_get() {
 #[test]
 fn the_failsafe_latch_is_a_typed_error() {
     run_case("safety", "safety_failsafe_latch_rejects_on", |conn| {
-        conn.map_set(&safety_map_a()).unwrap();
+        conn.apply_pins(&safety_map_a()).unwrap();
         conn.wdog(100).unwrap();
         assert!(matches!(conn.write(0x1, 0x1), Err(SdkError::Failsafe)));
         assert!(matches!(conn.write(0x2, 0x2), Err(SdkError::Failsafe)));
@@ -1355,7 +1369,7 @@ fn the_failsafe_latch_is_a_typed_error() {
         assert!(matches!(conn.pattern_run_once(), Err(SdkError::Failsafe)));
         assert!(matches!(conn.pattern_run_loop(3), Err(SdkError::Failsafe)));
         assert!(matches!(
-            conn.map_set(&safety_map_a()),
+            conn.apply_pins(&safety_map_a()),
             Err(SdkError::Failsafe)
         ));
         assert!(matches!(conn.map_default(), Err(SdkError::Failsafe)));
@@ -1377,7 +1391,7 @@ fn rstinfo_and_pads_match_the_golden_transcripts() {
         assert_eq!(conn.raw("RSTINFO 1").unwrap(), ["ERR BAD_PARAM"]);
     });
     run_case("safety", "safety_pads_reports_out_and_pad", |conn| {
-        conn.map_set(&parse_pins(
+        conn.apply_pins(&parse_pins(
             "flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 \
                  opol=0x00000001 ipol=0x00000000 edge=0x0c7ffff0",
         ))
@@ -1399,7 +1413,7 @@ fn busy_errors_are_typed() {
         "errors",
         "ERR BUSY: pattern add and map stage+commit while running",
         |conn| {
-            conn.map_set(&map_b()).unwrap();
+            conn.apply_pins(&map_b()).unwrap();
             conn.pattern_add(&[step(0x1, 5), step(0x0, 10)]).unwrap();
             conn.pattern_run_loop(5).unwrap();
             assert!(matches!(
@@ -1450,7 +1464,7 @@ fn no_resource_errors_are_typed() {
             edge: 0,
             ..PinMap::default()
         };
-        conn.map_set(&all_out).unwrap();
+        conn.apply_pins(&all_out).unwrap();
         assert!(matches!(
             conn.read().unwrap_err(),
             SdkError::NoResource { .. }
@@ -1635,7 +1649,7 @@ fn host_side_validation_never_reaches_the_device() {
         ..PinMap::default()
     };
     assert!(matches!(
-        conn.map_set(&bad_map).unwrap_err(),
+        conn.apply_pins(&bad_map).unwrap_err(),
         SdkError::InvalidArgument(_)
     ));
     // The SDK owns `subscribe`; raw refuses it.

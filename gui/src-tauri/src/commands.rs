@@ -267,9 +267,12 @@ fn apply_pin_map(
     conn.apply_map(&pins_only_document(map), force).map_err(err)
 }
 
-/// See [`apply_pin_map`].
+/// Replace the whole map with the edited pin map: `map stage`, `map check`,
+/// `map commit` of a draft that states the digital I/O pins and no function
+/// instance (see [`apply_pin_map`]). The instances the device runs are
+/// removed, or a running one refuses the commit unless `force`.
 #[tauri::command]
-pub async fn map_set(
+pub async fn map_replace(
     state: State<'_, SharedState>,
     map: PinMap,
     force: bool,
@@ -325,7 +328,7 @@ pub async fn map_default(state: State<'_, SharedState>) -> Result<(), String> {
 
 /// Evaluate a `map.toml` (schema v3, `docs/config-files.md`) into a
 /// [`PinMap`] without touching the device; the frontend reviews it and
-/// applies it via `map_set`. Errors read `<path>:<line>: <message>`.
+/// applies it via `map_replace`. Errors read `<path>:<line>: <message>`.
 ///
 /// The map editor edits `[pins]` only, so a file with function instances or
 /// targets is refused instead of having them dropped without a word.
@@ -2089,7 +2092,7 @@ mod map_flow_tests {
     }
 
     #[test]
-    fn a_pin_map_goes_out_as_stage_check_commit_and_never_as_map_set() {
+    fn a_pin_map_goes_out_as_stage_check_commit_and_never_as_the_removed_map_set() {
         let (mut conn, device) = open(Box::new(|cmd| {
             if cmd == "map check" || cmd == "map commit" {
                 vec!["OK count=0".to_string()]

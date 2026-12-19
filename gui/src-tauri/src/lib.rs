@@ -26,7 +26,7 @@ pub fn run() {
             commands::read_state,
             commands::subscribe,
             commands::map_get,
-            commands::map_set,
+            commands::map_replace,
             commands::map_apply_file,
             commands::map_usage,
             commands::caps_fn,

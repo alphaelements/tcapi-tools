@@ -428,7 +428,18 @@ public sealed record PinMap(
     /// same row breaks as the firmware's own transcripts). Every DIO pin is
     /// stated, so the draft equals this map and has no function instances.
     /// Validates first, so an invalid map is never encoded.</summary>
-    public IReadOnlyList<string> ToStageCommands()
+    public IReadOnlyList<string> ToStageCommands() => StageLines(DraftItems());
+
+    /// <summary>The draft that states this map, as the text
+    /// <see cref="Connection.MapStage"/> takes (<c>version=3;[pins];GP0=...;...</c>,
+    /// items separated by <c>;</c>). Every DIO pin is stated and no function
+    /// instance, so staging, checking and committing it replaces the whole map with
+    /// this one; a function instance the device runs is then removed (or refused
+    /// with <c>ERR BUSY</c>). Validates first, so an invalid map is never
+    /// encoded.</summary>
+    public string ToDraft() => string.Join(';', DraftItems());
+
+    private List<string> DraftItems()
     {
         Validate();
         var items = new List<string> { "version=3", "[pins]" };
@@ -453,7 +464,7 @@ public sealed record PinMap(
             }
         }
 
-        return StageLines(items);
+        return items;
     }
 
     /// <summary>Most bytes of one draft item (<c>map stage</c> splits drafts at items).</summary>

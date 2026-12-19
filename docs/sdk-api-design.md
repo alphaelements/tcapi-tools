@@ -627,11 +627,10 @@ no output pin configured is `NoResource`.
 ```rust
 impl Connection {
     pub fn map_get(&mut self) -> Result<MapView>          // DIO masks + fn_count
-    pub fn map_set(&mut self, map: &PinMap) -> Result<()> // DIO only, full replacement (stage + commit)
     pub fn map_save(&mut self) -> Result<()>
     pub fn map_default(&mut self) -> Result<()>
 
-    // Draft sequence of the unified map (function instances)
+    // The map is applied in three steps: stage -> check -> commit
     pub fn map_stage(&mut self, draft: &str) -> Result<()>
     pub fn map_stage_begin(&mut self, count: u32) -> Result<()>
     pub fn map_stage_row(&mut self, index: u32, count: u32, data: &str) -> Result<()>
@@ -643,19 +642,26 @@ impl Connection {
 }
 ```
 
-`map_set` calls `PinMap::validate()` first and sends the `[pins]` draft with
-`map stage` rows and `map commit` (it is a convenience over the draft
-sequence; the device has no single-command form). **It is a full
-replacement and DIO only**: the draft names no function instance, so a
-successful commit removes every instance the device holds (the pins return to
-digital input), and a running instance is refused with `Busy { function }`. It
-exists for the DIO unit. To keep or change instances, `map_stage` the whole
-draft (the text of a v3 map file; items separated by `;` or line breaks, packed
-into rows of at most 200 bytes), `map_check` it and `map_commit` it;
-`map_commit(true)` is `map commit force` and applies a change to a running
-instance. `map_commit` and `map_set` fail with `Busy` while a pattern runs; on
-success the device returns the pattern engine to idle and disarms the
-timestamp recorder.
+There is no single-call map setter (the older `map_set` is removed in all
+four SDKs); a map is applied by the explicit sequence `map_stage` ->
+`map_check` -> `map_commit`. `map_stage` takes the whole draft (the text of a
+v3 map file; items separated by `;` or line breaks, packed into rows of at
+most 200 bytes), `map_check` checks it without applying it, and `map_commit`
+applies it; `map_commit(true)` is `map commit force` and applies a change to a
+running instance. **A commit is a full replacement**: what the draft does not
+name is removed, so a draft that states only `[pins]` removes every function
+instance the device holds (the pins return to digital input), and a running
+instance is refused with `Busy { function }`. `map_commit` fails with `Busy`
+while a pattern runs; on success the device returns the pattern engine to idle
+and disarms the timestamp recorder.
+
+To replace the map with a digital I/O map alone, build the draft from the
+`PinMap`: Rust `PinMap::to_draft()`, Python `PinMap.to_draft()`, TypeScript
+`pinMapToDraft(map)`, C# `PinMap.ToDraft()` (validated first, every DIO pin
+stated, no function instance). Rust also has the high-level
+`Connection::apply_map(&MapDocument, force)` (stage, check, commit of a whole
+`map.toml` document, function instances and wirings included) and
+`Connection::map_load(path, force)`, which reads the file first.
 
 `caps_fn` follows the `next=` of every `caps fn` page until a page has none
 and returns one `FnCaps` per kind. `FnKind` names the ten kinds (`spi`, `i2c`,

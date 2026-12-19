@@ -1051,7 +1051,7 @@ function createStore() {
     /// unapplied.
     async applyMap(force = false) {
       try {
-        const changes = await invoke<WireMapChange[]>("map_set", { map: S.map, force });
+        const changes = await invoke<WireMapChange[]>("map_replace", { map: S.map, force });
         S.mapApplied = true;
         S.mapResult = { changes: changes.map((c) => ({ ...c })), error: null };
         mapReplacedOnDevice();

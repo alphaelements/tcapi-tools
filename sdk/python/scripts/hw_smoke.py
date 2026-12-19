@@ -19,6 +19,14 @@ from tcapi.types import (
 )
 
 
+def apply_pinmap(conn: Connection, pin_map: PinMap) -> None:
+    """Replace the map with ``pin_map``: ``map stage``, ``map check``, ``map
+    commit`` (no function instance is kept)."""
+    conn.map_stage(pin_map.to_draft())
+    conn.map_check()
+    conn.map_commit()
+
+
 def main() -> None:
     detailed = discover_detailed()
     assert not detailed.failures, f"probe failures: {detailed.failures}"
@@ -54,7 +62,8 @@ def main() -> None:
         # GP0-GP11 outputs, every other DIO pin an input with pull-up.
         outputs = 0xFFF
         inputs = VALID_DIO_MASK & ~outputs
-        conn.map_set(
+        apply_pinmap(
+            conn,
             PinMap(
                 flags=0,
                 direction=outputs,
@@ -64,10 +73,10 @@ def main() -> None:
                 out_polarity=0,
                 in_polarity=0,
                 edge=inputs,
-            )
+            ),
         )
         active = conn.map_get()
-        assert active.direction == outputs
+        assert active.pins.direction == outputs
         caps = conn.caps()
         assert (caps.out, caps.in_) == (12, 13)
 
@@ -120,7 +129,7 @@ def main() -> None:
         raw = conn.raw("version")
         assert raw[0].startswith("OK "), raw
 
-        conn.map_set(original_map)
+        apply_pinmap(conn, original_map)
         conn.map_save()
         assert conn.map_get().pins == original_map
 

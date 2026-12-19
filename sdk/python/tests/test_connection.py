@@ -22,6 +22,7 @@ from tcapi.errors import (
     SyncStateError,
     UnsupportedFirmwareError,
 )
+from tcapi.instance import MapChange
 from tcapi.types import (
     EdgeMode,
     EventBlock,
@@ -58,9 +59,17 @@ def replay(file: str, title_part: str, *, exact: bool = False):
     return Connection.from_port(port), port
 
 
+def stage_and_commit(conn: Connection, pin_map: PinMap) -> list[MapChange]:
+    """Replace the map with ``pin_map`` and no function instance: ``map
+    stage`` of its draft, then ``map commit``. The golden transcripts record no
+    ``map check`` between the two, so the replay sends none."""
+    conn.map_stage(pin_map.to_draft())
+    return conn.map_commit()
+
+
 def golden_map(conn: Connection, port: ReplayPort) -> list[str]:
     """Send the ``map stage`` / ``map commit`` requests the golden case has
-    next, with the exact lines of the transcript (``Connection.map_set`` always
+    next, with the exact lines of the transcript (``PinMap.to_draft`` always
     states every pin, the firmware's own tests stage only the pins they care
     about). Returns the response of ``map commit``."""
     response: list[str] = []
@@ -227,9 +236,9 @@ class TestDeviceInfo:
 
 
 class TestPinMap:
-    def test_map_set_then_get_round_trips(self):
+    def test_map_stage_and_commit_then_get_round_trips(self):
         conn, port = replay("map", "map stage+commit: full map, then get echoes it")
-        conn.map_set(MAP_S1)
+        stage_and_commit(conn, MAP_S1)
         view = conn.map_get()
         assert view.pins == MAP_S1
         assert view.fn_count == 0
@@ -246,7 +255,7 @@ class TestPinMap:
         port = ReplayPort(None)
         conn = Connection.from_port(port)
         with pytest.raises(InvalidArgumentError, match="flags"):
-            conn.map_set(PinMap(1, 0, 0, 0, 0, 0, 0, 0))
+            conn.map_stage(PinMap(1, 0, 0, 0, 0, 0, 0, 0).to_draft())
         assert port.written == ["version"]
 
     def test_map_save_and_default(self):
@@ -265,7 +274,7 @@ class TestPinMap:
         assert conn.map_get().pins == PinMap.default()
         finish(conn, port)
 
-    def test_map_set_busy_while_running(self):
+    def test_map_commit_busy_while_running(self):
         conn, port = replay(
             "map",
             "map stage+commit and map default are refused while a pattern is running",
@@ -274,12 +283,12 @@ class TestPinMap:
         conn.pattern_add([PatternStep(1, 100), PatternStep(0, 100)])
         conn.pattern_run(PatternMode.LOOP, 1000)
         with pytest.raises(BusyError):
-            conn.map_set(MAP_S1)
+            stage_and_commit(conn, MAP_S1)
         with pytest.raises(BusyError):
             conn.map_default()
         assert conn.map_get().pins == MAP_GP0_1  # map get is still served
         conn.pattern_stop()
-        conn.map_set(MAP_S1)
+        stage_and_commit(conn, MAP_S1)
         assert conn.map_get().pins == MAP_S1
         finish(conn, port)
 
@@ -294,13 +303,13 @@ class TestPinMap:
         assert lines == ["ERR BAD_MAP version"]
         finish(conn, port)
 
-    def test_map_set_commits_after_staging_every_row(self):
+    def test_map_commit_follows_the_staged_rows(self):
         port = ReplayPort(None)
         conn = Connection.from_port(port)
         port.on_command = lambda line: port.feed(
             "OK count=0" if line == "map commit" else "OK"
         )
-        conn.map_set(MAP_S1)
+        stage_and_commit(conn, MAP_S1)
         sent = port.written[1:]
         n = len(sent) - 2
         assert sent[0] == f"map stage count={n}"
@@ -317,7 +326,7 @@ class TestPinMap:
             else port.feed("OK")
         )
         with pytest.raises(tcapi.BadMapError) as info:
-            conn.map_set(PinMap.default())
+            stage_and_commit(conn, PinMap.default())
         assert info.value.word is None
         assert [d.get("owner") for d in info.value.details] == ["fn.pwm0"]
         # The continuation lines were consumed: the connection stays usable.

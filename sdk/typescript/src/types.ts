@@ -438,6 +438,22 @@ export function validatePinMap(map: PinMap): void {
  * has no function instances. Refuses to encode an invalid map.
  */
 export function pinMapToStageCommands(map: PinMap): string[] {
+  return stageLines(pinMapDraftItems(map));
+}
+
+/**
+ * The draft that states `map`, as the text `Connection.mapStage` takes
+ * (`version=3;[pins];GP0=...;...`, items separated by `;`). Every DIO pin is
+ * stated and no function instance, so staging, checking and committing it
+ * replaces the whole map with this one; a function instance the device runs
+ * is then removed (or refused with `ERR BUSY`). Refuses to encode an invalid
+ * map.
+ */
+export function pinMapToDraft(map: PinMap): string {
+  return pinMapDraftItems(map).join(";");
+}
+
+function pinMapDraftItems(map: PinMap): string[] {
   validatePinMap(map);
   const bool = (mask: number, bit: number): string => ((mask & bit) !== 0 ? "true" : "false");
   const items = ["version=3", "[pins]"];
@@ -455,7 +471,7 @@ export function pinMapToStageCommands(map: PinMap): string[] {
       );
     }
   }
-  return stageLines(items);
+  return items;
 }
 
 /**

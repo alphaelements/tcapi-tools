@@ -101,6 +101,7 @@ export {
   patternStepHoldNs,
   patternStepToText,
   pinLabel,
+  pinMapToDraft,
   pinMapToStageCommands,
   stageLines,
   resetCauseFromName,

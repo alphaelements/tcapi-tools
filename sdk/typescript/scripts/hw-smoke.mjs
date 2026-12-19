@@ -11,10 +11,18 @@ import {
   chToGp,
   discoverDetailed,
   hasSync,
+  pinMapToDraft,
 } from "../dist/index.js";
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`assertion failed: ${msg}`);
+}
+
+// Replace the map with `map` (no function instance): stage, check, commit.
+async function applyPins(conn, map) {
+  await conn.mapStage(pinMapToDraft(map));
+  await conn.mapCheck();
+  await conn.mapCommit();
 }
 
 const detailed = await discoverDetailed();
@@ -57,7 +65,7 @@ try {
 
   // GP0-GP3 outputs (ch0-ch3), everything else input with pull-down
   const outputs = 0x0f;
-  await conn.mapSet({
+  await applyPins(conn, {
     flags: 0,
     direction: outputs,
     pullUp: 0,
@@ -68,7 +76,7 @@ try {
     edge: 0x0c7fffff & ~outputs,
   });
   const active = await conn.mapGet();
-  assert(active.pins.direction === outputs, "map set");
+  assert(active.pins.direction === outputs, "map apply");
 
   // write / read / state
   await conn.write(0x05, outputs);
@@ -128,7 +136,7 @@ try {
   assert(raw.length === 1 && raw[0].startsWith("OK "), `raw: ${raw}`);
 
   // restore original map and persist
-  await conn.mapSet(originalMap);
+  await applyPins(conn, originalMap);
   await conn.mapSave();
   const restored = await conn.mapGet();
   assert(restored.pins.direction === originalMap.direction, "map restore");

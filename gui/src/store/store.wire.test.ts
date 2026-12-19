@@ -324,14 +324,14 @@ describe("sync status", () => {
 });
 
 describe("map v3", () => {
-  it("applies the edited pin map with map_set and shows what the commit did", async () => {
+  it("replaces the whole map with the edited pin map (map_replace) and shows what the commit did", async () => {
     healthy({
-      map_set: () => [{ function: "pwm0", change: "removed" }],
+      map_replace: () => [{ function: "pwm0", change: "removed" }],
       read_state: () => ({ inputs: 0, outputs: 0 }),
     });
     const store = await connect();
     await store.applyMap();
-    const set = calls.find((c) => c.cmd === "map_set");
+    const set = calls.find((c) => c.cmd === "map_replace");
     expect(set?.args).toMatchObject({ force: false });
     expect(store.get().mapApplied).toBe(true);
     expect(store.get().mapResult.changes).toEqual([{ function: "pwm0", change: "removed" }]);
@@ -342,7 +342,7 @@ describe("map v3", () => {
     const refusal =
       "device error: BAD_MAP (map validation failed)\n  pin=7 owner=fn.pwm0\n  pin=8 owner=fn.pwm1";
     healthy({
-      map_set: () => {
+      map_replace: () => {
         throw refusal;
       },
     });
@@ -359,10 +359,10 @@ describe("map v3", () => {
   });
 
   it("forces a commit only when asked", async () => {
-    healthy({ map_set: () => [] });
+    healthy({ map_replace: () => [] });
     const store = await connect();
     await store.applyMap(true);
-    expect(calls.find((c) => c.cmd === "map_set")?.args).toMatchObject({ force: true });
+    expect(calls.find((c) => c.cmd === "map_replace")?.args).toMatchObject({ force: true });
   });
 
   it("applies a map file with instances through map_apply_file", async () => {
@@ -393,7 +393,7 @@ describe("map v3", () => {
     const store = await connect();
     await store.applyMapFile("/mock/old.toml", false);
     expect(store.get().mapResult.error).toContain("expected 3, got 2");
-    expect(calls.some((c) => c.cmd === "map_set")).toBe(false);
+    expect(calls.some((c) => c.cmd === "map_replace")).toBe(false);
   });
 });
 

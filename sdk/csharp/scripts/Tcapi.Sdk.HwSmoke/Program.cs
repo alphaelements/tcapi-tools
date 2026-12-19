@@ -40,8 +40,8 @@ using (var conn = Connection.Open(device.Port))
     var originalMap = conn.MapGet().Pins;
     Console.WriteLine("original map: " + WireJson.Serialize(originalMap));
 
-    conn.MapSet(testMap);
-    Check(conn.MapGet().Pins == testMap, "map set not applied");
+    ApplyPins(conn, testMap);
+    Check(conn.MapGet().Pins == testMap, "map not applied");
     var applied = conn.Caps();
     Check(applied.Out == 12 && applied.In == 13, "caps do not follow the map");
 
@@ -96,7 +96,7 @@ using (var conn = Connection.Open(device.Port))
     var raw = conn.Raw("version");
     Check(raw.Count == 1 && raw[0].StartsWith("OK ", StringComparison.Ordinal), $"raw response: {string.Join(" | ", raw)}");
 
-    conn.MapSet(originalMap);
+    ApplyPins(conn, originalMap);
     Check(conn.MapGet().Pins == originalMap, "map restore failed");
 
     Console.WriteLine("hw_smoke: all steps passed");
@@ -106,6 +106,14 @@ return 0;
 
 // Serial ports belonging to a Raspberry Pi Debugprobe (VID 2e8a / PID 000c),
 // resolved through /sys/class/tty the same way Discovery enumerates.
+// Replace the map with `map` (no function instance): stage, check, commit.
+static void ApplyPins(Connection conn, PinMap map)
+{
+    conn.MapStage(map.ToDraft());
+    conn.MapCheck();
+    _ = conn.MapCommit();
+}
+
 static List<string> DebugprobePorts()
 {
     var ports = new List<string>();

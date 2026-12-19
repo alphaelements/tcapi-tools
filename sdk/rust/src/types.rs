@@ -510,6 +510,22 @@ impl PinMap {
     /// draft equals this map and has no function instances. Refuses to
     /// encode an invalid map.
     pub fn to_stage_commands(&self) -> Result<Vec<String>> {
+        Ok(stage_lines(&self.draft_items()?))
+    }
+
+    /// The draft that states this map, as the text [`Connection::map_stage`]
+    /// takes (`version=3;[pins];GP0=...;...`, items separated by `;`). Every
+    /// DIO pin is stated and no function instance, so staging, checking and
+    /// committing it replaces the whole map with this one; a function
+    /// instance the device runs is then removed (or refused with `Busy`).
+    /// Refuses to encode an invalid map.
+    ///
+    /// [`Connection::map_stage`]: crate::Connection::map_stage
+    pub fn to_draft(&self) -> Result<String> {
+        Ok(self.draft_items()?.join(";"))
+    }
+
+    fn draft_items(&self) -> Result<Vec<String>> {
         self.validate()?;
         let mut items = vec!["version=3".to_string(), "[pins]".to_string()];
         for gp in 0..32u8 {
@@ -540,7 +556,7 @@ impl PinMap {
             };
             items.push(format!("GP{gp}={attrs}"));
         }
-        Ok(stage_lines(&items))
+        Ok(items)
     }
 }
 

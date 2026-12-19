@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { Connection } from "../src/connection.js";
+import type { MapChange } from "../src/instance.js";
 import { ErrorCode, SdkError } from "../src/errors.js";
 import { BadMapError, errorDetailGet } from "../src/errors.js";
 import {
@@ -18,6 +19,7 @@ import {
   hasSync,
   type PinMap,
   type PushEvent,
+  pinMapToDraft,
   pinMapToStageCommands,
 } from "../src/types.js";
 import { FakePort } from "./helpers/fake-port.js";
@@ -55,8 +57,18 @@ async function expectCode(promise: Promise<unknown>, code: ErrorCode): Promise<v
 }
 
 /**
+ * Replace the map with `map` and no function instance: `map stage` of its
+ * draft, then `map commit`. The golden transcripts record no `map check`
+ * between the two, so the replay sends none.
+ */
+async function stageAndCommit(conn: Connection, map: PinMap): Promise<MapChange[]> {
+  await conn.mapStage(pinMapToDraft(map));
+  return conn.mapCommit();
+}
+
+/**
  * Send the `map stage` / `map commit` requests the golden case expects next, as
- * raw lines exactly as the transcript has them (`Connection.mapSet` always
+ * raw lines exactly as the transcript has them (`pinMapToDraft` always
  * states every pin, the firmware's own tests stage only the pins they care
  * about). Returns the response of the commit.
  */
@@ -221,7 +233,7 @@ describe("digital I/O", () => {
 });
 
 describe("pin map", () => {
-  it("mapSet stages every pin and commits; mapGet reads the map back", async () => {
+  it("a map draft stages every pin and commits; mapGet reads the map back", async () => {
     const stage = pinMapToStageCommands(MAP_FULL);
     const port = new FakePort();
     const lines: string[] = [];
@@ -232,7 +244,7 @@ describe("pin map", () => {
       else port.feed("OK");
     };
     const conn = await Connection.fromPort(port);
-    await conn.mapSet(MAP_FULL);
+    await stageAndCommit(conn, MAP_FULL);
     expect(lines).toEqual(["version", ...stage, "map commit"]);
     expect(lines).not.toContain("map set");
     expect(lines.some((l) => l.startsWith("map set"))).toBe(false);
@@ -250,11 +262,12 @@ describe("pin map", () => {
     expect(port.remainingRequests()).toBe(0);
   });
 
-  it("mapSet validates before sending", async () => {
+  it("the draft of an invalid map is refused before anything is sent", async () => {
     const { conn, port } = await open([]);
-    await expectCode(conn.mapSet({ ...MAP_FULL, flags: 1 }), ErrorCode.InvalidArgument);
-    await expectCode(conn.mapSet({ ...MAP_FULL, direction: 1 << 23 }), ErrorCode.InvalidArgument);
+    expect(() => pinMapToDraft({ ...MAP_FULL, flags: 1 })).toThrow(SdkError);
+    expect(() => pinMapToDraft({ ...MAP_FULL, direction: 1 << 23 })).toThrow(SdkError);
     expect(port.written).toEqual(["version"]);
+    expect("mapSet" in conn).toBe(false);
   });
 
   it("mapSave and mapDefault", async () => {
@@ -282,11 +295,11 @@ describe("pin map", () => {
       { outBits: 0, holdTicks: 100 },
     ]);
     await conn.patternRun("loop", 1000);
-    await expectCode(conn.mapSet(MAP_FULL), ErrorCode.Busy);
+    await expectCode(stageAndCommit(conn, MAP_FULL), ErrorCode.Busy);
     await expectCode(conn.mapDefault(), ErrorCode.Busy);
     expect((await conn.mapGet()).pins.direction).toBe(3); // map get is still served
     await conn.patternStop();
-    await conn.mapSet(MAP_FULL);
+    await stageAndCommit(conn, MAP_FULL);
     expect((await conn.mapGet()).pins).toEqual(MAP_FULL);
     expect(port.remainingRequests()).toBe(0);
   });
@@ -307,7 +320,7 @@ describe("pin map", () => {
       else port.feed("OK");
     };
     const conn = await Connection.fromPort(port);
-    const err = await conn.mapSet(defaultPinMap()).then(
+    const err = await stageAndCommit(conn, defaultPinMap()).then(
       () => undefined,
       (e: unknown) => e,
     );

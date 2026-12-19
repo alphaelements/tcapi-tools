@@ -25,7 +25,7 @@ internal sealed class ReplayStats
 
     /// <summary>Raw fallbacks that are lines of a <c>map stage</c> draft or its
     /// <c>map commit</c> / <c>map check</c>: the typed API sends a draft through
-    /// <c>MapSet</c>, which states every pin, while the transcripts stage only the
+    /// <c>PinMap.ToDraft</c>, which states every pin, while the transcripts stage only the
     /// pins they care about (row breaks of their own).</summary>
     public int RawMapDraft;
     public int LocalRejects;

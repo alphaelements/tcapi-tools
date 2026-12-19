@@ -16,7 +16,7 @@ public class E2eTests
     private static void AssertScriptFollowed(GoldenFw fw) => Assert.Empty(fw.Mismatches);
 
     /// <summary>Send the <c>map stage</c> / <c>map commit</c> requests the golden case
-    /// has next, with the exact lines of the transcript (<c>Connection.MapSet</c>
+    /// has next, with the exact lines of the transcript (<c>PinMap.ToDraft</c>
     /// always states every pin, the firmware's own tests stage only the pins they
     /// care about). Returns the response of the commit.</summary>
     private static IReadOnlyList<string> GoldenMap(GoldenFw fw, Connection conn)
@@ -239,7 +239,7 @@ public class E2eTests
     }
 
     [Fact]
-    public void MapSetStagesEveryPinAndCommitsAndAnInvalidMapIsNeverSent()
+    public void AMapDraftStagesEveryPinAndCommitsAndAnInvalidMapIsNeverSent()
     {
         var port = new FakePort();
         port.OnCommand = line => port.Feed(
@@ -247,7 +247,8 @@ public class E2eTests
                 ? GoldenCorpus.FirstResponse("version").ToArray()
                 : line == "map commit" ? ["OK count=0"] : ["OK"]);
         using var conn = Connection.FromPort(port);
-        conn.MapSet(PinMapTests.DocMap);
+        conn.MapStage(PinMapTests.DocMap.ToDraft());
+        conn.MapCommit();
         var stage = PinMapTests.DocMap.ToStageCommands();
         Assert.Equal(["version", .. stage, "map commit"], port.Written);
         Assert.DoesNotContain(port.Written, l => l.StartsWith("map set", StringComparison.Ordinal));
@@ -255,8 +256,9 @@ public class E2eTests
 
         var sent = port.Written.Count;
         TestHelpers.AssertSdkThrows(
-            ErrorCode.InvalidArgument, () => conn.MapSet(PinMapTests.DocMap with { Flags = 1 }));
+            ErrorCode.InvalidArgument, () => (PinMapTests.DocMap with { Flags = 1 }).ToDraft());
         Assert.Equal(sent, port.Written.Count);
+        Assert.Null(typeof(Connection).GetMethod("MapSet"));
     }
 
     [Fact]
@@ -284,7 +286,11 @@ public class E2eTests
         };
         using var conn = Connection.FromPort(port);
         var ex = Assert.IsType<BadMapException>(
-            Assert.ThrowsAny<SdkException>(() => conn.MapSet(PinMap.Default)));
+            Assert.ThrowsAny<SdkException>(() =>
+            {
+                conn.MapStage(PinMap.Default.ToDraft());
+                conn.MapCommit();
+            }));
         Assert.Null(ex.Word);
         Assert.Equal("fn.pwm0", Assert.Single(ex.Details).Get("owner"));
 

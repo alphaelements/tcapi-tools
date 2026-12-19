@@ -45,6 +45,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serialport::TTYPort;
+use tcapi_sdk::config::MapDocument;
 use tcapi_sdk::instance::{PwmLevel, PwmSet};
 use tcapi_sdk::{
     Connection, EdgeMode, FnKind, PatternMode, PatternStep, PinMap, PushEvent, SdkError,
@@ -173,7 +174,14 @@ fn loopback_map() -> PinMap {
 
 /// Toggle GP0 every `hold_ticks` pattern ticks (200 ns each), `repeat` times.
 fn start_toggling(conn: &mut Connection, hold_ticks: u32, repeat: u16) {
-    conn.map_set(&loopback_map()).expect("map set");
+    conn.apply_map(
+        &MapDocument {
+            pins: loopback_map(),
+            ..MapDocument::default()
+        },
+        false,
+    )
+    .expect("map apply");
     conn.pattern_load(&[
         PatternStep {
             out_bits: 0x1,

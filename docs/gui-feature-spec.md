@@ -748,7 +748,7 @@ fn map_get() -> Result<MapView, String>
 /// removes the ones the device runs (a running one is `ERR BUSY fn=<id>`
 /// unless `force`). Returns what the commit did to each instance.
 #[tauri::command]
-fn map_set(map: PinMap, force: bool) -> Result<Vec<MapChange>, String>
+fn map_replace(map: PinMap, force: bool) -> Result<Vec<MapChange>, String>
 
 /// Read a `map.toml` (schema v3, instances included) and apply it the same
 /// way (`Connection::map_load`). A `version = 2` file is refused before
@@ -770,7 +770,7 @@ fn map_default() -> Result<(), String>
 
 /// Evaluates a map.toml (schema v3, docs/config-files.md) with the SDK
 /// config parser (`tcapi_sdk::config::load_map`) and returns the map
-/// without touching the device; the frontend applies it via `map_set`
+/// without touching the device; the frontend applies it via `map_replace`
 (a file with instances goes through `map_apply_file`).
 /// A file with `[fn.*]` or `[target.*]` is refused (the editor handles
 /// `[pins]` only). Errors read `<path>:<line>: <message>`.

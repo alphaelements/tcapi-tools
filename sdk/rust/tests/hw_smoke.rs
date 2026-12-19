@@ -19,6 +19,7 @@
 //! to pick a specific one (e.g. the loopback rig). Default: first in
 //! port order.
 
+use tcapi_sdk::config::MapDocument;
 use tcapi_sdk::{
     discover, discover_detailed, Connection, EdgeMode, PatternState, PatternStep, PinMap,
     PushEvent, PATTERN_TICK_NS, TS_GET_MAX, VALID_DIO_MASK,
@@ -144,7 +145,14 @@ fn hw_full_smoke() {
         edge: VALID_DIO_MASK & !0xFFF,
         ..PinMap::default()
     };
-    conn.map_set(&work_map).expect("map set");
+    conn.apply_map(
+        &MapDocument {
+            pins: work_map,
+            ..MapDocument::default()
+        },
+        false,
+    )
+    .expect("map apply");
     let active = conn.map_get().expect("map get after set");
     assert_eq!(active.pins, work_map);
 
@@ -251,7 +259,14 @@ fn hw_full_smoke() {
     );
 
     // --- restore original map and persist ---
-    conn.map_set(&original_map.pins).expect("map restore");
+    conn.apply_map(
+        &MapDocument {
+            pins: original_map.pins,
+            ..MapDocument::default()
+        },
+        false,
+    )
+    .expect("map restore");
     conn.map_save().expect("map save");
     let restored = conn.map_get().expect("map get final");
     assert_eq!(restored, original_map);

@@ -715,7 +715,7 @@ export function installMockDevice(): void {
       // --- pin map ---
       case "map_get":
         return parseMapView(run("map get")[0]);
-      case "map_set":
+      case "map_replace":
         return applyPinMap(args.map as WirePinMap, Boolean(args.force));
       case "map_save":
         run("map save");

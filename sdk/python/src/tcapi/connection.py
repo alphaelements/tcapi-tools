@@ -44,7 +44,6 @@ from .types import (
     PatternMode,
     PatternStatus,
     PatternStep,
-    PinMap,
     PushEvent,
     ResetInfo,
     SafetyState,
@@ -330,20 +329,6 @@ class Connection:
         """``map get`` — the digital I/O part of the current map (validated)
         and the number of function instances."""
         return protocol.parse_map(self._transport.command("map get"))
-
-    def map_set(self, pin_map: PinMap) -> None:
-        """Replace the map with ``pin_map``: ``map stage`` (count line, then
-        the rows), then ``map commit``. Validated (R-M1) before anything is
-        sent.
-
-        The draft states only the digital I/O pins, so a successful commit
-        leaves no function instances; the device refuses with ``ERR BUSY
-        fn=<id>`` while one runs. ``map commit`` also resets the pattern
-        engine and disarms the timestamp engine."""
-        for line in pin_map.to_stage_commands():
-            self._transport.command(line)
-        data, _changes = self._transport.command_counted("map commit")
-        protocol.parse_count_field(data)
 
     def map_save(self) -> None:
         """``map save`` — persist the current map to flash."""

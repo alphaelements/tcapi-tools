@@ -11,6 +11,7 @@ import base64
 import pytest
 
 from tcapi import protocol
+from tcapi.connection import Connection
 from tcapi.errors import (
     ArbLostError,
     BadMapError,
@@ -38,6 +39,7 @@ from tcapi.errors import (
     UnknownCmdError,
     UnknownDeviceError,
 )
+from tcapi.instance import map_stage_lines
 from tcapi.types import (
     EventBlock,
     Feature,
@@ -534,6 +536,17 @@ class TestMap:
     def test_map_set_is_gone(self):
         assert not hasattr(protocol, "map_set_command")
         assert not hasattr(PinMap, "to_set_args")
+        assert not hasattr(Connection, "map_set")
+
+    def test_draft_of_a_map_stages_to_the_rows_of_its_stage_commands(self):
+        draft = PinMap.default().to_draft()
+        assert draft.startswith("version=3;[pins];GP0=")
+        assert "[fn." not in draft
+        assert map_stage_lines(draft) == PinMap.default().to_stage_commands()
+
+    def test_draft_validates_first(self):
+        with pytest.raises(InvalidArgumentError):
+            PinMap(0, 0x00800000, 0, 0, 0, 0, 0, 0).to_draft()
 
 
 # --- read / write / state ---

@@ -534,25 +534,6 @@ public sealed partial class Connection : IDisposable
     public MapView MapGet(CancellationToken cancellationToken = default) =>
         Query("map get", Protocol.ParseMap, cancellationToken);
 
-    /// <summary>Replace the map with <paramref name="map"/>: <c>map stage</c> (the
-    /// count line, then the rows), then <c>map commit</c>. Validated (R-M1) before
-    /// anything is sent.
-    ///
-    /// The draft states only the digital I/O pins, so a successful commit leaves
-    /// no function instances; the device refuses with <c>ERR BUSY fn=&lt;id&gt;</c>
-    /// (<see cref="ErrorCode.Busy"/>) while one runs. <c>map commit</c> also
-    /// resets the pattern engine and disarms the timestamp engine.</summary>
-    public void MapSet(PinMap map, CancellationToken cancellationToken = default)
-    {
-        foreach (var line in map.ToStageCommands())
-        {
-            Ok(line, cancellationToken);
-        }
-
-        var (data, _) = _transport.CommandCounted("map commit", cancellationToken);
-        _ = Parsed(data, Protocol.ParseCountField);
-    }
-
     /// <summary><c>map save</c> — persist the current map to flash.</summary>
     public void MapSave(CancellationToken cancellationToken = default) =>
         Ok("map save", cancellationToken);

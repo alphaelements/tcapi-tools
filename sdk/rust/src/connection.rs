@@ -9,8 +9,8 @@ use crate::protocol;
 use crate::transport::{EventReceiver, SharedTransport, TrafficHook, Transport};
 use crate::types::{
     Capabilities, DeviceInfo, EdgeMode, IoState, MapView, Pads, PatternMode, PatternStatus,
-    PatternStep, PinMap, ResetInfo, SafetyConfig, SafetyState, SyncStatus, TimestampResult,
-    TsStatus, VersionInfo, PROTO_VERSION,
+    PatternStep, ResetInfo, SafetyConfig, SafetyState, SyncStatus, TimestampResult, TsStatus,
+    VersionInfo, PROTO_VERSION,
 };
 
 /// An open connection to a Tcapi-DIO device.
@@ -167,35 +167,6 @@ impl Connection {
     pub fn map_get(&mut self) -> Result<MapView> {
         let data = self.transport.command("map get")?;
         protocol::parse_map(&data)
-    }
-
-    /// Replace the map with the digital I/O map `map`: `map stage` (count
-    /// line, then the rows), then `map commit`. Validated (R-M1) before
-    /// anything is sent.
-    ///
-    /// **This is a full replacement and DIO only.** The draft states only the
-    /// `[pins]` part, so a successful commit leaves no function instances: it
-    /// removes every instance the device runs (their pins return to digital
-    /// input) unless one is running, which the device refuses with
-    /// `ERR BUSY fn=<id>`. To keep or change instances, build the whole draft
-    /// and use [`Connection::map_stage`] + [`Connection::map_check`] +
-    /// [`Connection::map_commit`]. `map commit` also resets the pattern engine
-    /// and disarms the timestamp engine. The method is kept for DIO-only
-    /// devices and callers; it exists for the DIO unit only (the function
-    /// instances belong to the draft API).
-    ///
-    /// # Errors / side effects
-    ///
-    /// Not atomic on the wire: if a `map stage` line is refused, the error is
-    /// returned at once and nothing is sent to undo the rows already staged
-    /// (the SDK does not invent wire semantics for that); the live map is
-    /// unchanged until `map commit` succeeds.
-    pub fn map_set(&mut self, map: &PinMap) -> Result<()> {
-        for line in map.to_stage_commands()? {
-            self.transport.command(&line)?;
-        }
-        self.map_commit(false)?;
-        Ok(())
     }
 
     /// `map save` — persist the current map to flash.
@@ -638,9 +609,10 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MapDocument;
     use crate::testutil::{pong_for, FakeDevice};
     use crate::types::{
-        SafetyConfig, StartDropReason, SyncServo, SyncStart, TimeKind, TimestampEvent,
+        PinMap, SafetyConfig, StartDropReason, SyncServo, SyncStart, TimeKind, TimestampEvent,
     };
     use assert_matches::assert_matches;
 
@@ -895,44 +867,30 @@ mod tests {
     }
 
     #[test]
-    fn map_set_stages_rows_then_commits() {
-        let (conn, dev) = connect(FW, |cmd| {
-            if cmd.starts_with("map stage") {
-                Some(vec!["OK".to_string()])
-            } else {
-                (cmd == "map commit").then(|| vec!["OK count=0".to_string()])
-            }
-        });
-        let mut conn = conn.unwrap();
-        conn.map_set(&PinMap::default()).unwrap();
-        let sent = dev.commands();
-        let n = sent.len() - 3; // version, count line, ..., commit
-        assert_eq!(sent[1], format!("map stage count={n}"));
-        assert!(sent[2].starts_with(&format!(
-            "map stage row=0 of={n} data=version=3;[pins];GP0="
-        )));
-        assert_eq!(sent.last().unwrap(), "map commit");
-        assert!(sent.iter().all(|l| l.len() <= 256));
-        assert!(!sent.iter().any(|l| l.starts_with("map set")));
-    }
-
-    #[test]
-    fn map_set_refuses_an_invalid_map_before_sending() {
+    fn apply_map_refuses_an_invalid_map_before_sending() {
         let (conn, dev) = connect(FW, |_| None);
         let mut conn = conn.unwrap();
-        let bad = PinMap {
-            flags: 1,
-            ..PinMap::default()
+        let bad = MapDocument {
+            pins: PinMap {
+                flags: 1,
+                ..PinMap::default()
+            },
+            ..MapDocument::default()
         };
-        assert_matches!(conn.map_set(&bad), Err(SdkError::InvalidArgument(_)));
+        assert_matches!(
+            conn.apply_map(&bad, false),
+            Err(SdkError::InvalidArgument(_))
+        );
         assert_eq!(dev.commands(), ["version"]);
     }
 
     #[test]
-    fn map_set_reports_a_rejected_commit_with_its_pin_list() {
-        let (conn, _dev) = connect(FW, |cmd| {
+    fn apply_map_reports_a_rejected_commit_with_its_pin_list() {
+        let (conn, dev) = connect(FW, |cmd| {
             if cmd.starts_with("map stage") {
                 Some(vec!["OK".to_string()])
+            } else if cmd == "map check" {
+                Some(vec!["OK count=0".to_string()])
             } else {
                 (cmd == "map commit").then(|| {
                     vec![
@@ -942,12 +900,17 @@ mod tests {
                 })
             }
         });
-        match conn.unwrap().map_set(&PinMap::default()).unwrap_err() {
+        let doc = MapDocument::default();
+        match conn.unwrap().apply_map(&doc, false).unwrap_err() {
             SdkError::BadMap { details, .. } => {
                 assert_eq!(details[0].get("owner"), Some("fn.pwm0"));
             }
             other => panic!("{other:?}"),
         }
+        let sent = dev.commands();
+        assert!(sent.iter().any(|l| l == "map check"));
+        assert_eq!(sent.last().unwrap(), "map commit");
+        assert!(!sent.iter().any(|l| l.starts_with("map set")));
     }
 
     #[test]

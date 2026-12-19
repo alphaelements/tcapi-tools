@@ -396,6 +396,19 @@ class PinMap:
         firmware's own transcripts). Every DIO pin is stated, so the draft
         equals this map and has no function instances. Refuses to encode an
         invalid map."""
+        return stage_lines(self._draft_items())
+
+    def to_draft(self) -> str:
+        """The draft that states this map, as the text
+        :meth:`~tcapi.connection.Connection.map_stage` takes
+        (``version=3;[pins];GP0=...;...``, items separated by ``;``). Every DIO
+        pin is stated and no function instance, so staging, checking and
+        committing it replaces the whole map with this one; a function instance
+        the device runs is then removed (or refused with ``ERR BUSY``).
+        Refuses to encode an invalid map."""
+        return ";".join(self._draft_items())
+
+    def _draft_items(self) -> list[str]:
         self.validate()
         items = ["version=3", "[pins]"]
         for gp in range(32):
@@ -419,7 +432,7 @@ class PinMap:
                     f"edge={_bool(self.edge & bit)}"
                 )
             items.append(f"GP{gp}={attrs}")
-        return stage_lines(items)
+        return items
 
 
 def _bool(mask: int) -> str:

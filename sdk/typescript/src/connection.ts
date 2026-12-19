@@ -133,7 +133,6 @@ import {
   type PatternMode,
   type PatternStatus,
   type PatternStep,
-  type PinMap,
   type PushEvent,
   type ResetInfo,
   type SafetyConfig,
@@ -144,7 +143,6 @@ import {
   type TsStatus,
   type VersionInfo,
   hex8,
-  pinMapToStageCommands,
 } from "./types.js";
 
 export interface ConnectionEvents {
@@ -356,23 +354,6 @@ export class Connection {
    */
   async mapGet(): Promise<MapView> {
     return protocol.parseMap(await this.transport.command("map get"));
-  }
-
-  /**
-   * Replace the map with `map`: `map stage` (the count line, then the rows),
-   * then `map commit`. Validated (R-M1) before anything is sent.
-   *
-   * The draft states only the digital I/O pins, so a successful commit leaves
-   * no function instances; the device refuses with `ERR BUSY fn=<id>` while
-   * one runs. `map commit` also resets the pattern engine and disarms the
-   * timestamp engine.
-   */
-  async mapSet(map: PinMap): Promise<void> {
-    for (const line of pinMapToStageCommands(map)) {
-      await this.transport.command(line);
-    }
-    const [data] = await this.transport.commandCounted("map commit");
-    protocol.parseCountField(data);
   }
 
   /** `map save` — persist the current map to flash. */

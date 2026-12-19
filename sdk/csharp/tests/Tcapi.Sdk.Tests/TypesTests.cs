@@ -153,6 +153,17 @@ public class PinMapTests
     }
 
     [Fact]
+    public void ADraftStatesEveryPinAndNoFunctionInstanceAndStagesToTheSameRows()
+    {
+        var draft = DocMap.ToDraft();
+        Assert.StartsWith("version=3;[pins];GP0=", draft, StringComparison.Ordinal);
+        Assert.DoesNotContain("[fn.", draft, StringComparison.Ordinal);
+        Assert.Equal(DocMap.ToStageCommands(), InstanceProtocol.MapStageLines(draft));
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.InvalidArgument, () => (DocMap with { Flags = 1 }).ToDraft());
+    }
+
+    [Fact]
     public void StageCommandsStateOutputsWithTheirDefaultAndPolarity()
     {
         var data = string.Join(';', DocMap.ToStageCommands().Skip(1)

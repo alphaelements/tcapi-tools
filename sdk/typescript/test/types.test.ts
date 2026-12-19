@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { ErrorCode, SdkError } from "../src/errors.js";
+import { mapStageLines } from "../src/instance.js";
 import {
   DIO_CHANNELS,
   FEATURE_ALL,
@@ -27,6 +28,7 @@ import {
   patternStepHoldNs,
   patternStepToText,
   pinLabel,
+  pinMapToDraft,
   pinMapToStageCommands,
   syncServoFromName,
   startDropReasonFromName,
@@ -234,6 +236,15 @@ describe("validatePinMap (R-M1)", () => {
     const lines = pinMapToStageCommands(base());
     expect(lines[0]).toMatch(/^map stage count=\d+$/);
     expect(lines.join("\n").match(/GP\d+=/g)).toHaveLength(DIO_CHANNELS);
+  });
+
+  it("pinMapToDraft states every DIO pin and no function instance, and stages to the same rows", () => {
+    invalid(() => pinMapToDraft({ ...base(), flags: 1 }));
+    const draft = pinMapToDraft(base());
+    expect(draft).toMatch(/^version=3;\[pins\];GP0=/);
+    expect(draft).not.toContain("[fn.");
+    expect(draft.match(/GP\d+=/g)).toHaveLength(DIO_CHANNELS);
+    expect(mapStageLines(draft)).toEqual(pinMapToStageCommands(base()));
   });
 });
 
