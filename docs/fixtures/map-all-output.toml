@@ -1,7 +1,7 @@
 # All-output map: every valid DIO pin (GP0-GP22, GP26, GP27) is a push-pull
 # output idling low. No pull, no edge detection.
 # expected: dir=0x0c7fffff pull_up=0x00000000 pull_down=0x00000000 out_default=0x00000000 out_polarity=0x00000000 in_polarity=0x00000000 edge=0x00000000
-version = 2
+version = 3
 
 [pins]
 GP0  = { dir = "out" }

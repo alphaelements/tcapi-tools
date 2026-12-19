@@ -1,0 +1,7 @@
+# Every wiring names its function instance. Reported on the wiring header.
+# expected_error: target.t: missing key "fn"
+# expected_line: 6
+version = 3
+
+[target.t]
+profile = "p"

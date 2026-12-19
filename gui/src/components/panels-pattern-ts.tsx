@@ -2,21 +2,23 @@
 // panels-pattern-ts.tsx — PatternEditor + TimestampViewer
 // Ported from design-reference panels-pattern-ts.jsx (mechanical
 // ESM/TSX conversion). "Load File…" and the exports use real
-// file dialogs; capture goes through ts_get / ts_get_reconciled.
+// file dialogs; capture goes through ts_get (ticks and the time kind of
+// every event, as the device reports them).
 // ============================================================
 import { useMemo, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { fmt } from "../lib/fmt";
 import { invoke, tauriAvailable } from "../lib/tauri";
-import { formatHold, parseHoldInput } from "../lib/pattern";
+import { formatHold, parseHoldInput, patternTickPeriodNs } from "../lib/pattern";
+import { tsCsv, tsJson, type TimeKindName } from "../lib/tsexport";
 import { pinLabel } from "../lib/pins";
 import { PatternStepUi, TcapiStore, useStore } from "../store/store";
 
 /// Hold field text → ticks. Text that is not a valid hold becomes 0, which
 /// the field flags and the upload rejects with a clear error.
-function parseHoldTicks(text: string, tickNs: number): number {
+function parseHoldTicks(text: string, patternTickHz: number): number {
   try {
-    return parseHoldInput(text, tickNs);
+    return parseHoldInput(text, patternTickHz);
   } catch {
     return 0;
   }
@@ -57,7 +59,7 @@ export function PatternEditor() {
   const outs = TcapiStore.outputChannels();
   const nOut = outs.length;
   const running = p.playState === "running";
-  const tickNs = TcapiStore.tickNs();
+  const patternTickHz = TcapiStore.patternTickHz();
 
   async function loadFile() {
     if (!tauriAvailable) {
@@ -81,11 +83,11 @@ export function PatternEditor() {
         <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 8px", background: "var(--surface-2)", borderBottom: "1px solid var(--border-soft)" }}>
           <span className="eyebrow" style={{ width: 22 }}>#</span>
           <span className="eyebrow" style={{ flex: 1 }}>output bits (MSB→LSB)</span>
-          <span className="eyebrow" style={{ width: 108, textAlign: "right" }}>hold (ticks · {tickNs} ns)</span>
+          <span className="eyebrow" style={{ width: 108, textAlign: "right" }}>hold (ticks · {patternTickPeriodNs(patternTickHz)} ns)</span>
         </div>
         <div className="scroll-y" style={{ maxHeight: 188 }}>
           {p.steps.map((s, i) => (
-            <StepRow key={i} step={s} idx={i} outs={outs} tickNs={tickNs} active={running && p.curStep === i} />
+            <StepRow key={i} step={s} idx={i} outs={outs} patternTickHz={patternTickHz} active={running && p.curStep === i} />
           ))}
         </div>
         <div style={{ display: "flex", gap: 6, padding: 7, borderTop: "1px solid var(--border-soft)" }}>
@@ -133,7 +135,7 @@ export function PatternEditor() {
 /// while typing; the parsed tick count is pushed to the store on every
 /// change and shown with its nanosecond equivalent underneath. Plain numbers
 /// are ticks; `ns` / `us` / `ms` suffixes are converted.
-function HoldInput({ holdTicks, tickNs, onChange }: { holdTicks: number; tickNs: number; onChange: (holdTicks: number) => void }) {
+function HoldInput({ holdTicks, patternTickHz, onChange }: { holdTicks: number; patternTickHz: number; onChange: (holdTicks: number) => void }) {
   const [text, setText] = useState(String(holdTicks));
   const [lastTicks, setLastTicks] = useState(holdTicks);
   if (holdTicks !== lastTicks) {
@@ -146,20 +148,20 @@ function HoldInput({ holdTicks, tickNs, onChange }: { holdTicks: number; tickNs:
     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", width: 108 }}>
       <input className="field" value={text} aria-label="hold ticks" aria-invalid={!valid}
         onChange={(e) => {
-          const ticks = parseHoldTicks(e.target.value, tickNs);
+          const ticks = parseHoldTicks(e.target.value, patternTickHz);
           setText(e.target.value);
           setLastTicks(ticks);
           onChange(ticks);
         }}
         style={{ width: 96, padding: "3px 6px", fontSize: 11, textAlign: "right", borderColor: valid ? undefined : "#ef4444" }} />
       <span className="mono dim" data-testid="hold-readout" style={{ fontSize: 8.5, color: valid ? undefined : "#ef4444" }}>
-        {valid ? formatHold(holdTicks, tickNs) : "invalid hold"}
+        {valid ? formatHold(holdTicks, patternTickHz) : "invalid hold"}
       </span>
     </div>
   );
 }
 
-function StepRow({ step, idx, outs, tickNs, active }: { step: PatternStepUi; idx: number; outs: number[]; tickNs: number; active: boolean }) {
+function StepRow({ step, idx, outs, patternTickHz, active }: { step: PatternStepUi; idx: number; outs: number[]; patternTickHz: number; active: boolean }) {
   const bits = [];
   for (let i = outs.length - 1; i >= 0; i--) {
     const b = outs[i];
@@ -175,7 +177,7 @@ function StepRow({ step, idx, outs, tickNs, active }: { step: PatternStepUi; idx
     <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 8px", borderBottom: "1px solid var(--border-soft)", background: active ? "color-mix(in oklab, var(--accent) 14%, transparent)" : "transparent" }}>
       <span className="mono" style={{ width: 22, fontSize: 10.5, color: "var(--text-dim)" }}>{String(idx).padStart(2, "0")}</span>
       <div style={{ flex: 1, display: "flex", gap: 2, flexWrap: "wrap" }}>{bits}</div>
-      <HoldInput holdTicks={step.holdTicks} tickNs={tickNs} onChange={(holdTicks) => TcapiStore.updateStep(idx, { holdTicks })} />
+      <HoldInput holdTicks={step.holdTicks} patternTickHz={patternTickHz} onChange={(holdTicks) => TcapiStore.updateStep(idx, { holdTicks })} />
       <button className="btn ghost icon sm" style={{ width: 20, height: 20 }} onClick={() => TcapiStore.removeStep(idx)} title="remove">×</button>
     </div>
   );
@@ -187,7 +189,6 @@ export function TimestampViewer() {
   const S = TcapiStore.get();
   const connected = S.connStatus === "connected";
   const ts = S.ts;
-  const [reconcile, setReconcile] = useState(true);
   const res = ts.result;
   const tsDepth = S.capabilities?.tsDepth ?? 4096;
 
@@ -208,7 +209,7 @@ export function TimestampViewer() {
       span: res.span,
       min: ivals.length ? Math.min(...ivals) : 0,
       max: ivals.length ? Math.max(...ivals) : 0,
-      recon: res.rows.filter((r) => r.reconciled).length,
+      kinds: kindCounts(res.rows),
     };
   }, [res]);
 
@@ -236,12 +237,14 @@ export function TimestampViewer() {
         ) : (
           <button className="btn sm" style={{ flex: 1, justifyContent: "center" }} onClick={() => void TcapiStore.disarmTs()}>Disarm</button>
         )}
-        <button className="btn sm" style={{ flex: 1, justifyContent: "center" }} disabled={!ts.armed} onClick={() => void TcapiStore.captureTs(reconcile)}>Capture</button>
+        <button className="btn sm" style={{ flex: 1, justifyContent: "center" }} disabled={!ts.armed} onClick={() => void TcapiStore.captureTs()}>Capture</button>
       </div>
-      <label onClick={() => setReconcile(!reconcile)} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--text-secondary)", cursor: "pointer" }}>
-        <span className={"switch " + (reconcile ? "on" : "")} style={{ transform: "scale(.8)" }}></span>
-        Reconcile timestamps
-      </label>
+      {/* the event stream owns the engine: it is off while armed */}
+      {ts.armed && S.subscribed && (
+        <div className="mono dim" style={{ fontSize: 9.5 }}>
+          Live events are paused while armed (the stream and ts arm share the engine); Disarm resumes them.
+        </div>
+      )}
 
       {/* device buffer overflowed during capture: events were dropped */}
       {res?.overflow && (
@@ -258,22 +261,24 @@ export function TimestampViewer() {
           <Stat k="span" v={(stats.span / 1000).toFixed(1) + " µs"} />
           <Stat k="min Δ" v={(stats.min / 1000).toFixed(2) + " µs"} />
           <Stat k="max Δ" v={(stats.max / 1000).toFixed(2) + " µs"} />
+          <Stat k="time base" v={stats.kinds} />
         </div>
       )}
 
       {/* table */}
       <div style={{ flex: 1, minHeight: 90, border: "1px solid var(--border-soft)", borderRadius: "var(--r-sm)", overflow: "hidden", display: "flex", flexDirection: "column" }}>
-        <div style={{ display: "grid", gridTemplateColumns: "28px 1fr 64px 70px", gap: 4, padding: "5px 8px", background: "var(--surface-2)", borderBottom: "1px solid var(--border-soft)" }}>
-          {["#", "inputs", "raw", "ns"].map((h) => <span key={h} className="eyebrow" style={{ fontSize: 8.5 }}>{h}</span>)}
+        <div style={{ display: "grid", gridTemplateColumns: "28px 1fr 78px 54px 70px", gap: 4, padding: "5px 8px", background: "var(--surface-2)", borderBottom: "1px solid var(--border-soft)" }}>
+          {["#", "inputs", "ticks", "kind", "ns"].map((h) => <span key={h} className="eyebrow" style={{ fontSize: 8.5 }}>{h}</span>)}
         </div>
         <div className="scroll-y" style={{ flex: 1 }}>
           {!res && <div style={{ padding: 16, textAlign: "center", color: "var(--text-dim)", fontSize: 11 }}>{ts.armed ? "Capturing edges… click Capture" : "Arm to capture timestamps"}</div>}
           {res && res.rows.slice(-200).reverse().map((r) => (
-            <div key={r.idx} style={{ display: "grid", gridTemplateColumns: "28px 1fr 64px 70px", gap: 4, padding: "3px 8px", borderBottom: "1px solid var(--border-soft)", background: r.reconciled ? "color-mix(in oklab, #fbbf24 12%, transparent)" : "transparent" }}>
+            <div key={r.idx} data-testid="ts-row" data-kind={r.timeKind} style={{ display: "grid", gridTemplateColumns: "28px 1fr 78px 54px 70px", gap: 4, padding: "3px 8px", borderBottom: "1px solid var(--border-soft)", background: r.timeKind === "local" ? "transparent" : "color-mix(in oklab, " + KIND_COLOR[r.timeKind] + " 12%, transparent)" }}>
               <span className="mono" style={{ fontSize: 9.5, color: "var(--text-dim)" }}>{r.idx}</span>
               <span className="mono" style={{ fontSize: 9.5, color: "#7dd3fc" }}>{fmt.hex(r.inputs)}</span>
-              <span className="mono" style={{ fontSize: 9.5, color: "var(--text-secondary)" }}>{r.rawCount}<span style={{ color: "var(--text-dim)" }}>.{r.rawPhase}</span></span>
-              <span className="mono" style={{ fontSize: 9.5, color: r.reconciled ? "#fbbf24" : "var(--text)" }}>{Math.round(r.computedNs).toLocaleString()}</span>
+              <span className="mono" style={{ fontSize: 9.5, color: "var(--text-secondary)" }}>{r.ticks}</span>
+              <span className="mono" style={{ fontSize: 9.5, color: KIND_COLOR[r.timeKind] }}>{r.timeKind}</span>
+              <span className="mono" style={{ fontSize: 9.5, color: "var(--text)" }}>{Math.round(r.computedNs).toLocaleString()}</span>
             </div>
           ))}
         </div>
@@ -289,33 +294,27 @@ export function TimestampViewer() {
 
 type TsResultUi = NonNullable<ReturnType<typeof TcapiStore.get>["ts"]["result"]>;
 
+/// Colour of each time base: the device's own counter is plain, the master's
+/// (global) and the held (holdover) estimates are marked.
+const KIND_COLOR: Record<TimeKindName, string> = {
+  local: "var(--text-secondary)",
+  global: "#34d399",
+  holdover: "#fbbf24",
+};
+
+/// `local 3 · global 2` for the time bases a capture contains.
+function kindCounts(rows: readonly { timeKind: TimeKindName }[]): string {
+  const counts: Record<TimeKindName, number> = { local: 0, global: 0, holdover: 0 };
+  for (const r of rows) counts[r.timeKind]++;
+  return (Object.keys(counts) as TimeKindName[])
+    .filter((k) => counts[k] > 0)
+    .map((k) => `${k} ${counts[k]}`)
+    .join(" · ");
+}
+
 async function exportData(kind: "csv" | "json", res: TsResultUi | null) {
   if (!res) return;
-  const contents =
-    kind === "csv"
-      ? ["idx,inputs,raw_count,raw_phase,sync_active,timestamp_ns,reconciled"]
-          .concat(
-            res.rows.map((r) =>
-              [r.idx, fmt.hex(r.inputs), r.rawCount, r.rawPhase, r.syncActive ? 1 : 0, Math.round(r.computedNs), r.reconciled ? 1 : 0].join(","),
-            ),
-          )
-          .join("\n") + "\n"
-      : JSON.stringify(
-          {
-            reconciled: res.reconciled,
-            overflow: res.overflow,
-            events: res.rows.map((r) => ({
-              inputs: r.inputs,
-              raw_count: r.rawCount,
-              raw_phase: r.rawPhase,
-              sync_active: r.syncActive,
-              timestamp_ns: Math.round(r.computedNs),
-              reconciled: r.reconciled,
-            })),
-          },
-          null,
-          2,
-        ) + "\n";
+  const contents = (kind === "csv" ? tsCsv(res.rows) : tsJson(res.rows, res.overflow)) + "\n";
 
   if (!tauriAvailable) {
     // Browser preview: download via a blob anchor.

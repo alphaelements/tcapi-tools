@@ -1,0 +1,929 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+
+# The transaction command `bus xfer` and the on-board sequence `bus seq` (VBUS-007/VBUS-008,
+# docs/30-usb-protocol.md section 13.6). Written together with the firmware (vbus-fw-seq) and
+# replayed against it.
+#
+# `bus xfer <id> [addr=<a>|cs=<n>] [tx=<hex>] [rx=<n>] [unstick=1]` is one transfer on an SPI or an
+# I2C instance, whichever kind the id names; it answers like `i2c read|write|write_read` or
+# `spi xfer`.
+#
+# `bus seq` runs a list of operations on one bus by itself, one step per turn of the superloop, so
+# the other commands, the input events and the watchdog go on while it runs:
+#   bus seq run <id> <ops...>       collect the operations of the line and start (answers at once)
+#   bus seq begin <id>              start collecting a longer sequence
+#   bus seq add <id> <ops...>       append operations (at most 256 in all, 4096 data bytes)
+#   bus seq run <id>                start what `begin` / `add` collected
+#   bus seq abort <id>              stop the running sequence
+#   bus seq result <id> [offset=<n>] [len=<n>]   state, position, error, times, the bytes read (pages of 400)
+#   bus seq caps                    the limits
+# An operation is its name followed by its `key=value` words:
+#   xfer addr=<a>|cs=<n> [tx=<hex>] [rx=<n>] [keep=1] [unstick=1]   one transfer (`keep=1`: hold the bus)
+#   wait us=<n> | ms=<n>
+#   set pin=<gp> level=<0|1>         drive an output pin (the checks of `write`)
+#   waitpin pin=<gp> level=<0|1> timeout_ms=<n>   wait for an input pin
+#   repeat n=<count> ... end         the body n times
+#   loop max=<n> timeout_ms=<n> until=ack|data<i>:<mask>:<value> ... end   until the condition holds
+# The limits are checked before anything runs (`ERR TOO_LONG`, no signal on any pin): 256 operations,
+# 4096 bytes moved (every repeat counted), 2 s estimated (a transfer counts 200 us + 100 us a byte).
+# `! SEQ_DONE fn=<id> state=done|error|aborted` ends every run. `step` is the 0-based index in the
+# list of operations (`repeat`, `loop` and `end` count) where the run ended; for an error, the
+# operation that failed (the `loop` for a loop that gave up).
+#
+# The simulator polls the device at the instant a sequence has work again (a wait that ends, a step
+# that is ready), as the real superloop that turns over continuously does; a transfer takes no
+# simulated time. `~ i2c_target`, `~ spi_target`, `~ expect_i2c` and `~ expect_spi` are the
+# directives of i2c.txt and spi.txt.
+
+# --- seq_caps_states_the_limits ---
+# SPEC-P3-SEQ-005: the limits the device accepts; `bus seq caps` moves nothing and needs no instance.
+> bus seq caps
+< OK ops_max=256 data_max=4096 est_us_max=2000000 depth_max=4 wait_slack_us=2000 xfer_base_us=200 xfer_byte_us=100 result_chunk=400
+> bus seq caps now
+< ERR BAD_PARAM
+
+# --- seq_reads_a_register_with_the_bus_held ---
+# SPEC-P3-SEQ-001/013: `bus seq run` takes the operations in the line, starts at once and answers
+# the size of what it will do (`ops`, the estimated time, the bytes moved). The run is not over
+# until `! SEQ_DONE`; `bus seq result` tells how far it is and, when it is over, the bytes read.
+# `keep=1` holds the bus for the next transfer: the write and the read are one transaction with a
+# repeated START (no STOP between).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 xfer addr=0x50 tx=00 keep=1 xfer addr=0x50 rx=3
+< OK ops=2 est_us=600 data=4
+> bus seq result i0
+< OK state=running step=0 ops=2 bytes=0 t0=0 k=0 offset=0 len=0
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=2 ops=2 bytes=3 t0=0 t1=0 k=0 offset=0 len=3 data=aabbcc
+~ expect_i2c log=S,A50w+,W00+,S,A50r+,Raaa,Rbba,Rccn,P
+
+# --- seq_without_keep_releases_the_bus_between_transfers ---
+# SPEC-P3-SEQ-013: without `keep` every transfer is a transaction of its own: STOP, then a new START.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 xfer addr=0x50 tx=00 xfer addr=0x50 rx=3
+< OK ops=2 est_us=800 data=4
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+~ expect_i2c log=S,A50w+,W00+,P,S,A50r+,Raaa,Rbba,Rccn,P
+
+# --- seq_wait_lasts_at_least_the_time ---
+# SPEC-P3-SEQ-002: a wait lasts at least the time asked (here exactly, the simulator polls at the
+# instant the wait ends; the device is allowed one turn of the superloop, 2 ms, more). The start and
+# the end are times of the clock the input events use: ticks of 6.67 ns (150 ticks per us), `k=0` while
+# the device is not synchronised.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 xfer addr=0x50 tx=00 wait ms=5 xfer addr=0x50 rx=1
+< OK ops=3 est_us=5600 data=2
+~ advance us=4999
+> bus seq result i0
+< OK state=running step=1 ops=3 bytes=0 t0=0 k=0 offset=0 len=0
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=3 ops=3 bytes=1 t0=0 t1=750000 k=0 offset=0 len=1 data=aa
+
+# --- seq_times_are_on_the_axis_of_the_input_events ---
+# SPEC-P3-SEQ-016 / SPEC-P3-CLK: the start and end of a sequence are in the same ticks as the `ts get`
+# rows, converted when the host reads (`k=` is the time kind of that moment).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> ts arm 0x100 rising
+< OK
+> bus seq run i0 wait ms=1
+< OK ops=1 est_us=1000 data=0
+~ advance us=1000
+< ! SEQ_DONE fn=i0 state=done
+~ in=0x00000100
+> ts get 5
+< OK count=1 overflow=0
+<   in=0x00000100 t=150000 k=0
+> bus seq result i0
+< OK state=done step=1 ops=1 bytes=0 t0=0 t1=150000 k=0 offset=0 len=0
+
+# --- seq_a_nak_stops_the_sequence_and_the_result_says_where ---
+# SPEC-P3-SEQ-003/004: a fault ends the sequence at that step: nothing after it runs, the bus is
+# let go (the STOP after the NAK), the bytes read before it stay, and the position and the cause are
+# in the result. The address 0x51 has no target.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 xfer addr=0x50 rx=1 xfer addr=0x51 rx=1 xfer addr=0x50 rx=1
+< OK ops=3 est_us=900 data=3
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=1 ops=3 bytes=1 err=NAK at=addr_r t0=0 t1=0 k=0 offset=0 len=1 data=aa
+~ expect_i2c log=S,A50r+,Raan,P,S,A51r-,P
+~ expect_i2c released=1
+
+# --- seq_data_nak_names_the_byte ---
+# A write that the target refuses at its data byte 0 (the register pointer of the simulated register device).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+~ i2c_target addr=0x50 nak_data=0
+> bus seq run i0 xfer addr=0x50 tx=0102
+< OK ops=1 est_us=400 data=2
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=0 ops=1 bytes=0 err=NAK at=data0 t0=0 t1=0 k=0 offset=0 len=0
+
+# --- seq_a_stuck_bus_ends_the_sequence ---
+# SPEC-P3-SEQ-004: a bus fault is a fault of the step like any other; no signal is put on a stuck bus.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+~ i2c_fault sda
+> bus seq run i0 xfer addr=0x50 rx=1
+< OK ops=1 est_us=300 data=1
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=0 ops=1 bytes=0 err=BUS_STUCK lines=sda t0=0 t1=0 k=0 offset=0 len=0
+~ expect_i2c log=
+
+# --- seq_limit_of_time_is_two_seconds ---
+# SPEC-P3-SEQ-005: 2 s estimated is the most; one microsecond more is refused before anything runs
+# (`ERR TOO_LONG`, nothing on the bus). A repeat multiplies the time of its body.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 xfer addr=0x50 rx=1 wait us=2000001
+< ERR TOO_LONG
+> bus seq run i0 repeat n=3 wait ms=700 end
+< ERR TOO_LONG
+~ expect_i2c log=
+> bus seq result i0
+< ERR NOT_RUNNING
+> bus seq run i0 wait us=2000000
+< OK ops=1 est_us=2000000 data=0
+> bus seq abort i0
+< OK step=0
+
+# --- seq_limit_of_data_is_4096_bytes_with_every_repeat_counted ---
+# SPEC-P3-SEQ-005: 32 x 128 bytes is exactly 4096 and runs; 33 x 128 is refused. The result is read
+# in pages of at most 400 bytes; the register device wraps at 256 registers, so the last bytes
+# are zeros.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 repeat n=33 xfer addr=0x50 rx=128 end
+< ERR TOO_LONG
+~ expect_i2c log=
+> bus seq run i0 repeat n=32 xfer addr=0x50 rx=128 end
+< OK ops=3 est_us=416320 data=4096
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0 offset=0 len=4
+< OK state=done step=3 ops=3 bytes=4096 t0=0 t1=0 k=0 offset=0 len=4 data=aabbcc00
+> bus seq result i0 offset=4092 len=400
+< OK state=done step=3 ops=3 bytes=4096 t0=0 t1=0 k=0 offset=4092 len=4 data=00000000
+> bus seq result i0 offset=4097
+< ERR BAD_PARAM
+
+# --- seq_limit_of_operations_is_256_and_a_long_sequence_is_sent_in_pieces ---
+# SPEC-P3-SEQ-005: `bus seq begin`, any number of `bus seq add` lines (a line is at most 256
+# characters), `bus seq run`. 256 operations are accepted, the 257th is refused and the ones before it
+# stay. 256 waits of 1 us run one after the other.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq begin i0
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq add i0 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1 wait us=1
+< OK
+> bus seq result i0
+< OK state=building ops=256
+> bus seq add i0 wait us=1
+< ERR TOO_LONG
+> bus seq run i0
+< OK ops=256 est_us=256 data=0
+~ advance us=1000
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=256 ops=256 bytes=0 t0=0 t1=38400 k=0 offset=0 len=0
+
+# --- seq_malformed_requests_are_refused_before_anything_runs ---
+# SPEC-P3-SEQ-004: a list that does not close, an address outside 8..119, a `keep` that has no
+# transfer to hand the bus on to, a transfer that moves nothing, a write longer than the controller
+# takes in one transaction, an instance that is no bus.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 repeat n=2 xfer addr=0x50 rx=1
+< ERR BAD_PARAM
+> bus seq run i0 end
+< ERR BAD_PARAM
+> bus seq run i0 xfer addr=0x07 rx=1
+< ERR BAD_PARAM
+> bus seq run i0 xfer addr=0x78 rx=1
+< ERR BAD_PARAM
+> bus seq run i0 xfer addr=0x50 rx=1 keep=1
+< ERR BAD_PARAM
+> bus seq run i0 xfer addr=0x50 rx=1 keep=1 xfer addr=0x51 rx=1
+< ERR BAD_PARAM
+> bus seq run i0 xfer addr=0x50 rx=1 keep=1 xfer addr=0x50 rx=1
+< ERR BAD_PARAM
+> bus seq run i0 xfer addr=0x50
+< ERR BAD_PARAM
+> bus seq run i0 xfer rx=1
+< ERR BAD_PARAM
+> bus seq run i0 xfer addr=0x50 rx=129
+< ERR TOO_LONG
+> bus seq run i0 repeat n=1 repeat n=1 repeat n=1 repeat n=1 repeat n=1 end end end end end
+< ERR BAD_PARAM
+> bus seq run i0 nap ms=1
+< ERR BAD_PARAM
+> bus seq run ghost wait ms=1
+< ERR BAD_PARAM fn=ghost
+> bus seq add i0 wait ms=1
+< ERR BAD_PARAM
+> bus seq run i0
+< ERR BAD_PARAM
+> bus seq result i0
+< ERR NOT_RUNNING
+~ expect_i2c log=
+
+# --- seq_abort_stops_the_run_and_is_told_once ---
+# SPEC-P3-SEQ-010: `bus seq abort` stops a running sequence between two operations; the bus is
+# idle then. The end is told by `! SEQ_DONE ... state=aborted`, and `cause=host` is in the result.
+# Nothing after the stop runs; a second abort finds nothing to stop.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 wait ms=1000 xfer addr=0x50 rx=1
+< OK ops=2 est_us=1000300 data=1
+~ advance us=10
+> bus seq abort i0
+< OK step=0
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=aborted
+> bus seq abort i0
+< ERR NOT_RUNNING
+> bus seq result i0
+< OK state=aborted step=0 ops=2 bytes=0 cause=host t0=0 t1=1500 k=0 offset=0 len=0
+~ advance us=2000000
+~ expect_i2c log=
+
+# --- seq_run_keeps_the_instance_to_itself_and_a_second_run_waits ---
+# SPEC-P3-SEQ-006: while a sequence runs, its instance is its own (`ERR BUSY` for another
+# transfer, a new run, a new build, a reconfiguration); everything else is accepted at once.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 wait ms=100
+< OK ops=1 est_us=100000 data=0
+> bus seq run i0 wait ms=1
+< ERR BUSY
+> bus seq begin i0
+< ERR BUSY
+> bus seq add i0 wait ms=1
+< ERR BUSY
+> bus xfer i0 addr=0x50 rx=1
+< ERR BUSY
+> i2c read i0 addr=0x50 rx=1
+< ERR BUSY
+> i2c write i0 addr=0x50 tx=00
+< ERR BUSY
+> i2c write_read i0 addr=0x50 tx=00 rx=1
+< ERR BUSY
+> i2c scan i0
+< ERR BUSY
+> i2c cfg i0 hz=400000
+< ERR BUSY
+> i2c caps
+< OK freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 write_max=128 read_max=128 stretch_ms_min=1 stretch_ms_max=100 stretch_ms_default=25 unstick_clocks=9 pullup=1
+> bus seq caps
+< OK ops_max=256 data_max=4096 est_us_max=2000000 depth_max=4 wait_slack_us=2000 xfer_base_us=200 xfer_byte_us=100 result_chunk=400
+> bus seq abort i0
+< OK step=0
+> bus seq result i0
+< OK state=aborted step=0 ops=1 bytes=0 cause=host t0=0 t1=0 k=0 offset=0 len=0
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=aborted
+> bus xfer i0 addr=0x50 rx=1
+< OK wrote=0 len=1 data=aa
+
+# --- seq_commands_and_input_events_go_on_while_it_runs ---
+# SPEC-P3-SEQ-006: a sequence of 10 ms is running; a ping, a read of the inputs and a pattern (whose
+# `! PATTERN_DONE` event is delivered in the time it happens) are served meanwhile. The input edge is
+# set before `subscribe on` on purpose: the format of the input-change event is owned by the stream
+# transcript (`! TS`), so this case does not depend on it; the input timestamps beside a running
+# sequence are checked in `seq_runs_beside_a_pattern_and_the_timestamps`.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+~ in=0x00000100
+> pattern add 0x1:100 0x0:100
+< OK total=2
+> subscribe on
+< OK
+> bus seq run i0 wait ms=10 xfer addr=0x50 rx=1
+< OK ops=2 est_us=10300 data=1
+> pattern run once
+< OK
+~ advance us=2000
+< ! PATTERN_DONE loops=1
+> ping 7
+< OK pong=7
+> read
+< OK in=0x00000100
+~ advance us=3000
+> bus seq result i0
+< OK state=running step=0 ops=2 bytes=0 t0=0 k=0 offset=0 len=0
+~ advance us=5000
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=2 ops=2 bytes=1 t0=0 t1=1500000 k=0 offset=0 len=1 data=aa
+
+# --- seq_runs_beside_a_pattern_and_the_timestamps ---
+# SPEC-P3-SEQ-006 / SPEC-P3-SEQ-009: the pattern output and the input timestamps behave as without
+# the bus: the pattern completes in its own time, the timestamp rows carry the time of the edge.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> pattern add 0x1:100 0x0:100
+< OK total=2
+> ts arm 0x100 rising
+< OK
+> bus seq run i0 wait ms=1 xfer addr=0x50 rx=2
+< OK ops=2 est_us=1400 data=2
+> pattern run once
+< OK
+~ advance us=50
+< ! PATTERN_DONE loops=1
+~ in=0x00000100
+~ advance us=1000
+< ! SEQ_DONE fn=i0 state=done
+> ts get 5
+< OK count=1 overflow=0
+<   in=0x00000100 t=7500 k=0
+> bus seq result i0
+< OK state=done step=2 ops=2 bytes=2 t0=0 t1=150000 k=0 offset=0 len=2 data=aabb
+
+# --- seq_the_watchdog_stops_a_running_sequence_and_the_bus ---
+# SPEC-P3-SEQ-011/012: the failsafe ends the run (`! SEQ_DONE ... state=aborted` follows the
+# `! FAILSAFE`), the I2C lines are let go (`Z`) and nothing after the stop runs. While it is latched
+# a sequence cannot be built, started or read-and-written on the bus (`ERR FAILSAFE`), but the result
+# stays readable (`cause=safe`). After `failsafe clear` the instance has to be started again.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> wdog 100
+< OK
+> bus seq run i0 set pin=1 level=1 wait ms=1000 xfer addr=0x50 rx=1
+< OK ops=3 est_us=1000310 data=1
+~ advance us=1000
+~ expect_pins out=0x00000002
+~ advance us=99000
+< ! FAILSAFE cause=wdog
+< ! SEQ_DONE fn=i0 state=aborted
+~ expect_pins out=0x00000000
+~ expect_i2c log=Z
+> bus seq result i0
+< OK state=aborted step=1 ops=3 bytes=0 cause=safe t0=0 t1=15000000 k=0 offset=0 len=0
+> bus seq run i0 wait ms=1
+< ERR FAILSAFE
+> bus seq begin i0
+< ERR FAILSAFE
+> bus seq add i0 wait ms=1
+< ERR FAILSAFE
+> bus xfer i0 addr=0x50 rx=1
+< ERR FAILSAFE
+> bus seq abort i0
+< ERR NOT_RUNNING
+> failsafe clear
+< OK
+> bus seq run i0 wait ms=1
+< ERR NOT_RUNNING
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> bus seq run i0 xfer addr=0x50 rx=1
+< OK ops=1 est_us=300 data=1
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+
+# --- seq_longer_than_the_watchdog_runs_to_the_end_while_the_host_pings ---
+# SPEC-P3-SEQ-008: the watchdog is not paused for a sequence: one of 500 ms under a watchdog of
+# 100 ms completes because the host keeps sending commands, which re-arm it as usual.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> wdog 100
+< OK
+> bus seq run i0 wait ms=500 xfer addr=0x50 rx=1
+< OK ops=2 est_us=500300 data=1
+~ advance us=50000
+> ping 1
+< OK pong=1
+~ advance us=50000
+> ping 2
+< OK pong=2
+~ advance us=50000
+> ping 3
+< OK pong=3
+~ advance us=50000
+> ping 4
+< OK pong=4
+~ advance us=50000
+> ping 5
+< OK pong=5
+~ advance us=50000
+> ping 6
+< OK pong=6
+~ advance us=50000
+> ping 7
+< OK pong=7
+~ advance us=50000
+> ping 8
+< OK pong=8
+~ advance us=50000
+> ping 9
+< OK pong=9
+~ advance us=50000
+< ! SEQ_DONE fn=i0 state=done
+> safety
+< OK wdog_ms=100 remaining_ms=50 failsafe=0 cause=none usbsafe=0 excl=0
+
+# --- seq_without_pings_the_watchdog_wins ---
+# SPEC-P3-SEQ-008: the same sequence with a silent host is cut by the watchdog at 100 ms.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> wdog 100
+< OK
+> bus seq run i0 wait ms=500
+< OK ops=1 est_us=500000 data=0
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+< ! SEQ_DONE fn=i0 state=aborted
+
+# --- seq_usb_loss_stops_a_running_sequence ---
+# SPEC-P3-SEQ-011: a lost USB link with `usbsafe on` is the same safe state.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> usbsafe on
+< OK
+> bus seq run i0 wait ms=500
+< OK ops=1 est_us=500000 data=0
+~ advance us=1000
+~ usb reset
+< ! SEQ_DONE fn=i0 state=aborted
+~ advance us=1
+~ usb configured
+> bus seq result i0
+< OK state=aborted step=0 ops=1 bytes=0 cause=safe t0=0 t1=150000 k=0 offset=0 len=0
+
+# --- seq_repeat_and_loops ---
+# SPEC-P3-SEQ-014/015: `repeat n=<count>` runs its body that many times (the target counts the
+# register pointer up between reads); a loop runs its body until a condition holds on the last
+# transfer of the body (`until=data<i>:<mask>:<value>`: byte i of the bytes read, masked), at most
+# `max` passes and `timeout_ms` of time; either limit ends the run with `err=TIMEOUT` at the loop.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:00112233
+> bus seq run i0 repeat n=3 xfer addr=0x50 rx=1 end
+< OK ops=3 est_us=930 data=3
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=3 ops=3 bytes=3 t0=0 t1=0 k=0 offset=0 len=3 data=001122
+> bus seq run i0 repeat n=0 xfer addr=0x50 rx=1 end xfer addr=0x50 rx=1
+< OK ops=4 est_us=300 data=1
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=4 ops=4 bytes=1 t0=150 t1=150 k=0 offset=0 len=1 data=33
+# Poll a status register until bit 7 is set: the target answers 0x00 three times, then 0x80.
+> bus seq run i0 loop max=100 timeout_ms=100 until=data0:0x80:0x80 xfer addr=0x50 tx=00 rx=1 wait ms=1 end
+< OK ops=4 est_us=101410 data=200
+~ advance us=2500
+~ i2c_target addr=0x50 regs=0:80
+~ advance us=2000
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=4 ops=4 bytes=4 t0=300 t1=600300 k=0 offset=0 len=4 data=00000080
+# The condition never holds: the time limit ends the run at the loop, with what was read so far.
+~ i2c_target addr=0x50 regs=0:00
+> bus seq run i0 loop max=100 timeout_ms=3 until=data0:0x80:0x80 xfer addr=0x50 tx=00 rx=1 wait ms=1 end
+< OK ops=4 est_us=4410 data=200
+~ advance us=5000
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=0 ops=4 bytes=3 err=TIMEOUT t0=675300 t1=1125300 k=0 offset=0 len=3 data=000000
+# The pass limit: two passes, no condition met.
+> bus seq run i0 loop max=2 timeout_ms=1000 until=data0:0x80:0x80 xfer addr=0x50 tx=00 rx=1 end
+< OK ops=3 est_us=820 data=4
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=0 ops=3 bytes=2 err=TIMEOUT t0=1425300 t1=1425300 k=0 offset=0 len=2 data=0000
+
+# --- seq_ack_loop_polls_a_target_that_is_busy ---
+# SPEC-P3-SEQ-015: with `until=ack` a NAK of the body is the answer "not yet" and not a fault (a
+# device that is busy writing does not answer its address); anything else still ends the run.
+# The target does not answer its write address for 3.5 ms, then does.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc nak_addr=write
+> bus seq run i0 loop max=100 timeout_ms=100 until=ack xfer addr=0x50 tx=00 wait ms=1 end xfer addr=0x50 rx=1
+< OK ops=5 est_us=101610 data=101
+~ advance us=3500
+~ expect_i2c log=S,A50w-,P,S,A50w-,P,S,A50w-,P,S,A50w-,P
+~ i2c_target addr=0x50 nak_addr=none
+~ advance us=2000
+< ! SEQ_DONE fn=i0 state=done
+> bus seq result i0
+< OK state=done step=5 ops=5 bytes=1 t0=0 t1=750000 k=0 offset=0 len=1 data=aa
+~ expect_i2c log=S,A50w+,W00+,P,S,A50r+,Raan,P
+
+# --- seq_an_ack_loop_gives_up_after_max_passes_and_hides_no_other_fault ---
+# SPEC-P3-SEQ-004/015: a target that never acknowledges ends an `until=ack` loop after `max` passes
+# (`err=TIMEOUT` at the loop); an error of the bus that is not a NAK ends it at once, at the transfer.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 nak_data=0
+> bus seq run i0 loop max=10 timeout_ms=100 until=ack xfer addr=0x50 tx=00 end
+< OK ops=3 est_us=3100 data=10
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=0 ops=3 bytes=0 err=TIMEOUT t0=0 t1=0 k=0 offset=0 len=0
+~ expect_i2c log=S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P,S,A50w+,W00-,P
+~ i2c_fault sda
+> bus seq run i0 loop max=10 timeout_ms=100 until=ack xfer addr=0x50 tx=00 end
+< OK ops=3 est_us=3100 data=10
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=1 ops=3 bytes=0 err=BUS_STUCK lines=sda t0=150 t1=150 k=0 offset=0 len=0
+
+# --- seq_pin_operations_use_the_checks_of_write ---
+# SPEC-P3-SEQ-007/009: `set` drives an output pin (GP0..GP3 here), with the checks of `write`; they
+# are made before anything runs: an input pin, a pin the I2C instance owns, a pattern that is
+# running, an exclusive group that would have two pins on. `waitpin` waits for an input pin at its
+# logical level, at most `timeout_ms` (`err=TIMEOUT`).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 set pin=8 level=1
+< ERR BAD_PARAM
+> bus seq run i0 set pin=11 level=1
+< ERR NO_RESOURCE
+> bus seq run i0 set pin=30 level=1
+< ERR BAD_PARAM
+> bus seq run i0 waitpin pin=1 level=1 timeout_ms=5
+< ERR BAD_PARAM
+> bus seq run i0 waitpin pin=11 level=1 timeout_ms=5
+< ERR NO_RESOURCE
+> excl set 0x6
+< OK
+> bus seq run i0 set pin=1 level=1 set pin=2 level=1
+< ERR EXCLUSIVE group=0 mask=0x00000006
+> bus seq run i0 set pin=1 level=1 set pin=1 level=0 set pin=2 level=1
+< OK ops=3 est_us=30 data=0
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=done
+~ expect_pins out=0x00000004
+> pattern add 0x1:10
+< OK total=1
+> bus seq run i0 set pin=0 level=1 wait ms=10
+< OK ops=2 est_us=10010 data=0
+> pattern run once
+< ERR BUSY
+> bus seq abort i0
+< OK step=0
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=aborted
+> pattern run once
+< OK
+> bus seq run i0 set pin=0 level=1
+< ERR BUSY
+~ advance us=100
+< ! PATTERN_DONE loops=1
+
+# --- seq_sets_a_pin_waits_for_an_input_and_a_timeout_is_an_error ---
+# SPEC-P3-SEQ-007: a chip-select style handshake: GP1 is raised, the sequence waits for GP8 to rise
+# (the outside world does it after 2 ms) and drops GP1 again. A second sequence that waits for
+# GP9 gets no answer and fails at its step after 5 ms.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out;GP1=dir=out;GP2=dir=out;GP3=dir=out;;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> bus seq run i0 set pin=1 level=1 waitpin pin=8 level=1 timeout_ms=10 set pin=1 level=0
+< OK ops=3 est_us=10020 data=0
+~ advance us=2000
+~ expect_pins out=0x00000002
+~ in=0x00000100
+< ! SEQ_DONE fn=i0 state=done
+~ expect_pins out=0x00000000
+~ advance us=1000
+> bus seq result i0
+< OK state=done step=3 ops=3 bytes=0 t0=0 t1=300000 k=0 offset=0 len=0
+> bus seq run i0 set pin=2 level=1 waitpin pin=9 level=1 timeout_ms=5 set pin=2 level=0
+< OK ops=3 est_us=5020 data=0
+~ advance us=6000
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=1 ops=3 bytes=0 err=TIMEOUT t0=450000 t1=1200000 k=0 offset=0 len=0
+# The pin that the sequence raised stays as it is: an error does not undo what was done.
+~ expect_pins out=0x00000004
+
+# --- seq_spi_keep_holds_the_chip_select_for_the_next_transfer ---
+# SPEC-P3-SEQ-013: on an SPI bus `keep=1` keeps CS selected: the transfers are one frame (one CS
+# assertion). The frame is as long as the transfers together; each transfer returns its own part
+# of what came back (here the target shifts out aa bb cc from the first clock on). Without `keep`
+# every transfer is a frame of its own.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=aabbcc
+> bus seq run s0 xfer cs=0 tx=9f rx=1 keep=1 xfer cs=0 rx=2
+< OK ops=2 est_us=600 data=4
+~ advance us=1
+< ! SEQ_DONE fn=s0 state=done
+> bus seq result s0
+< OK state=done step=2 ops=2 bytes=3 t0=0 t1=0 k=0 offset=0 len=3 data=aabbcc
+~ expect_spi cs=0 rx=9f0000 transfers=1
+> bus seq run s0 xfer cs=0 tx=9f rx=1 xfer cs=0 rx=2
+< OK ops=2 est_us=800 data=4
+~ advance us=1
+< ! SEQ_DONE fn=s0 state=done
+> bus seq result s0
+< OK state=done step=2 ops=2 bytes=3 t0=150 t1=150 k=0 offset=0 len=3 data=aaaabb
+~ expect_spi cs=0 transfers=3
+
+# --- seq_spi_chip_select_that_does_not_exist_is_refused ---
+# SPEC-P3-SEQ-004: the bus has two chip selects (0 and 1); cs=2 is refused before anything runs.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> bus seq run s0 xfer cs=2 rx=1
+< OK ops=1 est_us=300 data=1
+~ advance us=1
+< ! SEQ_DONE fn=s0 state=error
+> bus seq result s0
+< OK state=error step=0 ops=1 bytes=0 err=BAD_PARAM t0=0 t1=0 k=0 offset=0 len=0
+
+# --- bus_xfer_is_one_transfer_on_an_i2c_instance ---
+# SPEC-P3-TXN-001: `bus xfer` takes the transaction of the instance's kind: only `tx` is a write, only `rx`
+# a read, both a write and a read joined by a repeated START; the answers are those of `i2c write`,
+# `i2c read` and `i2c write_read`. A NAK is `ERR NAK at=...`.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus xfer i0 addr=0x50 tx=00
+< OK wrote=1 len=0
+> bus xfer i0 addr=0x50 rx=3
+< OK wrote=0 len=3 data=aabbcc
+> bus xfer i0 addr=0x50 tx=01 rx=2
+< OK wrote=1 len=2 data=bbcc
+> bus xfer i0 addr=0x51 tx=00
+< ERR NAK at=addr
+> bus xfer i0 addr=0x51 rx=1
+< ERR NAK at=addr_r
+> bus xfer i0 addr=0x50
+< ERR BAD_PARAM
+> bus xfer i0 tx=00
+< ERR BAD_PARAM
+> bus xfer i0 addr=0x50 cs=1 tx=00
+< ERR BAD_PARAM
+> bus xfer ghost addr=0x50 tx=00
+< ERR BAD_PARAM fn=ghost
+~ expect_i2c log=S,A50w+,W00+,P,S,A50r+,Raaa,Rbba,Rccn,P,S,A50w+,W01+,S,A50r+,Rbba,Rccn,P,S,A51w-,P,S,A51r-,P
+
+# --- bus_xfer_is_one_transfer_on_an_spi_instance ---
+# SPEC-P3-TXN-001: on an SPI instance `bus xfer` is `spi xfer` (`cs=` names the chip select).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=aabbcc
+> bus xfer s0 cs=0 tx=9f rx=3
+< OK len=3 data=aabbcc
+> bus xfer s0 cs=2 rx=1
+< ERR BAD_PARAM
+> bus xfer s0 cs=0 rx=1 unstick=1
+< ERR BAD_PARAM
+~ expect_spi cs=0 rx=9f0000 transfers=1

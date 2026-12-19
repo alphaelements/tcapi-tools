@@ -1,0 +1,269 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+
+# The simulator's error injection and its two test builds (`pfn-sim`, SPEC-P3-PFNSIM-004 .. -007).
+#
+# * `~ fault map_no_resource|map_bad_map|map_busy` arms one error for the next `map check` /
+#   `map commit` that can answer it. The answer is built by the same code that answers the real
+#   error, so it has the same form; it fires once and changes nothing of the device (SPEC-P3-PFNSIM-005).
+# * `~ build unknown_kind [proto=<n>]` as the first step of a case runs it on a test build: with
+#   `unknown_kind` the device carries one kind of function instance no host knows (`x_unknown`, for
+#   the generic path of the host libraries), with `proto=<n>` it reports protocol version `n`
+#   (for a host's refusal of a foreign version). Every other answer is the normal build's.
+# * The real causes of these errors (a UART too many, a pin taken twice, a running servo changed)
+#   are in `map-v3.txt`; here the error comes without its cause, which a test of a host library
+#   cannot always build.
+
+# --- an armed NO_RESOURCE answers a map that would fit, once, and the device stays as it was ---
+# SPEC-P3-PFNSIM-005 AC1/AC2, SPEC-P3-PFNSIM-004 AC1/AC6 (no state machine or word count in it)
+~ fault map_no_resource
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map check
+< ERR NO_RESOURCE count=1
+<   fn=pwm0 resource=engine need=1 have=0 reason=no_engine
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+> map check
+< OK count=0
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+
+# --- an armed NO_RESOURCE is also the answer of `map commit`, which then changes nothing ---
+# SPEC-P3-PFNSIM-005 AC1/AC2
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+~ fault map_no_resource
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP8
+< OK
+> map commit
+< ERR NO_RESOURCE count=1
+<   fn=pwm0 resource=engine need=1 have=0 reason=no_engine
+> map get
+< OK v=3 fn_count=1 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fff7f def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fff7f
+> map commit
+< OK count=2
+<   fn=pwm0 state=unchanged
+<   fn=pwm1 state=added
+
+# --- an armed BAD_MAP names the first pin of the first instance, once ---
+# SPEC-P3-PFNSIM-005 AC1/AC2, SPEC-P3-PFNSIM-004 AC2
+~ fault map_bad_map
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< ERR BAD_MAP count=1
+<   pin=7 owner=fn.pwm0
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+
+# --- an armed BUSY waits for a `map commit` without force, and names the running instance ---
+# `map check` has no BUSY and does not spend it; `map commit force` is not refused.
+# SPEC-P3-PFNSIM-005 AC1/AC2, SPEC-P3-PFNSIM-004 AC3/AC4
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.servo0];kind=servo;pin=GP7;autostart=true
+< OK
+> map commit
+< OK count=1
+<   fn=servo0 state=added
+~ fault map_busy
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.servo0];kind=servo;pin=GP7;autostart=true
+< OK
+> map check
+< OK count=0
+> map commit force
+< OK count=1
+<   fn=servo0 state=unchanged
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.servo0];kind=servo;pin=GP7;autostart=true
+< OK
+> map commit
+< ERR BUSY fn=servo0
+> map commit
+< OK count=1
+<   fn=servo0 state=unchanged
+
+# --- without an injection the answers are the normal ones ---
+# SPEC-P3-PFNSIM-005 AC3
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map check
+< OK count=0
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+
+# --- the normal build knows no x_unknown: it is not announced and a map with it is refused ---
+# SPEC-P3-PFNSIM-006 AC1
+> caps fn 10
+< ERR BAD_PARAM
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.u0];kind=x_unknown;out=GP7
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   fn=u0 code=KIND_UNSUPPORTED reason=unsupported
+
+# --- the unknown-kind build announces one row more and leaves the others as they are ---
+# The first page (`next=6`) is the normal build's, the last page has the new row at its end.
+# SPEC-P3-PFNSIM-006 AC2
+~ build unknown_kind
+> caps fn
+< OK count=6 next=6
+<   kind=spi ver=1 signals=sck,mosi,miso,cs pins=0x0c7fffff cs_max=4 freq_hz_min=1000 freq_hz_max=18750000 safety=n/a time=none burst_buf=8192
+<   kind=i2c ver=1 signals=sda,scl pins=0x0c7fffff freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 xfer_max=128 safety=n/a time=none burst_buf=8192
+<   kind=pwm ver=1 signals=out pins=0x007fffff share_group=pwm_slice freq_hz_min=9 freq_hz_max=25000000 duty_steps_min=10000 safety=stop_low time=pio tick_ns=6
+<   kind=servo ver=1 signals=out pins=0x007fffff share_group=pwm_slice period_ns_default=20000000 pulse_us_min=500 pulse_us_max=2500 step_ns=500 safety=stop_low time=none
+<   kind=clk ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 safety=stop_low time=none
+<   kind=clk_count ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 pulses_max=4294967295 safety=stop_low time=none
+> caps fn 6
+< OK count=5
+<   kind=shift_in ver=1 signals=clk,data,load pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 safety=n/a time=none
+<   kind=shift_in_per ver=1 signals=clk,data,load pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 period_us_min=100 period_us_max=20000000 safety=n/a time=pio tick_ns=6
+<   kind=shift_out ver=1 signals=clk,data,latch,oe,clear pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 safety=stop_low time=none
+<   kind=uart ver=1 signals=tx,rx pins=0x0c7fffff baud_min=300 baud_max=1000000 format=8n1 safety=stop_high time=none
+<   kind=x_unknown ver=1 signals=out,sense pins=0x0c7fffff range_min=0 range_max=1000 safety=stop_low time=none
+> caps fn 10
+< OK count=1
+<   kind=x_unknown ver=1 signals=out,sense pins=0x0c7fffff range_min=0 range_max=1000 safety=stop_low time=none
+> caps fn 11
+< ERR BAD_PARAM
+
+# --- the unknown-kind build adds the left= line of the kind to map usage ---
+# SPEC-P3-PFNSIM-006 AC3. The eight instances of the device's capacity fit: the kind needs no engine.
+~ build unknown_kind
+> map usage
+< OK count=11
+<   kind=spi left=3 buf_used=0 buf_total=192
+<   kind=i2c left=1 buf_used=0 buf_total=192
+<   kind=pwm left=8 buf_used=0 buf_total=192
+<   kind=servo left=8 buf_used=0 buf_total=192
+<   kind=clk left=3 buf_used=0 buf_total=192
+<   kind=clk_count left=3 buf_used=0 buf_total=192
+<   kind=shift_in left=2 buf_used=0 buf_total=192
+<   kind=shift_in_per left=1 buf_used=0 buf_total=192
+<   kind=shift_out left=2 buf_used=0 buf_total=192
+<   kind=uart left=1 buf_used=0 buf_total=192
+<   kind=x_unknown left=8 buf_used=0 buf_total=192
+
+# --- a map with an instance of the unknown kind is accepted (the rule: a kind in `caps fn` is placed) ---
+# The kind owns its pins and leaves PIO, DMA and the buffer alone; the optional `sense` may be left out.
+# It has no commands of its own (a host reaches it only through the map), so the known verbs refuse it.
+# SPEC-P3-PFNSIM-006 AC4
+~ build unknown_kind
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.u0];kind=x_unknown;out=GP7;sense=GP8
+< OK
+> map check
+< OK count=0
+> map commit
+< OK count=1
+<   fn=u0 state=added
+> map get
+< OK v=3 fn_count=1 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7ffe7f def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffe7f
+> map usage
+< OK count=11
+<   kind=spi left=3 buf_used=0 buf_total=192
+<   kind=i2c left=1 buf_used=0 buf_total=192
+<   kind=pwm left=7 buf_used=0 buf_total=192
+<   kind=servo left=7 buf_used=0 buf_total=192
+<   kind=clk left=3 buf_used=0 buf_total=192
+<   kind=clk_count left=3 buf_used=0 buf_total=192
+<   kind=shift_in left=2 buf_used=0 buf_total=192
+<   kind=shift_in_per left=1 buf_used=0 buf_total=192
+<   kind=shift_out left=2 buf_used=0 buf_total=192
+<   kind=uart left=1 buf_used=0 buf_total=192
+<   kind=x_unknown left=7 buf_used=0 buf_total=192
+> pwm state u0
+< ERR BAD_PARAM fn=u0
+> write 0x00000080 0x00000080
+< ERR OWNED_BY_FN owner=fn.u0
+
+# --- the unknown kind is judged like any kind: a missing or foreign signal is refused ---
+# SPEC-P3-PFNSIM-006 AC4
+~ build unknown_kind
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.u0];kind=x_unknown;sense=GP8
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   fn=u0 code=BAD_SIGNAL reason=missing_signal sig=out
+
+# --- the unknown-kind build runs the known kinds as the normal build does ---
+# SPEC-P3-PFNSIM-006 AC5
+~ build unknown_kind
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+> pwm set pwm0 freq_hz=1000 duty_pct=25
+< OK requested=25 actual=25 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start pwm0
+< OK
+~ expect_pwm pin=7 freq_hz=1000 duty_pct=25 running=1
+
+# --- the normal build reports proto=2 ---
+# SPEC-P3-PFNSIM-007 AC1
+> version
+< OK fw=0.1.3 proto=2
+
+# --- the version build reports its own protocol version and nothing else changes ---
+# SPEC-P3-PFNSIM-007 AC2/AC3
+~ build proto=3
+> version
+< OK fw=0.1.3 proto=3
+> ping 5
+< OK pong=5
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+> caps fn 10
+< ERR BAD_PARAM
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+> pwm set pwm0 freq_hz=1000 duty_pct=25
+< OK requested=25 actual=25 error=0 steps=50000 step_ns=20 freq_hz=1000
+> pwm start pwm0
+< OK
+~ expect_pwm pin=7 freq_hz=1000 duty_pct=25 running=1
+
+# --- both test builds in one device ---
+# SPEC-P3-PFNSIM-006/-007: the two choices are independent
+~ build unknown_kind proto=7
+> version
+< OK fw=0.1.3 proto=7
+> caps fn 10
+< OK count=1
+<   kind=x_unknown ver=1 signals=out,sense pins=0x0c7fffff range_min=0 range_max=1000 safety=stop_low time=none

@@ -3,14 +3,33 @@
 
 use super::*;
 use crate::testutil::{pong_for, FakeDevice};
+use crate::types::{BlockStream, EventBlock, InputEvent, TimeKind};
 use assert_matches::assert_matches;
 use std::thread::JoinHandle;
 
 const SHORT_TIMEOUT: Duration = Duration::from_millis(150);
 const WAIT: Duration = Duration::from_secs(2);
 
-fn lines(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| (*s).to_string()).collect()
+fn lines<S: AsRef<str>>(items: &[S]) -> Vec<String> {
+    items.iter().map(|s| s.as_ref().to_string()).collect()
+}
+
+/// Golden vectors of `xfer-events.txt`: block `seq` N carries one event, a
+/// rise of pin 0 at `time0 + dt`.
+const TS_SEQ0: &str = "EAAAAQAAAAAA7gUB"; // seq 0: t=750, in=1
+const TS_SEQ1: &str = "EAEAAQAA6AcAAPQDAQ=="; // seq 1: t=1500, in=1
+const TS_SEQ2: &str = "EAIAAQAA0A8AAfQDAA=="; // seq 2: t=2500, in=0
+
+/// The block a golden vector decodes to.
+fn block(seq: u16, ticks: u64, inputs: u32) -> EventBlock {
+    EventBlock {
+        seq,
+        stall: false,
+        end: false,
+        lost: 0,
+        kind: TimeKind::Local,
+        events: vec![InputEvent { ticks, inputs }],
+    }
 }
 
 /// Transport wired to a fake device running `handler`.
@@ -357,8 +376,8 @@ fn subscribe_is_reference_counted_and_fans_out() {
     assert_eq!(dev.commands(), ["subscribe on"]);
     assert_eq!(t.live_subscribers(), 2);
 
-    dev.inject("! INPUT in=0x00000001 t=5");
-    let expected = PushEvent::InputChange { inputs: 1, t_us: 5 };
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    let expected = PushEvent::Events(block(0, 750, 1));
     assert_eq!(rx1.recv_timeout(WAIT).unwrap(), expected);
     assert_eq!(rx2.recv_timeout(WAIT).unwrap(), expected);
 
@@ -416,7 +435,7 @@ fn failed_subscribe_on_registers_no_subscriber() {
         }
         basic_device(c)
     });
-    assert_matches!(t.subscribe_events(), Err(SdkError::Busy));
+    assert_matches!(t.subscribe_events(), Err(SdkError::Busy { .. }));
     assert_eq!(t.live_subscribers(), 0);
     // The device is still considered off: a retry sends `subscribe on` again.
     let _rx = t.subscribe_events().unwrap();
@@ -501,37 +520,34 @@ fn timed_out_subscribe_off_with_dead_device_reports_disconnected() {
 #[test]
 fn push_interleaved_with_response_reaches_events_not_responses() {
     let (mut t, _dev) = transport_with(|c| match c {
-        "read" => lines(&["! INPUT in=0x00000005 t=111", "OK in=0x00000003"]),
+        "read" => lines(&[&format!("! TS {TS_SEQ0}"), "OK in=0x00000003"]),
         other => basic_device(other),
     });
     let events = t.subscribe_events().unwrap();
     assert_eq!(t.command("read").unwrap(), "in=0x00000003");
     assert_eq!(
         events.recv_timeout(WAIT).unwrap(),
-        PushEvent::InputChange {
-            inputs: 5,
-            t_us: 111
-        }
+        PushEvent::Events(block(0, 750, 1))
     );
 }
 
 #[test]
 fn push_between_counted_lines_does_not_disturb_the_count() {
     let (mut t, _dev) = transport_with(|c| match c {
-        "ts get 85" => lines(&[
+        "ts get 63" => lines(&[
             "OK count=2 overflow=0",
-            "  in=0x00000001 c=1 p=1 s=1",
-            "! INPUT in=0x00000005 t=111",
-            "  in=0x00000001 c=2 p=1 s=1",
+            "  in=0x00000001 t=1 k=0",
+            &format!("! TS {TS_SEQ0}"),
+            "  in=0x00000001 t=2 k=0",
         ]),
         other => basic_device(other),
     });
     let events = t.subscribe_events().unwrap();
-    let (_, body) = t.command_counted("ts get 85").unwrap();
+    let (_, body) = t.command_counted("ts get 63").unwrap();
     assert_eq!(body.len(), 2);
     assert_matches!(
         events.recv_timeout(WAIT).unwrap(),
-        PushEvent::InputChange { t_us: 111, .. }
+        PushEvent::Events(EventBlock { seq: 0, .. })
     );
 }
 
@@ -540,7 +556,11 @@ fn push_between_counted_lines_does_not_disturb_the_count() {
 #[test]
 fn unknown_and_malformed_events_are_dropped_not_queued_or_delivered() {
     let (mut t, dev) = transport_with(|c| match c {
-        "read" => lines(&["! FUTURE_EVENT x=1", "! INPUT garbage", "OK in=0x00000001"]),
+        "read" => lines(&[
+            "! FUTURE_EVENT x=1",
+            "! PATTERN_DONE loops=x",
+            "OK in=0x00000001",
+        ]),
         other => basic_device(other),
     });
     let events = t.subscribe_events().unwrap();
@@ -568,7 +588,7 @@ fn unknown_and_malformed_events_are_dropped_not_queued_or_delivered() {
 #[test]
 fn traffic_hook_sees_sent_received_and_event_lines() {
     let (mut t, _dev) = transport_with(|c| match c {
-        "read" => lines(&["! INPUT in=0x00000005 t=111", "OK in=0x00000003"]),
+        "read" => lines(&["! PATTERN_DONE loops=5", "OK in=0x00000003"]),
         other => basic_device(other),
     });
     let seen: Arc<Mutex<Vec<(TrafficDirection, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -582,7 +602,7 @@ fn traffic_hook_sees_sent_received_and_event_lines() {
     assert!(seen.contains(&(TrafficDirection::Sent, "read".to_string())));
     assert!(seen.contains(&(
         TrafficDirection::Event,
-        "! INPUT in=0x00000005 t=111".to_string()
+        "! PATTERN_DONE loops=5".to_string()
     )));
     assert!(seen.contains(&(TrafficDirection::Received, "OK in=0x00000003".to_string())));
 }
@@ -620,4 +640,402 @@ fn partial_line_is_assembled_across_reads() {
     });
     assert_eq!(t.command("version").unwrap(), "fw=0.1.3 proto=2");
     feeder.join().unwrap();
+}
+
+// --- error responses with continuation lines ---
+
+#[test]
+fn err_with_count_reads_its_continuation_lines_and_stays_in_step() {
+    let (mut t, dev) = transport_with(|c| match c {
+        "map check" => lines(&[
+            "ERR BAD_MAP count=2",
+            "  pin=7 owner=fn.pwm0",
+            "  pin=8 owner=fn.pwm1",
+        ]),
+        "map commit" => lines(&[
+            "ERR NO_RESOURCE count=1",
+            "  fn=uart1 resource=engine need=4 have=1 reason=no_engine",
+        ]),
+        other => basic_device(other),
+    });
+    match t.command("map check").unwrap_err() {
+        SdkError::BadMap { word, details } => {
+            assert_eq!(word, None);
+            assert_eq!(details.len(), 2);
+            assert_eq!(details[0].get("pin"), Some("7"));
+            assert_eq!(details[1].get("owner"), Some("fn.pwm1"));
+        }
+        other => panic!("{other:?}"),
+    }
+    match t.command("map commit").unwrap_err() {
+        SdkError::NoResource { details } => {
+            assert_eq!(details.len(), 1);
+            assert_eq!(details[0].get("reason"), Some("no_engine"));
+            assert_eq!(details[0].get("have"), Some("1"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The next command is answered by its own response: no resync ping.
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+    assert!(!dev.commands().iter().any(|c| c.starts_with("ping")));
+}
+
+#[test]
+fn err_with_a_short_continuation_desynchronises_and_resyncs() {
+    let (mut t, dev) = transport_with(|c| match c {
+        "map check" => lines(&["ERR BAD_MAP count=2", "  pin=7 owner=fn.pwm0"]),
+        other => basic_device(other),
+    });
+    assert_matches!(t.command("map check"), Err(SdkError::Timeout));
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+    assert!(dev.commands().iter().any(|c| c.starts_with("ping")));
+}
+
+#[test]
+fn err_with_a_corrupt_continuation_line_is_a_parse_error() {
+    let (mut t, _dev) = transport_with(|c| match c {
+        "map check" => lines(&["ERR BAD_MAP count=1", "  pin 7"]),
+        other => basic_device(other),
+    });
+    assert_matches!(t.command("map check"), Err(SdkError::Parse(_)));
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+}
+
+// --- AC9: stream delivery and loss detection ---
+
+#[test]
+fn a_gap_in_the_block_numbers_is_a_loss_ahead_of_the_block() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    dev.inject(&format!("! TS {TS_SEQ2}"));
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(0, 750, 1))
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::SeqGap {
+            stream: BlockStream::Inputs,
+            expected: 1,
+            got: 2,
+            missing: 1
+        })
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(2, 2500, 0))
+    );
+}
+
+#[test]
+fn a_new_subscription_counts_from_zero_again() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    for _ in 0..2 {
+        assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::Events(_));
+    }
+    drop(rx);
+    dev.inject("! PATTERN_DONE loops=1");
+    wait_until("subscriber pruned", || t.live_subscribers() == 0);
+    // `subscribe off` then `subscribe on`: the device restarts at seq 0.
+    t.command("read").unwrap();
+    let rx = t.subscribe_events().unwrap();
+    assert_eq!(
+        dev.commands()
+            .iter()
+            .filter(|c| *c == "subscribe on")
+            .count(),
+        2
+    );
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(0, 750, 1))
+    );
+}
+
+#[test]
+fn an_undecodable_block_is_a_loss_and_the_stream_goes_on() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject("! TS !!!!");
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { stream: None, .. })
+    );
+    // The damaged block's number could not be read, so the next block is
+    // taken as it comes (no second report for the same hole).
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(1, 1500, 1))
+    );
+    // Commands are still answered in step.
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+}
+
+#[test]
+fn a_block_that_is_too_short_for_its_count_is_a_loss_not_a_drop() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    // seq 0, count 1, but the block ends after the head.
+    dev.inject("! TS EAAAAQA=");
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt {
+            stream: Some(BlockStream::Inputs),
+            ..
+        })
+    );
+}
+
+#[test]
+fn responses_keep_flowing_while_a_stream_runs_and_nobody_reads() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    // More pushes than the queue holds, interleaved with commands.
+    let total = EVENT_QUEUE_CAPACITY + 25;
+    for i in 0..total {
+        dev.inject("! PATTERN_DONE loops=1");
+        if i % 1000 == 0 {
+            assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+        }
+    }
+    // A command after the flood is answered; the reader got through it all.
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+    let queued = rx.try_iter().count();
+    assert_eq!(queued, EVENT_QUEUE_CAPACITY);
+    // The next push that fits is preceded by the loss it follows.
+    dev.inject("! PATTERN_DONE loops=2");
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Overflow {
+            pushes: 25,
+            events: 0
+        })
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::PatternDone { loops: 2 }
+    );
+}
+
+#[test]
+fn an_overflow_counts_the_input_events_of_the_dropped_blocks() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    for _ in 0..EVENT_QUEUE_CAPACITY {
+        dev.inject("! PATTERN_DONE loops=1");
+    }
+    // Two blocks (one event each) find the queue full.
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    t.command("read").unwrap();
+    assert_eq!(rx.try_iter().count(), EVENT_QUEUE_CAPACITY);
+    dev.inject(&format!("! TS {TS_SEQ2}"));
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Overflow {
+            pushes: 2,
+            events: 2
+        })
+    );
+    // The monitor kept counting through the dropped blocks: no gap.
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(2, 2500, 0))
+    );
+}
+
+#[test]
+fn a_slow_subscriber_does_not_cost_the_other_one_events() {
+    let (mut t, dev) = transport_with(basic_device);
+    let slow = t.subscribe_events().unwrap();
+    let fast = t.subscribe_events().unwrap();
+    for _ in 0..EVENT_QUEUE_CAPACITY + 5 {
+        dev.inject("! PATTERN_DONE loops=1");
+        // The fast one keeps up.
+        assert_matches!(
+            fast.recv_timeout(WAIT).unwrap(),
+            PushEvent::PatternDone { .. }
+        );
+    }
+    assert_eq!(slow.try_iter().count(), EVENT_QUEUE_CAPACITY);
+    assert_matches!(fast.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+// --- review fixes ---
+
+#[test]
+fn a_dropped_receiver_releases_the_subscription_on_a_quiet_bus() {
+    // S1: no event ever arrives, so the reader never fails to deliver; the
+    // drop itself must be noticed.
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    drop(rx);
+    assert_eq!(t.live_subscribers(), 0);
+    t.command("read").unwrap();
+    assert_eq!(dev.commands(), ["subscribe on", "subscribe off", "read"]);
+}
+
+#[test]
+fn an_unconfirmed_subscribe_off_resyncs_the_monitor_instead_of_expecting_seq_0() {
+    // S2: the off was refused, so the device is still on and keeps its seq;
+    // `subscribe on` is idempotent and does not restart the numbering.
+    let (mut t, dev) = transport_with(|c| match c {
+        "subscribe off" => lines(&["ERR BUSY"]),
+        other => basic_device(other),
+    });
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::Events(_));
+    drop(rx);
+    t.command("read").unwrap(); // lazy off, refused
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    // The first block after the unsure state is taken as it comes.
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(1, 1500, 1))
+    );
+}
+
+#[test]
+fn shift_blocks_are_delivered_with_a_numbering_of_their_own() {
+    // Version 2 blocks (shift samples) neither disturb the numbering of the
+    // input event blocks nor are judged by it; a gap in their own numbers is
+    // a loss.
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    dev.inject("! TS IAAABGtleXAQAAAA"); // shift seq 0
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    dev.inject("! TS IAMABGtleXAQAAAA"); // shift seq 3: 1 and 2 are missing
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(0, 750, 1))
+    );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ShiftSamples(b) if b.seq == 0 && b.function == "keyp"
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(1, 1500, 1))
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::SeqGap {
+            stream: BlockStream::Shift,
+            expected: 1,
+            got: 3,
+            missing: 2
+        })
+    );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ShiftSamples(b) if b.seq == 3
+    );
+}
+
+#[test]
+fn a_corrupt_shift_block_is_a_loss_and_leaves_the_event_numbering_alone() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    dev.inject("! TS IAEABGtleXAQAA=="); // shift block cut short, seq 1
+    dev.inject(&format!("! TS {TS_SEQ1}"));
+    dev.inject("! TS IAIABGtleXAQAAAA"); // shift seq 2 follows the damaged 1
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::Events(_));
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt {
+            stream: Some(BlockStream::Shift),
+            ..
+        })
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(1, 1500, 1))
+    );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ShiftSamples(b) if b.seq == 2
+    );
+}
+
+#[test]
+fn the_new_instance_events_are_delivered_and_malformed_ones_are_losses() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject("! SEQ_DONE fn=i0 state=done");
+    dev.inject("! UART_RX fn=u0 len=1 data=41 lost=0 framing=0");
+    dev.inject("! BURST_DONE fn=s0 state=done dir=rx bytes=8 lost=0 blocks=1 stalls=0");
+    dev.inject("! SEQ_DONE fn=i0 state=sleeping"); // malformed: never silent
+    dev.inject("! BD !!!!"); // malformed: never silent
+    dev.inject("! CLK_DONE fn=cnt0");
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::SeqDone(_));
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::UartRx(_));
+    assert_matches!(rx.recv_timeout(WAIT).unwrap(), PushEvent::BurstDone(_));
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { reason, .. }) if reason.contains("SEQ_DONE")
+    );
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { reason, .. }) if reason.contains("BD")
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::ClkDone {
+            function: "cnt0".into()
+        }
+    );
+}
+
+#[test]
+fn an_endless_line_is_capped_resynced_and_reported() {
+    // S5: 10 KB with no newline must not grow the accumulator unbounded.
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject_raw(&vec![b'x'; 10 * 1024]);
+    dev.inject_raw(b"tail\r\n"); // the end of the runaway line
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { .. })
+    );
+    // Exactly one notice, then the stream is back in step.
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Events(block(0, 750, 1))
+    );
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+}
+
+#[test]
+fn a_malformed_failsafe_push_is_surfaced_as_a_loss() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.subscribe_events().unwrap();
+    dev.inject("! FAILSAFE cause=disk");
+    assert_matches!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::Loss(StreamLoss::Corrupt { reason, .. }) if reason.contains("FAILSAFE")
+    );
+}
+
+#[test]
+fn ts_get_style_count_above_the_caller_limit_is_a_parse_error_and_resyncs() {
+    let (mut t, _dev) = transport_with(|c| match c {
+        "ts get 5" => lines(&["OK count=6 overflow=0"]),
+        other => basic_device(other),
+    });
+    assert_matches!(
+        t.command_counted_max("ts get 5", 5),
+        Err(SdkError::Parse(_))
+    );
+    assert_eq!(t.command("read").unwrap(), "in=0x00000001");
 }

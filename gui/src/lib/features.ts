@@ -17,9 +17,11 @@ export const FEAT_RSTINFO = 0x20;
 /// `usbsafe`.
 export const FEAT_USBSAFE = 0x40;
 export const FEAT_PADS = 0x80;
+/// `sync start_at`.
+export const FEAT_START_AT = 0x100;
 
-/// Every defined feature bit (bits 0-7).
-export const FEATURES_ALL = 0xff;
+/// Every defined feature bit (bits 0-8).
+export const FEATURES_ALL = 0x1ff;
 
 /// Which parts of the safety UI the connected device supports.
 export interface SafetyFeatures {

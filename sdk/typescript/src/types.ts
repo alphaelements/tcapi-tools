@@ -10,7 +10,9 @@
  * re-deriving bit positions.
  */
 
+import type { BurstBlock, BurstDone, SeqDone, UartRx } from "./bus.js";
 import { SdkError } from "./errors.js";
+import type { ShiftBlock, ShiftChange } from "./instance.js";
 
 /** The only protocol version this SDK speaks (`version` reports `proto=2`). */
 export const PROTO_VERSION = 2;
@@ -20,6 +22,13 @@ export const VALID_DIO_MASK = 0x0c7fffff;
 
 /** Number of DIO channels (`ch0..=ch24`). */
 export const DIO_CHANNELS = 25;
+
+/**
+ * Most bytes of draft text one `map stage` row carries (`data=`). With the
+ * `map stage row=<i> of=<n> data=` prefix a row stays far below the 256 byte
+ * line limit.
+ */
+export const STAGE_ROW_DATA_BYTES = 200;
 
 /** Pattern tick: one `holdTicks` unit in nanoseconds. */
 export const PATTERN_TICK_NS = 200;
@@ -93,7 +102,13 @@ export interface VersionInfo {
   protocolVersion: number;
 }
 
-/** `caps` response. Wire keys: `ts_res_ns`, `tick_ns`, `pattern`, `feat`. */
+/**
+ * `caps` response (`OK dio=25 out=0 in=25 tick_hz=150000000
+ * pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000
+ * sync_period_max=1500000000 feat=0x000001ff evbuf=16384 warp_max=1500000000`).
+ * Wire keys: `tick_hz`, `pattern_tick_hz`, `pattern`, `sync_period_min`,
+ * `sync_period_max`, `feat`, `evbuf`, `warp_max`.
+ */
 export interface Capabilities {
   /** Number of DIO pins (25). */
   dio: number;
@@ -101,16 +116,27 @@ export interface Capabilities {
   out: number;
   /** Pins currently configured as inputs. */
   in: number;
-  /** Timestamp phase resolution in nanoseconds (40). */
-  tsResNs: number;
-  /** Pattern tick in nanoseconds (200). */
-  tickNs: number;
+  /**
+   * Frequency of the device time base in Hz: the unit of every time value
+   * (`ts get` `t=`, `sync` ticks, `! TS` times). 150 MHz on the RP2350.
+   */
+  tickHz: number;
+  /** Frequency of the pattern step clock in Hz (`holdTicks` unit). */
+  patternTickHz: number;
   /** Maximum number of pattern steps. */
   patternMax: number;
   /** Timestamp ring capacity in events. */
   ring: number;
+  /** Shortest sync period the device accepts, in ticks. */
+  syncPeriodMin: number;
+  /** Longest sync period the device accepts, in ticks. */
+  syncPeriodMax: number;
   /** Feature bit mask (`FEAT_*`). */
   features: number;
+  /** Capacity of the device event buffer behind `subscribe on`, in events. */
+  evbuf: number;
+  /** Largest correction the sync servo applies to the local clock, in ticks. */
+  warpMax: number;
 }
 
 /** `caps.features` bit 0: multi-device clock sync (`sync` commands). */
@@ -137,6 +163,9 @@ export const FEAT_USBSAFE = 0x40;
 /** `caps.features` bit 7: `pads`. */
 export const FEAT_PADS = 0x80;
 
+/** `caps.features` bit 8: `sync start_at`. */
+export const FEAT_START_AT = 0x100;
+
 /**
  * One feature bit of `caps feat=` (protocol-reference.md section 4, `caps`).
  * A host sends a command only when its bit is set; an older firmware answers
@@ -159,6 +188,8 @@ export enum Feature {
   UsbSafe = "usb_safe",
   /** Bit 7: `pads`. */
   Pads = "pads",
+  /** Bit 8: `sync start_at`. */
+  StartAt = "start_at",
 }
 
 /** Every defined feature, in bit order (bit 0 first). */
@@ -171,10 +202,11 @@ export const FEATURE_ALL: readonly Feature[] = [
   Feature.RstInfo,
   Feature.UsbSafe,
   Feature.Pads,
+  Feature.StartAt,
 ];
 
-/** The mask of all defined feature bits (bits 0-7). */
-export const FEATURE_MASK = 0xff;
+/** The mask of all defined feature bits (bits 0-8). */
+export const FEATURE_MASK = 0x1ff;
 
 const FEATURE_BITS: Readonly<Record<Feature, number>> = {
   [Feature.Sync]: FEAT_SYNC,
@@ -185,6 +217,7 @@ const FEATURE_BITS: Readonly<Record<Feature, number>> = {
   [Feature.RstInfo]: FEAT_RSTINFO,
   [Feature.UsbSafe]: FEAT_USBSAFE,
   [Feature.Pads]: FEAT_PADS,
+  [Feature.StartAt]: FEAT_START_AT,
 };
 
 /** The `caps.features` bit of a feature. */
@@ -300,8 +333,9 @@ export interface IoState {
 }
 
 /**
- * v2 pin map: 8 `key=value` fields on the text protocol. All masks are
- * physical GP bits.
+ * The digital I/O part of the pin map: the 8 `key=value` fields of `map get`
+ * (`v=3 fn_count=<n> flags=... edge=...`). All masks are physical GP bits.
+ * Pins owned by a function instance appear in none of the masks.
  */
 export interface PinMap {
   /** Reserved, must be 0 in v2. */
@@ -318,8 +352,19 @@ export interface PinMap {
   outPolarity: number;
   /** `ipol`: input polarity inversion (inputs only). */
   inPolarity: number;
-  /** `edge`: inputs watched for `! INPUT` change events. */
+  /** `edge`: inputs watched for input events (`subscribe on`, `ts arm`). */
   edge: number;
+}
+
+/**
+ * `map get` response: the digital I/O map and the number of function
+ * instances (`OK v=3 fn_count=<n> flags=0x00 dir=... edge=...`).
+ */
+export interface MapView {
+  /** The digital I/O part. Valid (R-M1) or the response is refused. */
+  pins: PinMap;
+  /** Number of function instances in the active map. */
+  fnCount: number;
 }
 
 /**
@@ -385,18 +430,71 @@ export function validatePinMap(map: PinMap): void {
 }
 
 /**
- * Arguments for `map set`: the eight keys of a `map get` payload without its
- * leading `v=2` (R-M3). Refuses to encode an invalid map.
+ * The `map stage` command lines that load `map` as a draft
+ * (docs/20-pin-map.md section 8.2): `map stage count=<n>` followed by
+ * `map stage row=<i> of=<n> data=<items>` lines, each row at most
+ * `STAGE_ROW_DATA_BYTES` bytes of data (the same row breaks as the firmware's
+ * own transcripts). Every DIO pin is stated, so the draft equals this map and
+ * has no function instances. Refuses to encode an invalid map.
  */
-export function pinMapToSetArgs(map: PinMap): string {
+export function pinMapToStageCommands(map: PinMap): string[] {
+  return stageLines(pinMapDraftItems(map));
+}
+
+/**
+ * The draft that states `map`, as the text `Connection.mapStage` takes
+ * (`version=3;[pins];GP0=...;...`, items separated by `;`). Every DIO pin is
+ * stated and no function instance, so staging, checking and committing it
+ * replaces the whole map with this one; a function instance the device runs
+ * is then removed (or refused with `ERR BUSY`). Refuses to encode an invalid
+ * map.
+ */
+export function pinMapToDraft(map: PinMap): string {
+  return pinMapDraftItems(map).join(";");
+}
+
+function pinMapDraftItems(map: PinMap): string[] {
   validatePinMap(map);
-  const x = (v: number): string => `0x${hex8(v)}`;
-  return (
-    `flags=0x${map.flags.toString(16).padStart(2, "0")} ` +
-    `dir=${x(map.direction)} pu=${x(map.pullUp)} pd=${x(map.pullDown)} ` +
-    `def=${x(map.outDefault)} opol=${x(map.outPolarity)} ipol=${x(map.inPolarity)} ` +
-    `edge=${x(map.edge)}`
-  );
+  const bool = (mask: number, bit: number): string => ((mask & bit) !== 0 ? "true" : "false");
+  const items = ["version=3", "[pins]"];
+  for (let gp = 0; gp < 32; gp++) {
+    const bit = (1 << gp) >>> 0;
+    if (((VALID_DIO_MASK & bit) >>> 0) === 0) continue;
+    if ((map.direction & bit) !== 0) {
+      items.push(
+        `GP${gp}=dir=out,def=${bool(map.outDefault, bit)},invert=${bool(map.outPolarity, bit)}`,
+      );
+    } else {
+      const pull = (map.pullUp & bit) !== 0 ? "up" : (map.pullDown & bit) !== 0 ? "down" : "none";
+      items.push(
+        `GP${gp}=dir=in,pull=${pull},invert=${bool(map.inPolarity, bit)},edge=${bool(map.edge, bit)}`,
+      );
+    }
+  }
+  return items;
+}
+
+/**
+ * The `map stage` lines (`count=` line, then the rows) for the draft items.
+ * Greedy rows: an item never straddles a row and a row's data stays within
+ * `STAGE_ROW_DATA_BYTES`, which is also what the firmware's own transcripts do.
+ * An item longer than a row still gets a row of its own; the caller refuses
+ * such items first.
+ */
+export function stageLines(items: readonly string[]): string[] {
+  const rows: string[] = [];
+  for (const item of items) {
+    const last = rows.length - 1;
+    if (last >= 0 && rows[last].length + 1 + item.length <= STAGE_ROW_DATA_BYTES) {
+      rows[last] += `;${item}`;
+    } else {
+      rows.push(item);
+    }
+  }
+  return [
+    `map stage count=${rows.length}`,
+    ...rows.map((data, i) => `map stage row=${i} of=${rows.length} data=${data}`),
+  ];
 }
 
 /** One pattern step: output levels held for `holdTicks` pattern ticks. */
@@ -477,26 +575,41 @@ export interface TsStatus {
   pending: number;
   /** The ring overflowed since the last `ts get`. */
   overflow: boolean;
-}
-
-/** One captured edge: `in=<inputs> c=<count> p=<phase> s=<sync>`. */
-export interface TimestampEvent {
-  /** Logical input values within the armed mask (polarity applied). */
-  inputs: number;
-  rawCount: number;
-  rawPhase: number;
-  syncActive: boolean;
+  /** Peak number of events held in the device event buffer. */
+  maxused: number;
 }
 
 /**
- * Nanosecond timestamp of an event (R-TS1): with sync active
- * `rawCount * 1000 + rawPhase * tsResNs`; free running, `rawCount` is TIMER0
- * microseconds and the phase is not used. Pass `Capabilities.tsResNs`; the SDK
- * has no resolution constant.
+ * Which time base a timestamp is on (`k=` of `ts get`, `time_kind` of a
+ * `! TS` block): the device's own tick counter (`local`, `k=0`), the time base
+ * of the sync master with the servo locked (`global`, `k=1`) or in holdover
+ * (`holdover`, `k=2`).
  */
-export function timestampNs(event: TimestampEvent, tsResNs: number): number {
-  const base = event.rawCount * 1000;
-  return event.syncActive ? base + event.rawPhase * tsResNs : base;
+export type TimeKind = "local" | "global" | "holdover";
+
+const TIME_KINDS: readonly TimeKind[] = ["local", "global", "holdover"];
+
+/** The time base of a wire code (0-2), or `undefined` for a reserved code. */
+export function timeKindFromCode(code: number): TimeKind | undefined {
+  return TIME_KINDS[code];
+}
+
+/** The wire code (0-2) of a time base. */
+export function timeKindCode(kind: TimeKind): number {
+  return TIME_KINDS.indexOf(kind);
+}
+
+/** One captured edge of `ts get`: `in=<inputs> t=<ticks> k=<kind>`. */
+export interface TimestampEvent {
+  /** Logical input values within the armed mask (polarity applied). */
+  inputs: number;
+  /**
+   * 64-bit time in device ticks (`Capabilities.tickHz` per second); a
+   * `bigint` because the wire carries a full u64.
+   */
+  ticks: bigint;
+  /** The time base `ticks` is on. */
+  kind: TimeKind;
 }
 
 export interface TimestampResult {
@@ -505,20 +618,174 @@ export interface TimestampResult {
   overflow: boolean;
 }
 
+/** State of the sync servo (`sync status state=`). */
+export type SyncServo = "unsynced" | "acquiring" | "locked" | "holdover";
+
+const SYNC_SERVOS: readonly SyncServo[] = ["unsynced", "acquiring", "locked", "holdover"];
+
+/** Parse the wire spelling of a servo state (exact, lower case). */
+export function syncServoFromName(name: string): SyncServo | undefined {
+  return SYNC_SERVOS.find((s) => s === name);
+}
+
+/**
+ * Why a `sync start_at` was dropped (`start_reason=`): the servo was not
+ * locked before loading (`not_locked`), the pulse to start on passed before
+ * loading (`past`), the pulse count was out of range (`too_far`), the pattern
+ * could not start at the loading pass (`pattern_refused`), the pattern engine
+ * refused (`engine_refused`), the lock was lost after loading (`lock_lost`),
+ * or it started clearly earlier than the target and was stopped
+ * (`early_fire`).
+ */
+export type StartDropReason =
+  | "not_locked"
+  | "past"
+  | "too_far"
+  | "pattern_refused"
+  | "engine_refused"
+  | "lock_lost"
+  | "early_fire";
+
+const START_DROP_REASONS: readonly StartDropReason[] = [
+  "not_locked",
+  "past",
+  "too_far",
+  "pattern_refused",
+  "engine_refused",
+  "lock_lost",
+  "early_fire",
+];
+
+/** Parse the wire spelling of a drop reason (exact, lower case). */
+export function startDropReasonFromName(name: string): StartDropReason | undefined {
+  return START_DROP_REASONS.find((r) => r === name);
+}
+
+/**
+ * What became of the last `sync start_at` (`sync status start=`): nothing
+ * pending (`idle`), accepted and not yet loaded (`scheduled`), loaded and
+ * counting pulses (`armed`), the pattern started (`started`), or dropped, in
+ * which case `reason` says why (`start_reason=`).
+ */
+export type SyncStart =
+  | { state: "idle" | "scheduled" | "armed" | "started" }
+  | { state: "dropped"; reason: StartDropReason };
+
+/** `sync status` response. */
+export interface SyncStatus {
+  state: SyncServo;
+  /** Servo generation (wraps at 256). */
+  generation: number;
+  /** Estimated frequency difference to the master, in ppm. */
+  freqPpm: number;
+  /** Latest residual in ticks (positive: ahead). */
+  residualTick: number;
+  /** Time spent in holdover, in ms (0 outside holdover). */
+  holdoverMs: number;
+  /** The pulse period this device expects, in ticks. */
+  periodTick: number;
+  /**
+   * The interval between the last two valid pulses, in ticks (0 until two
+   * were seen). Differs from `periodTick` when the periods were not matched.
+   */
+  seenTick: number;
+  /** What became of the last `sync start_at`. */
+  start: SyncStart;
+}
+
+// --- push events ---
+
+/**
+ * One input change of a `! TS` block: the logical level of every captured pin
+ * after the edge, and the time of the edge.
+ */
+export interface InputEvent {
+  /** Time in device ticks, on the block's `kind` base (a `bigint`: the wire carries a full u64). */
+  ticks: bigint;
+  /** Logical input word after the change (polarity applied). */
+  inputs: number;
+}
+
+/** One decoded `! TS <base64>` block (docs/30-usb-protocol.md section 14.2). */
+export interface EventBlock {
+  /**
+   * Block number, counting from 0 at every `subscribe on` and wrapping at
+   * 65536. The host detects lost blocks from gaps.
+   */
+  seq: number;
+  /** The device lost events of an unknown number (PIO FIFO stall) before this block. */
+  stall: boolean;
+  /** The last block of the subscription (sent ahead of the `OK` of `subscribe off`). */
+  end: boolean;
+  /**
+   * Events the device counted and dropped between the previous accepted event
+   * and the first of this block (exact up to 2^53-1; a larger count is refused
+   * as a corrupt block).
+   */
+  lost: number;
+  /** The time base of every time in the block. */
+  kind: TimeKind;
+  /** The events, oldest first. */
+  events: InputEvent[];
+}
+
+/**
+ * The block numbering a stream loss belongs to: the input event blocks
+ * (`! TS` version 1) and the shift register sample blocks (`! TS` version 2)
+ * each count their `seq` from 0, so a gap means a different thing in each.
+ */
+export type BlockStream = "inputs" | "shift";
+
+/**
+ * A loss the host found itself while receiving the stream, delivered in order
+ * ahead of the block that revealed it. Losses the device counted travel in the
+ * block (`EventBlock.lost`, `EventBlock.stall`).
+ *
+ * - `seq_gap`: blocks are missing; `missing` blocks were expected between the
+ *   last block and the one with `seq == got`.
+ * - `corrupt`: a `! TS` line could not be decoded (bad base64, a length that
+ *   does not match its `count`, reserved codes). Its events are lost.
+ * - `overflow`: this subscriber did not take events fast enough and the SDK's
+ *   queue was full (`pushes` pushes dropped, `events` input events among them).
+ *   The TypeScript SDK hands every push to the listeners synchronously and has
+ *   no queue, so it never reports this; the member exists so the JSON form is
+ *   the same in every SDK.
+ */
+export type StreamLoss =
+  | { kind: "seq_gap"; stream: BlockStream; expected: number; got: number; missing: number }
+  | { kind: "corrupt"; stream: BlockStream | null; reason: string }
+  | { kind: "overflow"; pushes: number; events: number };
+
 /**
  * Asynchronous push event from the device (`! ...` lines). The device sends
- * exactly these four; an unrecognised line is logged and discarded by the
- * transport and never reaches a subscriber.
+ * exactly these; an unrecognised line is logged and discarded by the transport
+ * and never reaches a subscriber. The JSON form is the Rust SDK's
+ * (`{"type":"events", ...block}`, `{"type":"loss","kind":"seq_gap",...}`).
  *
  * `failsafe` (a device with `FEAT_WDOG`) can be missed: `safety` is the source
  * of truth. Its `cause` is never `none`.
  */
 export type PushEvent =
-  | { type: "input_change"; inputs: number; timestampUs: number }
+  | ({ type: "events" } & EventBlock)
+  | ({ type: "loss" } & StreamLoss)
   | { type: "pattern_done"; loops: number }
   | { type: "pattern_timeout"; loops: number }
-  | { type: "failsafe"; cause: "wdog" | "usb" };
-
-export type SyncRole = "master" | "slave";
-
-export type SyncState = "idle" | "armed" | "master_armed" | "clocking";
+  | { type: "failsafe"; cause: "wdog" | "usb" }
+  /** `! TS <base64>` with a shift block (block version 2): periodic samples of a `shift_in_per` instance while `subscribe on` is in effect. */
+  | ({ type: "shift_samples" } & ShiftBlock)
+  /** `! SHIFT_CHANGE`: a periodic shift register input changed. */
+  | ({ type: "shift_change" } & ShiftChange)
+  /** `! CLK_DONE fn=<id>`: a counted clock output sent its last pulse. */
+  | { type: "clk_done"; function: string }
+  /** `! SERVO_DONE fn=<id>`: a speed-limited servo move reached its target. */
+  | { type: "servo_done"; function: string }
+  /** `! SEQ_DONE`: an on-board bus sequence ended. */
+  | ({ type: "seq_done" } & SeqDone)
+  /** `! UART_RX`: bytes (or a framing error) received by a UART instance. */
+  | ({ type: "uart_rx" } & UartRx)
+  /** `! UART_TX_DONE fn=<id>`: the last stop bit of a `uartSend` is out. */
+  | { type: "uart_tx_done"; function: string }
+  /** `! BD <base64>`: one data block of a receive burst (judge it with a `BurstReceiver`). */
+  | ({ type: "burst_data" } & BurstBlock)
+  /** `! BURST_DONE`: a burst ended. */
+  | ({ type: "burst_done" } & BurstDone);

@@ -1,0 +1,8 @@
+# profile must be a string.
+# expected_error: target.t: profile must be a string
+# expected_line: 7
+version = 3
+
+[target.t]
+profile = 1
+fn = "f"

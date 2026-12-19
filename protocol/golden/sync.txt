@@ -1,90 +1,172 @@
 # proto=2
 # generated_by=hand
-# fw_commit=b3b07c8
-# Sync state machine (idle at the start of every case):
-#   idle --arm--> slave-armed --sync_edge--> clocking (slave)
-#   idle --master--> master-armed --start--> clocking (master) --stop--> idle
-#   disarm: any state -> idle, always OK
-# `sync count` is only valid while clocking. The clock counts sync edges in
-# microseconds from the instant of the sync edge, and is a u64.
+# fw_commit=a1df163b03a1
 
-# --- sync arm: slave-armed state, every other transition is refused ---
+# Sync line (GP28) commands of the PIO-latched tick design (docs/30-usb-protocol.md section 10.4).
+# Command-layer state machine (unsynced at the start of every case):
+#   unsynced --arm--> acquiring (slave: the dedicated latch runs, the servo estimates)
+#   unsynced --master [period_tick]--> master ready (GP28 driven low, nothing sent yet)
+#   master ready --start--> sending (the master latches its own pulses too and locks on them)
+#   master ready | sending --stop--> stopped (disarm makes it ready for a new cycle)
+#   disarm: any state -> unsynced, always OK
+# `sync master` without a period uses the default 150000 ticks (1 ms at 150 MHz). The period
+# is checked before the state: out of 1000..=1500000000 ticks it is `ERR BAD_PARAM`. A master's
+# servo expects the period it sends; a slave's servo expects the default, or what `sync period
+# <ticks>` set while unsynced (the same range check, the same order: parameter before state).
+# `sync status` is valid in every state and never an error:
+#   OK state=<unsynced|acquiring|locked|holdover> gen=<n> freq_ppm=<+-d.dddd> residual_tick=<+-n> holdover_ms=<n> period_tick=<n> seen_tick=<n> start=<idle|scheduled|armed|started|dropped> [start_reason=<...>]
+# `gen` is the generation of the servo: it counts the starts of an estimate (sync arm, sync start,
+# and a restart of the master's marker series seen by a slave) and is kept by `sync disarm`.
+# `freq_ppm` is global time advance / local time advance - 1: a device whose clock runs 100 ppm
+# fast reads about -100. `residual_tick` is the prediction error of the latest pulse.
+# The servo locks after at least 32 pulses that fit the grid (33 ms at the default period) and
+# goes to holdover when 4 periods pass without a pulse; the guarantee of the held estimate ends 222 ms
+# after the last pulse, then the device is unsynced again and events are local time (k=0).
+# `ts get` rows are `in=<bits> t=<ticks> k=<0 local|1 global|2 holdover>`.
+# Sync directives (README "Directives"): a normal pulse is 20 ticks wide, a marker 40 ticks;
+# the latch counts ticks of clk_sys at 150 MHz, 1 us = 150 ticks, so a pulse is complete 133 ns
+# (20 ticks) or 266 ns (40 ticks) after it rose. An external master (`~ sync_train`) that starts
+# at time 0 puts pulse n at global time n * period (its first pulse is the marker, the origin).
+
+# --- sync arm: acquiring state, every other transition is refused ---
 > sync arm
 < OK
 > sync arm
 < ERR SYNC_STATE
-> sync master
+> sync master 150000
 < ERR SYNC_STATE
 > sync start
 < ERR SYNC_STATE
 > sync stop
 < ERR SYNC_STATE
-> sync count
+> sync start_at 1
 < ERR SYNC_STATE
+> sync period 15000
+< ERR SYNC_STATE
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
 
-# --- sync disarm leaves slave-armed state ---
+# --- sync status is valid when nothing is armed ---
+> sync status
+< OK state=unsynced gen=0 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+
+# --- sync disarm leaves the acquiring state; the generation is kept ---
 > sync arm
 < OK
 > sync disarm
 < OK
-> sync master
+> sync status
+< OK state=unsynced gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+> sync master 150000
 < OK
 
-# --- sync master: master-armed state, every other transition is refused ---
-> sync master
+# --- sync period: reads the period, sets it while unsynced, the parameter is checked before the state ---
+> sync period
+< OK period_tick=150000
+> sync period 15000
+< OK period_tick=15000
+> sync period
+< OK period_tick=15000
+> sync period 999
+< ERR BAD_PARAM
+> sync period 1500000001
+< ERR BAD_PARAM
+> sync period 0
+< ERR BAD_PARAM
+> sync period 4294967295
+< ERR BAD_PARAM
+> sync period 1000
+< OK period_tick=1000
+> sync period 1500000000
+< OK period_tick=1500000000
+> sync arm
 < OK
-> sync master
+> sync period 999
+< ERR BAD_PARAM
+> sync period 15000
+< ERR SYNC_STATE
+> sync period
+< OK period_tick=1500000000
+
+# --- sync master: master ready state, every other transition is refused ---
+> sync master 150000
+< OK
+> sync master 150000
 < ERR SYNC_STATE
 > sync arm
 < ERR SYNC_STATE
-> sync stop
+> sync period 15000
 < ERR SYNC_STATE
-> sync count
-< ERR SYNC_STATE
+> sync status
+< OK state=unsynced gen=0 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
 
-# --- sync master -> start -> count -> stop ---
+# --- sync master without a period uses the default ---
 > sync master
+< OK
+> sync period
+< OK period_tick=150000
+> sync start
+< OK
+
+# --- sync master rejects a period out of range, whatever the state (SYNC-004 AC4) ---
+> sync master 0
+< ERR BAD_PARAM
+> sync master 999
+< ERR BAD_PARAM
+> sync master 1500000001
+< ERR BAD_PARAM
+> sync master 4294967295
+< ERR BAD_PARAM
+> sync master 1000
+< OK
+> sync disarm
+< OK
+> sync master 1500000000
+< OK
+> sync master 0
+< ERR BAD_PARAM
+
+# --- sync master -> start -> the master hears its own pulses and locks on them (SYNC-001 AC2) ---
+> sync master 150000
 < OK
 > sync start
 < OK
-> sync count
-< OK clocks=0
-~ advance us=1000
-> sync count
-< OK clocks=1000
-~ advance ns=999
-> sync count
-< OK clocks=1000
-~ advance ns=1
-> sync count
-< OK clocks=1001
-> sync stop
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+~ advance us=20000
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+~ advance us=30000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+
+# --- a master with a shorter period locks on it: 40 pulses of 100 us are 4 ms ---
+> sync master 15000
 < OK
-> sync count
-< ERR SYNC_STATE
+> sync start
+< OK
+~ advance us=5000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=15000 seen_tick=15000 start=idle
 
 # --- clocking master: start, master, arm are refused ---
-> sync master
+> sync master 150000
 < OK
 > sync start
 < OK
 > sync start
 < ERR SYNC_STATE
-> sync master
+> sync master 150000
 < ERR SYNC_STATE
 > sync arm
 < ERR SYNC_STATE
 > sync stop
 < OK
 
-# --- stop is only valid while clocking ---
+# --- stop is valid once the master is prepared or sending, and only then ---
 > sync stop
 < ERR SYNC_STATE
-> sync master
-< OK
-> sync stop
-< ERR SYNC_STATE
-> sync start
+> sync master 150000
 < OK
 > sync stop
 < OK
@@ -95,128 +177,838 @@
 > sync start
 < ERR SYNC_STATE
 
-# --- after stop the device is idle: the cycle can run again ---
-> sync master
+# --- after stop a master needs disarm for a fresh cycle (the generation advances) ---
+> sync master 150000
 < OK
 > sync start
 < OK
 ~ advance us=50
 > sync stop
 < OK
-> sync master
-< OK
-> sync start
-< OK
-> sync count
-< OK clocks=0
-
-# --- sync count is a u64 ---
-> sync master
-< OK
-> sync start
-< OK
-~ advance us=4294967297
-> sync count
-< OK clocks=4294967297
-
-# --- sync count is zeroed by the sync edge, not by boot ---
-~ advance us=100
-> sync master
-< OK
-> sync start
-< OK
-~ advance us=7
-> sync count
-< OK clocks=7
-
-# --- slave: sync edge starts the clock ---
-~ advance us=10
-> sync arm
-< OK
-~ advance us=20
-~ sync_edge
-> sync count
-< OK clocks=0
-~ advance us=5
-> sync count
-< OK clocks=5
-
-# --- clocking slave: start and master are refused, arm is refused ---
-> sync arm
-< OK
-~ sync_edge
+> sync master 150000
+< ERR SYNC_STATE
 > sync start
 < ERR SYNC_STATE
-> sync master
+> sync disarm
+< OK
+> sync master 150000
+< OK
+> sync start
+< OK
+> sync status
+< OK state=acquiring gen=2 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+
+# --- a stopped master: silence turns the lock into holdover, later into unsynced (SYNC-006 AC3) ---
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync stop
+< OK
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+~ advance us=10000
+> sync status
+< OK state=holdover gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=11 period_tick=150000 seen_tick=150000 start=idle
+~ advance us=200000
+> sync status
+< OK state=holdover gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=211 period_tick=150000 seen_tick=150000 start=idle
+~ advance us=30000
+> sync status
+< OK state=unsynced gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+
+# --- slave: an external master's pulses are estimated, then locked (SYNC-005 AC2) ---
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=20000
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+~ advance us=30000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+
+# --- clocking (locked) slave: start and master are refused, arm is refused ---
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=50000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+> sync start
+< ERR SYNC_STATE
+> sync master 150000
 < ERR SYNC_STATE
 > sync arm
 < ERR SYNC_STATE
-> sync count
-< OK clocks=0
 
-# --- slave armed but no edge yet: count is refused ---
+# --- slave with a period of its own: it locks only when it expects the master's period ---
+> sync period 15000
+< OK period_tick=15000
+> sync arm
+< OK
+~ sync_train period=15000
+~ advance us=5000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=15000 seen_tick=15000 start=idle
+
+# --- a slave that expects the default period does not lock on a faster master ---
+> sync arm
+< OK
+~ sync_train period=15000
+~ advance us=5000
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=15000 start=idle
+
+# --- slave armed but no pulse yet: acquiring, not an error ---
 > sync arm
 < OK
 ~ advance us=1000
-> sync count
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+
+# --- slave: a pulse train that began before the arm is heard from the next pulse on ---
+~ sync_train period=150000
+~ advance us=3500
+> sync arm
+< OK
+~ advance us=60000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+
+# --- slave: a pulse from before the arm is not seen ---
+~ sync_edge
+> sync arm
+< OK
+~ advance us=1000
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+
+# --- a device whose clock is 100 ppm fast sees the master's pulses further apart in ticks and reads -100 ppm ---
+# freq_ppm = global advance / local advance - 1 = 1 / 1.0001 - 1 = -99.9900 ppm (the estimate is off by 0.001)
+~ clock_ppm=100
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=60000
+> sync status
+< OK state=locked gen=1 freq_ppm=-99.9899 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150015 start=idle
+
+# --- and a device whose clock is 100 ppm slow reads +100 ppm (1 / 0.9999 - 1 = +100.0100) ---
+~ clock_ppm=-100
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=60000
+> sync status
+< OK state=locked gen=1 freq_ppm=+100.0101 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=149985 start=idle
+
+# --- an out-of-spec pulse width is not adopted as a sync pulse, the lock is kept (SYNC-005 AC5) ---
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=50000
+~ sync_pulse width=30
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+
+# --- slave: the master stops, 4 periods without a pulse are holdover (SYNC-006) ---
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=50000
+~ sync_train stop
+~ advance us=6000
+> sync status
+< OK state=holdover gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=7 period_tick=150000 seen_tick=150000 start=idle
+~ advance us=20000
+> sync status
+< OK state=holdover gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=27 period_tick=150000 seen_tick=150000 start=idle
+
+# --- slave: a train that resumes on the old grid within the guarantee is locked again, same generation (SYNC-006 AC4) ---
+# the train started at 0: slot n is at n ms, slots 100-102 are normal pulses (the next marker is slot 128)
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=50000
+~ sync_train stop
+~ advance us=50000
+> sync status
+< OK state=holdover gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=51 period_tick=150000 seen_tick=150000 start=idle
+~ sync_pulse width=20
+~ advance us=1000
+~ sync_pulse width=20
+~ advance us=1000
+~ sync_pulse width=20
+~ advance us=1000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+
+# --- slave: silence beyond the guarantee leaves the device unsynced, a new arm starts a new generation ---
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=50000
+~ sync_train stop
+~ advance us=300000
+> sync status
+< OK state=unsynced gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+> sync disarm
+< OK
+> sync arm
+< OK
+> sync status
+< OK state=acquiring gen=2 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+
+# --- slave: marker and out-of-spec widths do not break an acquiring slave ---
+> sync arm
+< OK
+~ sync_pulse width=40
+~ sync_pulse width=20
+~ sync_pulse width=30
+> sync status
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+
+# --- sync pulses are not user timestamps: they never enter the event ring ---
+> sync master 150000
+< OK
+> sync start
+< OK
+> ts arm 0x1 both
+< OK
+~ advance us=5500
+> ts get 10
+< OK count=0 overflow=0
+
+# --- events carry the local time, k=0, before the servo locks (SYNC-005 AC4) ---
+> sync arm
+< OK
+> ts arm 0x1 rising
+< OK
+~ advance us=1000
+~ in=0x00000001
+> ts get 10
+< OK count=1 overflow=0
+<   in=0x00000001 t=150000 k=0
+
+# --- events carry global time, k=1, once the servo is locked (SYNC-002, SYNC-010 AC1) ---
+# the master's first pulse is the origin of the global time: here global time = local time
+> sync arm
+< OK
+~ sync_train period=150000
+> ts arm 0x1 rising
+< OK
+~ advance us=60000
+~ in=0x00000001
+~ advance us=1
+> ts get 10
+< OK count=1 overflow=0
+<   in=0x00000001 t=9000000 k=1
+
+# --- a device 100 ppm fast converts its local ticks to the master's time base on read ---
+# at true time 60 ms the device counts 9000900 ticks; the master's time base reads 9000000
+~ clock_ppm=100
+> sync arm
+< OK
+~ sync_train period=150000
+> ts arm 0x1 rising
+< OK
+~ advance us=60000
+~ in=0x00000001
+~ advance us=1
+> ts get 10
+< OK count=1 overflow=0
+<   in=0x00000001 t=9000000 k=1
+
+# --- an event read while the servo holds over is k=2, after the guarantee ran out k=0 (SYNC-006 AC3) ---
+> sync arm
+< OK
+~ sync_train period=150000
+> ts arm 0x1 both
+< OK
+~ advance us=60000
+~ in=0x00000001
+~ sync_train stop
+~ advance us=10000
+> sync status
+< OK state=holdover gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=11 period_tick=150000 seen_tick=150000 start=idle
+> ts get 10
+< OK count=1 overflow=0
+<   in=0x00000001 t=9000000 k=2
+~ advance us=300000
+> ts status
+< OK armed=1 pending=0 overflow=0 maxused=1
+
+# --- sync start_at is refused while the servo is not locked (SYNC-007 AC3) ---
+> sync start_at 1000000
+< ERR SYNC_STATE
+> sync arm
+< OK
+> sync start_at 1000000
 < ERR SYNC_STATE
 
-# --- sync disarm stops a clocking slave ---
+# --- sync start_at: a time that has passed, or is closer than 1 ms, is ERR SYNC_START_PAST (SYNC-007 AC2) ---
+# (a start is always carried by the last sync pulse at or before the time less the fixed path of the trigger, 5 ticks)
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 1
+< ERR SYNC_START_PAST
+> sync start_at 7500000
+< ERR SYNC_START_PAST
+> sync start_at 7649999
+< ERR SYNC_START_PAST
+
+# --- sync start_at: locked, but no pattern loaded: the pattern's own error ---
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9000000
+< ERR BAD_PARAM
+
+# --- sync start_at starts the pattern when the global time arrives, not before ---
+# (the start is armed on the sync pulse that carries the time and made by the PIO; the first case below)
+# the master's own pulses make global time = local time = 150 ticks per us
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9000000
+< OK
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+~ advance us=9999
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+~ expect_pins out=0x00000000
+~ advance us=2
+> pattern status
+< OK state=running step=0 loops=0 total=2
+~ expect_pins out=0x00000001
+~ advance us=3000
+< ! PATTERN_DONE loops=1
+> pattern status
+< OK state=done step=0 loops=1 total=2
+
+# --- sync start_at takes the pattern run parameters: loop <repeat> ---
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9000000 loop 2
+< OK
+~ advance us=10002
+> pattern status
+< OK state=running step=0 loops=0 total=2
+~ advance us=4001
+< ! PATTERN_DONE loops=2
+> pattern status
+< OK state=done step=0 loops=2 total=2
+
+# --- sync start_at is cancelled by sync disarm: the pattern never starts ---
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5 0x0:10
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9000000
+< OK
+> sync disarm
+< OK
+~ advance us=20000
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+
+# --- sync status tells what became of the last sync start_at (start=...): scheduled, armed, started ---
+# `start=<idle|scheduled|armed|started|dropped>`; a dropped start adds `start_reason=<not_locked|past|
+# too_far|pattern_refused|engine_refused|lock_lost|early_fire>`. The command answers OK when it accepts
+# the start; what becomes of it after that is read here.
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+> sync start_at 9000000
+< OK
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=scheduled
+~ advance us=1000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=armed
+~ advance us=9000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=started
+
+# --- sync status: a start cancelled on purpose (pattern stop) is idle again, not a failure ---
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9000000
+< OK
+~ advance us=1000
+> pattern stop
+< OK
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+
+# --- sync status: a start whose pattern could not start at the arming is dropped, with the reason ---
+# `pattern run` between the acceptance and the arming takes the pattern: the arming finds it busy.
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9000000
+< OK
+> pattern run once
+< OK
+~ advance us=1000
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=dropped start_reason=pattern_refused
+
+# --- sync start_at: a bad run parameter is ERR BAD_PARAM ---
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9000000 sometimes
+< ERR BAD_PARAM
+> sync start_at 9000000 loop 70000
+< ERR BAD_PARAM
+
+# --- sync start_at: the pulse that carries the target must be 1 ms ahead, not only the target (SYNC-007 AC2) ---
+# period 1500000 ticks (10 ms): pulses at 75000000 (now), 76500000, ...; 75160000 is 1.07 ms ahead but
+# the pulse that would carry it (75000000) is behind now
+> sync master 1500000
+< OK
+> sync start
+< OK
+~ advance us=500000
+> sync start_at 75160000
+< ERR SYNC_START_PAST
+> sync start_at 75000000
+< ERR SYNC_START_PAST
+> sync start_at 76499999
+< ERR SYNC_START_PAST
+
+# --- sync start_at: the target further away than the trigger can count pulses is ERR BAD_PARAM ---
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 18446744073709551615
+< ERR BAD_PARAM
+
+# --- sync start_at: the start is made by the PIO on the pulse that carries the time plus the rest, not by the CPU ---
+# 9300000 ticks = 62 ms = 62 periods: carried by pulse 61 (9150000) with a delay of 149995 ticks
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9300000
+< OK
+~ advance us=11999
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+~ expect_pins out=0x00000000
+~ advance us=2
+> pattern status
+< OK state=running step=0 loops=0 total=2
+~ expect_pins out=0x00000001
+
+# --- sync start_at: a second start_at replaces the one that is waiting ---
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9300000
+< OK
+~ advance us=1000
+> sync start_at 9600000
+< OK
+~ advance us=11000
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+~ expect_pins out=0x00000000
+~ advance us=2000
+> pattern status
+< OK state=running step=0 loops=0 total=2
+~ expect_pins out=0x00000001
+
+# --- sync start_at: while the start waits, the pattern is held like a running one, and stop cancels it ---
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+> sync master 150000
+< OK
+> sync start
+< OK
+~ advance us=50000
+> sync start_at 9300000
+< OK
+~ advance us=1000
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+> pattern run once
+< ERR BUSY
+> pattern add 0x1:5
+< ERR BUSY
+> write 0x1 0x1
+< ERR BUSY
+> pattern stop
+< OK
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+~ advance us=20000
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+~ expect_pins out=0x00000000
+
+# --- sync start_at on a slave whose clock is 100 ppm fast: the delay after the pulse is converted by the estimated rate ---
+# period 15000000 ticks (100 ms). 988500000 ticks of the master = 6.59 s of true time, carried by pulse 65
+# (975000000) with a delay of 13499995 master ticks; the device counts 100 ppm more ticks, 13501345, so the
+# output starts at 6.59 s (unconverted it would start 9 us early, 1350 ticks)
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000 0x2:5000
+< OK total=2
+~ clock_ppm=100
+> sync period 15000000
+< OK period_tick=15000000
+~ sync_train period=15000000
+> sync arm
+< OK
+~ advance us=6000000
+> sync status
+< OK state=locked gen=1 freq_ppm=-99.9900 residual_tick=+0 holdover_ms=0 period_tick=15000000 seen_tick=15001500 start=idle
+> sync start_at 988500000
+< OK
+~ advance us=589999
+> pattern status
+< OK state=loaded step=0 loops=0 total=2
+~ expect_pins out=0x00000000
+~ advance us=2
+> pattern status
+< OK state=running step=0 loops=0 total=2
+~ expect_pins out=0x00000001
+
+# --- sync start_at on a slave whose clock is 100 ppm fast: the steps of the pattern are converted too (SYNC-008) ---
+# The same start as above (6.59 s of true time). The steps are written in the master's time: 5000000 units = 1 s
+# and 133 ns each. The device counts 100 ppm more ticks, so FW plays each step for 99.99 % of its units: the
+# second step starts at 6.59 s + 1.000000133 s = 7.590000133 s, within 100 ns (half a unit). Unconverted it would
+# start 100 us early, at 7.58990 s.
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5000000 0x2:5000000
+< OK total=2
+~ clock_ppm=100
+> sync period 15000000
+< OK period_tick=15000000
+~ sync_train period=15000000
+> sync arm
+< OK
+~ advance us=6000000
+> sync status
+< OK state=locked gen=1 freq_ppm=-99.9900 residual_tick=+0 holdover_ms=0 period_tick=15000000 seen_tick=15001500 start=idle
+> sync start_at 988500000
+< OK
+~ advance us=590001
+> pattern status
+< OK state=running step=0 loops=0 total=2
+~ expect_pins out=0x00000001
+~ advance us=999990
+> pattern status
+< OK state=running step=0 loops=0 total=2
+~ expect_pins out=0x00000001
+~ advance us=10
+> pattern status
+< OK state=running step=1 loops=0 total=2
+~ expect_pins out=0x00000002
+
+# --- sync disarm stops a slave ---
 > sync arm
 < OK
 ~ sync_edge
-~ advance us=3
-> sync count
-< OK clocks=3
 > sync disarm
 < OK
-> sync count
-< ERR SYNC_STATE
+> sync status
+< OK state=unsynced gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
 > sync arm
 < OK
 
-# --- sync disarm stops a clocking master ---
-> sync master
+# --- sync disarm stops a locked master ---
+> sync master 150000
 < OK
 > sync start
 < OK
+~ advance us=50000
 > sync disarm
 < OK
-> sync count
-< ERR SYNC_STATE
+> sync status
+< OK state=unsynced gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
 > sync stop
 < ERR SYNC_STATE
 
-# --- sync disarm from master-armed ---
-> sync master
+# --- sync disarm from master ready ---
+> sync master 150000
 < OK
 > sync disarm
 < OK
 > sync start
 < ERR SYNC_STATE
 
-# --- sync disarm is always OK, also when idle ---
+# --- sync disarm is always OK, also when unsynced ---
 > sync disarm
 < OK
 > sync disarm
 < OK
 
 # --- reset drops the sync state ---
-> sync master
+> sync master 150000
 < OK
 > reset
 < OK
 > sync start
 < ERR SYNC_STATE
-> sync master
+> sync master 150000
 < OK
+> sync status
+< OK state=unsynced gen=0 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
 
 # --- case-insensitive ---
-> SYNC MASTER
+> SYNC MASTER 150000
 < OK
 > Sync Start
 < OK
-> SYNC COUNT
-< OK clocks=0
+> SYNC STATUS
+< OK state=acquiring gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=0 start=idle
+> Sync Period
+< OK period_tick=150000
+> SYNC START_AT 1
+< ERR SYNC_STATE
 > sync STOP
 < OK

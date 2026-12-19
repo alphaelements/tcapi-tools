@@ -19,6 +19,14 @@ from tcapi.types import (
 )
 
 
+def apply_pinmap(conn: Connection, pin_map: PinMap) -> None:
+    """Replace the map with ``pin_map``: ``map stage``, ``map check``, ``map
+    commit`` (no function instance is kept)."""
+    conn.map_stage(pin_map.to_draft())
+    conn.map_check()
+    conn.map_commit()
+
+
 def main() -> None:
     detailed = discover_detailed()
     assert not detailed.failures, f"probe failures: {detailed.failures}"
@@ -44,17 +52,18 @@ def main() -> None:
         caps = conn.caps()
         print("caps:", caps, "has_sync:", caps.has_sync())
         assert caps.dio == 25
-        assert caps.ts_res_ns == 40
+        assert caps.tick_hz == 150_000_000
         assert version.protocol_version == 2
         assert conn.info().uid == device.uid
 
-        original_map = conn.map_get()
+        original_map = conn.map_get().pins
         print("original map:", original_map)
 
         # GP0-GP11 outputs, every other DIO pin an input with pull-up.
         outputs = 0xFFF
         inputs = VALID_DIO_MASK & ~outputs
-        conn.map_set(
+        apply_pinmap(
+            conn,
             PinMap(
                 flags=0,
                 direction=outputs,
@@ -64,10 +73,10 @@ def main() -> None:
                 out_polarity=0,
                 in_polarity=0,
                 edge=inputs,
-            )
+            ),
         )
         active = conn.map_get()
-        assert active.direction == outputs
+        assert active.pins.direction == outputs
         caps = conn.caps()
         assert (caps.out, caps.in_) == (12, 13)
 
@@ -100,7 +109,7 @@ def main() -> None:
         assert conn.pattern_status().state is not PatternState.RUNNING
 
         conn.ts_arm(inputs & 0x0FFF_F000, EdgeMode.BOTH)
-        result = conn.ts_get(85)
+        result = conn.ts_get(63)
         print(f"ts events without stimulus: {len(result.events)}")
         conn.ts_disarm()
         conn.read()  # connection healthy after counted read
@@ -110,20 +119,19 @@ def main() -> None:
 
         conn.sync_master()
         conn.sync_start()
-        c1 = conn.sync_count()
         time.sleep(0.01)
-        c2 = conn.sync_count()
-        print(f"sync counts: {c1} -> {c2}")
-        assert c2 > c1, "sync clock not advancing"
+        status = conn.sync_status()
+        print("sync status:", status)
+        assert status.period_tick == conn.sync_period()
         conn.sync_stop()
         conn.sync_disarm()
 
         raw = conn.raw("version")
         assert raw[0].startswith("OK "), raw
 
-        conn.map_set(original_map)
+        apply_pinmap(conn, original_map)
         conn.map_save()
-        assert conn.map_get() == original_map
+        assert conn.map_get().pins == original_map
 
         print("hw_smoke: all steps passed")
 

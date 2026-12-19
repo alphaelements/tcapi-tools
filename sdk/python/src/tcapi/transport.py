@@ -9,9 +9,9 @@ event arriving mid-command never corrupts response parsing.
 Contract (docs/sdk-api-design.md "Transport Contract"):
 
 - **One command, one response.** A response is a single ``OK ...`` /
-  ``ERR <NAME>`` line, or an ``OK`` header carrying ``count=<N>`` followed
-  by exactly N continuation lines. There is no drain-and-discard of "extra"
-  lines.
+  ``ERR <NAME>`` line, or an ``OK`` / ``ERR`` header carrying ``count=<N>``
+  followed by exactly N continuation lines (``ts get``,
+  ``ERR BAD_MAP count=2``). There is no drain-and-discard of "extra" lines.
 - **Resynchronisation.** A timeout, an unparseable line or a short counted
   response marks the connection *desynced*. The next operation first sends
   ``ping <random u32>`` and discards every response line until
@@ -20,7 +20,14 @@ Contract (docs/sdk-api-design.md "Transport Contract"):
 - **DTR** is asserted when the port is opened; the device sends no events
   without it.
 - **Events.** An unknown or malformed event line is logged as an error and
-  discarded; it is never delivered and never queued as a response.
+  discarded; it is never delivered and never queued as a response. The
+  exceptions are the events whose loss must not pass unseen (a ``! TS`` line
+  that does not decode, a malformed ``! FAILSAFE``, ``! BD``,
+  ``! BURST_DONE``, ``! SEQ_DONE``, ``! SHIFT_CHANGE`` or ``! UART_RX``): each
+  is a loss and is delivered as one (:class:`~tcapi.types.CorruptLoss`). A gap
+  in the block numbers of ``! TS`` lines (the input event blocks and the shift
+  blocks count apart) is delivered as a :class:`~tcapi.types.SeqGapLoss`,
+  ahead of the block that revealed it.
 """
 
 from __future__ import annotations
@@ -50,12 +57,14 @@ from .errors import (
 )
 from .protocol import (
     Response,
+    from_error_lines,
     parse_count_field,
     parse_pong,
     parse_push_event,
     parse_response,
 )
-from .types import PushEvent
+from .stream import StreamMonitor
+from .types import CorruptLoss, EventBlock, PushEvent, ShiftBlock
 
 logger = logging.getLogger("tcapi")
 
@@ -77,6 +86,21 @@ MAX_DEVICE_LINE_BYTES = 4096
 _CONTINUATION_PREFIX = "  "
 
 EventCallback = Callable[[PushEvent], None]
+
+#: Push events whose loss must not pass unseen: a malformed one is delivered as
+#: a :class:`~tcapi.types.CorruptLoss` and not just logged (a failsafe trip,
+#: the data of a burst, the end of a sequence or burst, received bytes).
+_NEVER_SILENT_EVENTS = frozenset(
+    {"FAILSAFE", "BD", "BURST_DONE", "SEQ_DONE", "SHIFT_CHANGE", "UART_RX"}
+)
+
+
+def _count_is_not_lines(cmd: str) -> bool:
+    """``True`` for the command whose ``count=`` is not the number of
+    continuation lines: ``i2c scan`` answers ``OK count=<n> addrs=<hex>,...``
+    in one line, ``n`` being the number of addresses that acknowledged."""
+    words = cmd.lower().split()
+    return words[:2] == ["i2c", "scan"]
 
 
 def _reject_line_breaks(cmd: str) -> None:
@@ -113,6 +137,13 @@ class Transport:
         self._shutdown = threading.Event()
         self._disconnected = threading.Event()
         self._desynced = False
+        # Most continuation lines the next counted response may announce
+        # (``None``: no bound); set by ``command_counted(max_count=...)``.
+        self._count_limit: int | None = None
+        # The block-number monitor, fed by the reader thread and restarted by
+        # the caller at `subscribe on`.
+        self._monitor = StreamMonitor()
+        self._monitor_lock = threading.Lock()
         self.timeout = DEFAULT_COMMAND_TIMEOUT
         self._reader = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader.start()
@@ -140,6 +171,12 @@ class Transport:
         with self._event_lock:
             self._event_callback = callback
 
+    def restart_stream(self) -> None:
+        """A new device subscription (``subscribe on``) numbers its blocks
+        from 0: the loss monitor expects ``seq`` 0 next."""
+        with self._monitor_lock:
+            self._monitor.restart()
+
     # --- command paths ---
 
     def command(self, cmd: str) -> str:
@@ -153,7 +190,9 @@ class Transport:
             )
         return data
 
-    def command_counted(self, cmd: str) -> tuple[str, list[str]]:
+    def command_counted(
+        self, cmd: str, max_count: int | None = None
+    ) -> tuple[str, list[str]]:
         """Send a command whose response is ``OK count=N ...`` followed by
         exactly N continuation lines (``ts get``, ``help``). Returns the
         header data and the continuation lines (with their two leading
@@ -161,8 +200,18 @@ class Transport:
 
         Each continuation line gets its own ``self.timeout`` budget: large
         captures stream many lines and the USB CDC scheduler may pace them
-        slower than a single command-level timeout allows."""
-        data, lines = self._exchange(cmd)
+        slower than a single command-level timeout allows.
+
+        ``max_count`` is a tighter bound: a header announcing more lines is a
+        protocol violation (``ts get <max>`` answers at most ``max`` events),
+        refused before any line is waited for; the stream is then out of
+        step and resynchronises before the next command."""
+        with self._command_lock:
+            self._count_limit = max_count
+            try:
+                data, lines = self._exchange(cmd)
+            finally:
+                self._count_limit = None
         if lines is None:
             raise ParseError(
                 f"{cmd!r} was answered without a count= header, expected a "
@@ -182,9 +231,7 @@ class Transport:
             self._write_line(cmd)
             header = self._read_line()
             response = self._classify(header)
-            if response.kind == "err":
-                return [header]
-            lines = self._read_continuation(response.ok_data())
+            lines = self._read_continuation(response.data, cmd)
             return [header, *(lines or [])]
 
     def close(self) -> None:
@@ -212,8 +259,12 @@ class Transport:
             self._prepare()
             self._write_line(cmd)
             header = self._read_line()
-            data = self._classify(header).ok_data()
-            return data, self._read_continuation(data)
+            response = self._classify(header)
+            lines = self._read_continuation(response.data, cmd)
+            if response.kind == "err":
+                # `ERR NAME count=N` is followed by N continuation lines too.
+                raise from_error_lines(response.data, lines or [])
+            return response.ok_data(), lines
 
     def _classify(self, line: str) -> Response:
         """Parse a response header; an unparseable line desyncs."""
@@ -223,7 +274,13 @@ class Transport:
             self._desynced = True
             raise
 
-    def _read_continuation(self, data: str) -> list[str] | None:
+    def _read_continuation(self, data: str, cmd: str = "") -> list[str] | None:
+        """The continuation lines announced by the ``count=`` of a header's
+        data (``OK`` or ``ERR``); ``None`` when it has none. ``cmd`` is the
+        command the header answers: ``i2c scan`` is the one whose ``count=`` is
+        not a line count."""
+        if _count_is_not_lines(cmd):
+            return None
         if not any(part.startswith("count=") for part in data.split()):
             return None
         try:
@@ -231,6 +288,10 @@ class Transport:
         except ParseError:
             self._desynced = True
             raise
+        limit = self._count_limit
+        if limit is not None and count > limit:
+            self._desynced = True
+            raise ParseError(f"count={count} exceeds the {limit} line limit: {data}")
         lines: list[str] = []
         for _ in range(count):
             line = self._read_line()
@@ -367,19 +428,49 @@ class Transport:
     def _dispatch_event(self, payload: str) -> None:
         with self._event_lock:
             callback = self._event_callback
+        events: list[PushEvent] = []
         try:
             event = parse_push_event(payload)
         except UnknownEventError:
             logger.error("discarding unknown event line: ! %s", payload)
             return
         except ParseError as exc:
-            logger.error(
-                "discarding malformed event line: ! %s (%s)", payload, exc.message
-            )
-            return
+            trimmed = payload.strip()
+            name = trimmed.split(" ", 1)[0]
+            if name in _NEVER_SILENT_EVENTS:
+                # The loss of a failsafe trip, burst data, the end of a
+                # sequence or burst, or received bytes must not pass unseen.
+                events.append(
+                    CorruptLoss(
+                        reason=f"malformed {name} event ({exc.message}): ! {payload}"
+                    )
+                )
+            elif name == "TS":
+                # A `! TS` line that does not decode is a loss, not noise.
+                with self._monitor_lock:
+                    events.append(
+                        self._monitor.observe_corrupt(trimmed[2:].strip(), exc.message)
+                    )
+            else:
+                logger.error(
+                    "discarding malformed event line: ! %s (%s)", payload, exc.message
+                )
+                return
+        else:
+            loss = None
+            if isinstance(event, EventBlock):
+                with self._monitor_lock:
+                    loss = self._monitor.observe(event)
+            elif isinstance(event, ShiftBlock):
+                with self._monitor_lock:
+                    loss = self._monitor.observe_shift(event)
+            if loss is not None:
+                events.append(loss)
+            events.append(event)
         if callback is None:
             return
-        try:
-            callback(event)
-        except Exception:
-            logger.exception("event callback raised; event %r dropped", event)
+        for item in events:
+            try:
+                callback(item)
+            except Exception:
+                logger.exception("event callback raised; event %r dropped", item)

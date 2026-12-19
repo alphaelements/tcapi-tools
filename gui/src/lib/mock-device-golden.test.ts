@@ -1,4 +1,4 @@
-// Conformance of the mock device model against the v2 golden transcripts.
+// Conformance of the mock device model against the dio golden transcripts.
 //
 // Every golden case whose requests and directives the model implements is
 // replayed on a fresh MockDeviceCore (the harness resets the device before
@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from "vitest";
 import { parseGolden, type GoldenCase } from "./golden";
-import { MockDeviceCore, type ResetCause, type UsbState } from "./mock-device-core";
+import { MockDeviceCore, type MapFault, type ResetCause, type UsbState } from "./mock-device-core";
 
 const files = import.meta.glob<string>("../../../protocol/golden/*.txt", {
   query: "?raw",
@@ -24,20 +24,57 @@ const SUPPORTED_DIRECTIVES = new Set([
   "advance",
   "expect_pins",
   "sync_edge",
+  "sync_train",
   "dtr",
   "usb",
   "reboot",
+  "fault",
 ]);
 const UNSUPPORTED_REASON: Record<string, string> = {
   send_hex: "binary framing",
-  fault: "fault injection",
+  clock_ppm: "clock offset of the device (servo estimate)",
+  sync_pulse: "pulse width model of the sync servo",
+  stream_loss: "capture loss injection",
+  host_read: "host that stops reading",
+  build: "alternative device builds",
 };
+
+/// Requests of the function-instance commands and of a map with function
+/// instances: the model has no allocator and no instance engines.
+const UNSUPPORTED_REQUESTS: readonly (readonly [RegExp, string])[] = [
+  [/^(shift|spi|i2c|bus|uart|seq|burst|xfer diag) /i, "function instance commands"],
+  [/^(pwm|servo|clk) /i, "pwm/servo/clk arithmetic of the firmware (pfn-pwm, pfn-servo, pfn-clk)"],
+  [/\[target\./, "wirings (targets)"],
+  [/period_ns=/, "the map's period_ns (pwm slice period)"],
+  [/kind=(spi|i2c|uart|shift_in|shift_in_per|shift_out|x_unknown)/, "function kinds that need the allocator"],
+];
 
 /// Why a case cannot be replayed on the model, or null if it can.
 function exclusionReason(c: GoldenCase): string | null {
   for (const item of c.items) {
+    if (item.kind === "vector") return "codec vector, not a replay transcript";
+    // The flash write failure is the one injected fault the model lacks.
+    if (item.kind === "directive" && item.name === "fault" && !/^map_/.test(item.args)) {
+      return "fault injection (flash)";
+    }
     if (item.kind === "directive" && !SUPPORTED_DIRECTIVES.has(item.name)) {
+      if (/^expect_|_target$|_fault$|_peer$|_rx$|_drop$|_part$/.test(item.name)) {
+        return "function instance directive";
+      }
       return UNSUPPORTED_REASON[item.name] ?? `directive ${item.name}`;
+    }
+    if (item.kind === "request" && item.expect.some((l) => l.includes("code=PIN_GROUP"))) {
+      return "slice and channel sharing rules of the pin groups";
+    }
+    if (item.kind === "request") {
+      for (const [pattern, reason] of UNSUPPORTED_REQUESTS) {
+        if (pattern.test(item.line)) return reason;
+      }
+      // `sync start_at` that the golden accepts needs the PIO-latched start;
+      // the refusal of a device that is not locked is modelled.
+      if (/^sync start_at/i.test(item.line) && item.expect[0] !== "ERR SYNC_STATE") {
+        return "sync start_at scheduling (PIO-latched start)";
+      }
     }
   }
   return null;
@@ -47,6 +84,11 @@ function parseAdvance(args: string): number {
   const m = /^(us|ns)=(\d+)$/.exec(args);
   if (!m) throw new Error(`bad advance directive: ${args}`);
   return Number(m[2]) * (m[1] === "us" ? 1000 : 1);
+}
+
+function parseMapFault(args: string): MapFault {
+  if (args === "map_no_resource" || args === "map_bad_map" || args === "map_busy") return args;
+  throw new Error(`unsupported fault: ${args}`);
 }
 
 function parseUsbState(args: string): UsbState {
@@ -67,6 +109,7 @@ function replay(c: GoldenCase): string | null {
   const dev = new MockDeviceCore();
   for (const item of c.items) {
     let actual: string[];
+    if (item.kind === "vector") continue;
     if (item.kind === "request") {
       actual = [...dev.execute(item.line), ...dev.takeEvents()];
     } else if (item.name === "in") {
@@ -77,6 +120,13 @@ function replay(c: GoldenCase): string | null {
       actual = dev.takeEvents();
     } else if (item.name === "sync_edge") {
       dev.syncEdge();
+      actual = dev.takeEvents();
+    } else if (item.name === "sync_train") {
+      if (item.args === "stop") dev.stopSyncTrain();
+      else dev.syncTrain(Number(/^period=(\d+)$/.exec(item.args)?.[1]));
+      actual = dev.takeEvents();
+    } else if (item.name === "fault") {
+      dev.armMapFault(parseMapFault(item.args));
       actual = dev.takeEvents();
     } else if (item.name === "dtr") {
       dev.setDtr(item.args === "1");
@@ -108,29 +158,45 @@ const corpus = Object.entries(files).map(([path, text]) => {
   return { name, cases: parseGolden(name, text) };
 });
 
+const EXPECTED_FILES = [
+  "boundary.txt",
+  "burst.txt",
+  "bus-sim.txt",
+  "errors.txt",
+  "events.txt",
+  "i2c.txt",
+  "io.txt",
+  "map-v3.txt",
+  "map.txt",
+  "pattern.txt",
+  "pfn-clk.txt",
+  "pfn-pwm.txt",
+  "pfn-servo.txt",
+  "pfn-shift.txt",
+  "pfn-sim.txt",
+  "reset.txt",
+  "safety.txt",
+  "seq.txt",
+  "spi.txt",
+  "stream.txt",
+  "sync.txt",
+  "timestamp.txt",
+  "uart.txt",
+  "version-info.txt",
+  "xfer-events.txt",
+];
+
 describe("golden corpus is available", () => {
   it("loads every transcript file", () => {
-    expect(corpus.map((f) => f.name).sort()).toEqual([
-      "boundary.txt",
-      "errors.txt",
-      "events.txt",
-      "io.txt",
-      "map.txt",
-      "pattern.txt",
-      "reset.txt",
-      "safety.txt",
-      "sync.txt",
-      "timestamp.txt",
-      "version-info.txt",
-    ]);
+    expect(corpus.map((f) => f.name).sort()).toEqual(EXPECTED_FILES);
   });
 });
 
 for (const file of corpus) {
   const eligible = file.cases.filter((c) => exclusionReason(c) === null);
-  // A corpus file might in principle be entirely made of unsupported
-  // directives (binary framing, fault injection); skip describing it rather
-  // than emit an empty suite.
+  // A corpus file might in principle be entirely made of cases the model
+  // lacks (function instance commands, codec vectors); skip describing it
+  // rather than emit an empty suite.
   if (eligible.length === 0) continue;
 
   describe(`mock device replays ${file.name}`, () => {
@@ -154,19 +220,24 @@ describe("replay coverage", () => {
   );
 
   // Floors, not exact counts: a new golden case must not break the test, but
-  // a filter that starts dropping cases must.
+  // a filter that starts dropping cases must. The files of function
+  // instance engines (pwm, servo, clk arithmetic, shift, spi, i2c, bus, uart,
+  // seq, burst) are not replayed: the model has no engines, only instances in
+  // a map.
   const FLOORS: Record<string, number> = {
-    "version-info.txt": 10,
-    "map.txt": 25,
-    "io.txt": 15,
-    "pattern.txt": 25,
-    "timestamp.txt": 25,
-    "events.txt": 21,
-    "errors.txt": 21,
-    "reset.txt": 10,
-    "sync.txt": 15,
-    // Only send_hex (binary framing), flash faults and the pio_stall fault
-    // are left out of the corpus: every other case replays.
+    "version-info.txt": 16,
+    "map.txt": 28,
+    "map-v3.txt": 20,
+    "pfn-sim.txt": 6,
+    "io.txt": 22,
+    "pattern.txt": 44,
+    "timestamp.txt": 33,
+    "sync.txt": 34,
+    "stream.txt": 18,
+    "reset.txt": 11,
+    "errors.txt": 20,
+    "events.txt": 8,
+    // Without send_hex (binary framing) and flash faults.
     "boundary.txt": 14,
     // 58 of 59: the one case that needs send_hex is excluded.
     "safety.txt": 58,
@@ -177,9 +248,9 @@ describe("replay coverage", () => {
     });
   }
 
-  it("replays at least 315 cases overall", () => {
+  it("replays at least 330 cases overall", () => {
     const replayed = [...counts.values()].reduce((sum, c) => sum + c.replayed, 0);
-    expect(replayed).toBeGreaterThanOrEqual(315);
+    expect(replayed).toBeGreaterThanOrEqual(330);
   });
 
   it("every excluded case has a stated reason", () => {

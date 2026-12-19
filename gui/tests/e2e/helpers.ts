@@ -36,11 +36,60 @@ export async function sendRaw(page: Page, command: string): Promise<void> {
   await input.press("Enter");
 }
 
-/** External sync bus edge on the connected mock device (see mock-device.ts). */
-export async function syncEdge(page: Page): Promise<void> {
-  await page.evaluate(() =>
-    (window as unknown as { __TCAPI_MOCK__: { syncEdge: () => void } })
-      .__TCAPI_MOCK__.syncEdge(),
+/**
+ * An external master starts (period in ticks) or stops (`null`) sending sync
+ * pulses on the bus of the connected mock device (see mock-device.ts).
+ */
+export async function syncTrain(page: Page, periodTick: number | null): Promise<void> {
+  await page.evaluate(
+    (p) =>
+      (window as unknown as { __TCAPI_MOCK__: { syncTrain: (p: number | null) => void } })
+        .__TCAPI_MOCK__.syncTrain(p),
+    periodTick,
+  );
+}
+
+/**
+ * Freeze the mock device's virtual clock (`true`) and move it by hand with
+ * `advanceMs`, or let it follow the wall clock again (`false`).
+ */
+export async function freezeClock(page: Page, frozen: boolean): Promise<void> {
+  await page.evaluate(
+    (f) =>
+      (window as unknown as { __TCAPI_MOCK__: { freezeClock: (f: boolean) => void } })
+        .__TCAPI_MOCK__.freezeClock(f),
+    frozen,
+  );
+}
+
+/** Move the frozen virtual clock of the mock device forward. */
+export async function advanceMs(page: Page, ms: number): Promise<void> {
+  await page.evaluate(
+    (n) =>
+      (window as unknown as { __TCAPI_MOCK__: { advanceMs: (n: number) => void } })
+        .__TCAPI_MOCK__.advanceMs(n),
+    ms,
+  );
+}
+
+/** The commands the mock device was sent so far (wire lines, oldest first). */
+export async function mockSent(page: Page): Promise<string[]> {
+  return page.evaluate(
+    () =>
+      (window as unknown as { __TCAPI_MOCK__: { sent: string[] } }).__TCAPI_MOCK__.sent.slice(),
+  );
+}
+
+/** Make the next `map check` / `map commit` fail once with an injected error. */
+export async function injectMapFault(
+  page: Page,
+  fault: "map_no_resource" | "map_bad_map" | "map_busy",
+): Promise<void> {
+  await page.evaluate(
+    (f) =>
+      (window as unknown as { __TCAPI_MOCK__: { injectMapFault: (f: string) => void } })
+        .__TCAPI_MOCK__.injectMapFault(f),
+    fault,
   );
 }
 
@@ -98,7 +147,7 @@ export async function setForceOverflow(page: Page, on: boolean): Promise<void> {
   );
 }
 
-/** Switch the right dock to a tab: Output / Pin Map / Pattern / Timestamp. */
+/** Switch the right dock to a tab: Output / Pin Map / Pattern / Timestamp / Sync / Functions. */
 export async function dockTab(page: Page, name: string): Promise<void> {
   await page.getByRole("button", { name, exact: true }).click();
 }

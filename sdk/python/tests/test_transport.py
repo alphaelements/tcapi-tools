@@ -11,6 +11,7 @@ import pytest
 
 import tcapi.transport as transport_module
 from tcapi.errors import (
+    BadMapError,
     BadParamError,
     DisconnectedError,
     InvalidArgumentError,
@@ -19,18 +20,26 @@ from tcapi.errors import (
     TimeoutError_,
     UnknownCmdError,
 )
+from tcapi.protocol import parse_push_event
 from tcapi.transport import Transport
-from tcapi.types import InputChangeEvent, PatternDoneEvent
+from tcapi.types import CorruptLoss, EventBlock, PatternDoneEvent, SeqGapLoss
 
 from .fake_port import FakePort
-from .golden import find_request, first_response
+from .golden import empty_ts_line, find_request, first_response, parse_file
 
 VERSION = first_response("version-info", "version")
 TS_GET_2 = find_request("timestamp", "ts get", "count=2").response  # header + 2 lines
-TS_GET_4 = find_request("timestamp", "ts get", "count=4").response
+TS_GET_5 = find_request("timestamp", "ts get", "count=5").response
 HELP = find_request("reset", "help", "count=").response
 TS_EMPTY = find_request("timestamp", "ts get", "count=0").response
-INPUT_EVENT = "! INPUT in=0x00000001 t=5"
+#: The first block of the first subscription of stream.txt (seq 0, one event).
+INPUT_EVENT = next(
+    e.wire
+    for case in parse_file("stream")
+    for e in case.events
+    if e.wire.startswith("! TS ")
+)
+INPUT_BLOCK = parse_push_event(INPUT_EVENT[2:])
 PATTERN_DONE = "! PATTERN_DONE loops=1"
 
 
@@ -134,18 +143,18 @@ class TestCountedRead:
         assert data == "count=2 overflow=0"
         assert lines == TS_GET_2[1:]
 
-    def test_four_events(self, setup):
+    def test_five_events(self, setup):
         transport, port = setup
-        port.on_command = lambda _: port.feed(*TS_GET_4)
+        port.on_command = lambda _: port.feed(*TS_GET_5)
         _, lines = transport.command_counted("ts get 10")
-        assert lines == TS_GET_4[1:]
-        assert len(lines) == 4
+        assert lines == TS_GET_5[1:]
+        assert len(lines) == 5
 
     def test_count_zero_reads_nothing_more(self, setup):
         transport, port = setup
         port.on_command = lambda _: port.feed(*TS_EMPTY)
         start = time.monotonic()
-        data, lines = transport.command_counted("ts get 85")
+        data, lines = transport.command_counted("ts get 63")
         assert data == "count=0 overflow=0"
         assert lines == []
         assert time.monotonic() - start < 0.4  # did not wait for lines
@@ -316,13 +325,13 @@ class TestResync:
         transport.timeout = 0.5
         assert transport.command("version") == "fw=0.1.3 proto=2"
         assert wait_for(lambda: len(events) == 2)
-        assert events == [InputChangeEvent(inputs=1, t_us=5), PatternDoneEvent(loops=1)]
+        assert events == [INPUT_BLOCK, PatternDoneEvent(loops=1)]
 
     def test_short_counted_response_desyncs_and_recovers(self, setup):
         transport, port = setup
         transport.timeout = 0.2
-        # header promises 4 lines, only 2 arrive
-        port.on_command = lambda _: port.feed(*TS_GET_4[:3])
+        # header promises 5 lines, only 2 arrive
+        port.on_command = lambda _: port.feed(*TS_GET_5[:3])
         with pytest.raises(TimeoutError_):
             transport.command_counted("ts get 10")
         assert transport.desynced
@@ -330,7 +339,7 @@ class TestResync:
         def respond(line):
             cmd, _, arg = line.partition(" ")
             if cmd == "ping":
-                port.feed(*TS_GET_4[3:], f"OK pong={arg}")  # the missing lines, late
+                port.feed(*TS_GET_5[3:], f"OK pong={arg}")  # the missing lines, late
             else:
                 port.feed(*VERSION)
 
@@ -544,7 +553,7 @@ class TestEvents:
         port.feed(INPUT_EVENT, PATTERN_DONE, "! PATTERN_TIMEOUT loops=0")
         assert wait_for(lambda: len(events) == 3)
         assert [type(e).__name__ for e in events] == [
-            "InputChangeEvent",
+            "EventBlock",
             "PatternDoneEvent",
             "PatternTimeoutEvent",
         ]
@@ -555,7 +564,7 @@ class TestEvents:
         transport.set_event_callback(events.append)
         port.on_command = lambda _: port.feed(INPUT_EVENT, "OK in=0x00000003")
         assert transport.command("read") == "in=0x00000003"
-        assert wait_for(lambda: events == [InputChangeEvent(inputs=1, t_us=5)])
+        assert wait_for(lambda: events == [INPUT_BLOCK])
 
     def test_event_inside_a_counted_response_is_routed_away(self, setup):
         transport, port = setup
@@ -584,13 +593,15 @@ class TestEvents:
         assert events == []  # never delivered, never a response
 
     def test_malformed_known_event_is_logged_and_discarded(self, setup, caplog):
-        # NEGATIVE: INPUT without t=
+        # NEGATIVE: PATTERN_DONE without loops=
         transport, port = setup
         events = []
         transport.set_event_callback(events.append)
         with caplog.at_level(logging.ERROR, logger="tcapi"):
-            port.feed("! INPUT in=0x1")
-            assert wait_for(lambda: any("INPUT" in r.message for r in caplog.records))
+            port.feed("! PATTERN_DONE")
+            assert wait_for(
+                lambda: any("PATTERN_DONE" in r.message for r in caplog.records)
+            )
         assert events == []
 
     def test_events_without_a_subscriber_are_discarded(self, setup):
@@ -617,3 +628,101 @@ class TestEvents:
             )
         port.on_command = lambda _: port.feed(*VERSION)
         assert transport.command("version") == "fw=0.1.3 proto=2"
+
+
+class TestStreamLoss:
+    """Losses the host finds while receiving ``! TS`` lines are delivered as
+    events, in order, ahead of what revealed them."""
+
+    def feed_and_collect(self, setup, *lines, expect):
+        transport, port = setup
+        events = []
+        transport.set_event_callback(events.append)
+        port.feed(*lines)
+        assert wait_for(lambda: len(events) >= expect)
+        return events
+
+    def test_an_undecodable_ts_line_is_delivered_as_a_loss(self, setup):
+        events = self.feed_and_collect(setup, "! TS !!!!", expect=1)
+        assert len(events) == 1 and isinstance(events[0], CorruptLoss)
+        assert "corrupt ! TS block" in events[0].reason
+
+    def test_a_ts_line_without_a_payload_is_a_loss_too(self, setup):
+        events = self.feed_and_collect(setup, "! TS", expect=1)
+        assert isinstance(events[0], CorruptLoss)
+
+    def test_a_gap_is_delivered_ahead_of_the_block_that_showed_it(self, setup):
+        # The first block of a subscription is seq 0 (INPUT_EVENT); seq 3
+        # next shows a hole of two blocks.
+        events = self.feed_and_collect(setup, INPUT_EVENT, empty_ts_line(3), expect=3)
+        assert events[0] == INPUT_BLOCK
+        assert isinstance(events[1], SeqGapLoss)
+        assert (events[1].expected, events[1].got, events[1].missing) == (1, 3, 2)
+        assert isinstance(events[2], EventBlock) and events[2].seq == 3
+
+    def test_a_version_2_block_is_dropped_without_a_loss_or_a_gap(self, setup):
+        # A block of version 3 (head 0x30) is valid traffic of a newer device
+        # this decoder does not read: it neither fails nor moves the numbering.
+        events = self.feed_and_collect(
+            setup, "! TS MAAAAAA=", INPUT_EVENT, empty_ts_line(1), expect=2
+        )
+        assert events[0] == INPUT_BLOCK
+        assert isinstance(events[1], EventBlock) and events[1].seq == 1
+
+    def test_a_repeated_block_is_delivered_without_a_loss(self, setup):
+        # Seq 0 twice: the repeat is a duplicate (no loss, nothing moves).
+        events = self.feed_and_collect(setup, INPUT_EVENT, INPUT_EVENT, expect=2)
+        assert events == [INPUT_BLOCK, INPUT_BLOCK]
+        assert setup[0]._monitor.expected == 1
+
+    def test_restart_stream_expects_seq_0_again(self, setup):
+        transport, port = setup
+        events = []
+        transport.set_event_callback(events.append)
+        port.feed(INPUT_EVENT)
+        assert wait_for(lambda: len(events) == 1)
+        transport.restart_stream()
+        port.feed(INPUT_EVENT)
+        assert wait_for(lambda: len(events) == 2)
+        assert all(isinstance(e, EventBlock) for e in events)
+
+    def test_a_corrupt_line_that_can_be_numbered_keeps_the_count_in_step(self, setup):
+        transport, port = setup
+        # seq 0 is readable (head + seq), the rest is cut: a loss, and the next
+        # block (seq 1) is then in step.
+        events = []
+        transport.set_event_callback(events.append)
+        port.feed("! TS EAAAAA==")
+        assert wait_for(lambda: len(events) == 1)
+        assert isinstance(events[0], CorruptLoss)
+        assert transport._monitor.expected == 1
+
+
+class TestErrorContinuation:
+    def test_error_header_with_a_count_reads_its_lines(self, setup):
+        transport, port = setup
+        port.on_command = lambda _: port.feed(
+            "ERR BAD_MAP count=2", "  pin=7 owner=fn.pwm0", "  pin=8 owner=dio"
+        )
+        with pytest.raises(BadMapError) as info:
+            transport.command("map commit")
+        assert [d.get("pin") for d in info.value.details] == ["7", "8"]
+        assert not transport.desynced
+        port.on_command = lambda _: port.feed(*VERSION)
+        assert transport.command("version") == "fw=0.1.3 proto=2"
+
+    def test_raw_exchange_returns_the_continuation_of_an_error(self, setup):
+        transport, port = setup
+        lines = ["ERR NO_RESOURCE count=1", "  fn=a resource=r need=1 have=0 reason=x"]
+        port.on_command = lambda _: port.feed(*lines)
+        assert transport.raw_exchange("map commit") == lines
+
+    def test_a_short_error_continuation_desyncs(self, setup):
+        transport, port = setup
+        transport.timeout = 0.2
+        port.on_command = lambda _: port.feed(
+            "ERR BAD_MAP count=2", "  pin=7 owner=dio"
+        )
+        with pytest.raises(TimeoutError_):
+            transport.command("map commit")
+        assert transport.desynced

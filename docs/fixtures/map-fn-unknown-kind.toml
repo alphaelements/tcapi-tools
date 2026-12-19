@@ -1,0 +1,7 @@
+# Only the kinds of `caps fn` are accepted; the name of the kind is reported.
+# expected_error: fn.x: unknown kind "x_unknown"
+# expected_line: 7
+version = 3
+
+[fn.x]
+kind = "x_unknown"

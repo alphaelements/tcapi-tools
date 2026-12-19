@@ -10,8 +10,9 @@ namespace Tcapi.Sdk.Tests;
 public class FeatureBitTests
 {
     private static Capabilities WithFeatures(uint features) =>
-        new(Dio: 25, Out: 2, In: 23, TsResNs: 40, TickNs: 200, PatternMax: 256, Ring: 256,
-            Features: features);
+        new(Dio: 25, Out: 2, In: 23, TickHz: 150_000_000, PatternTickHz: 5_000_000,
+            PatternMax: 256, Ring: 16384, SyncPeriodMin: 1000, SyncPeriodMax: 1_500_000_000,
+            Features: features, Evbuf: 16384, WarpMax: 1_500_000_000);
 
     [Fact]
     public void EveryBitHasItsConstant()
@@ -24,8 +25,9 @@ public class FeatureBitTests
         Assert.Equal(0x20U, (uint)Feature.RstInfo);
         Assert.Equal(0x40U, (uint)Feature.UsbSafe);
         Assert.Equal(0x80U, (uint)Feature.Pads);
-        Assert.Equal(0xffU, FeatureBits.Mask);
-        Assert.Equal(8, FeatureBits.All.Count);
+        Assert.Equal(0x100U, (uint)Feature.StartAt);
+        Assert.Equal(0x1ffU, FeatureBits.Mask);
+        Assert.Equal(9, FeatureBits.All.Count);
         Assert.Equal(FeatureBits.Mask, FeatureBits.All.Aggregate(0U, (m, f) => m | (uint)f));
     }
 
@@ -39,6 +41,7 @@ public class FeatureBitTests
         Assert.True(caps.HasSync);
         Assert.True(caps.HasReset);
         Assert.True(WithFeatures(0xff).Has(Feature.Pads));
+        Assert.False(WithFeatures(0xff).Has(Feature.StartAt));
         Assert.False(WithFeatures(0).Has(Feature.Sync));
     }
 
@@ -46,8 +49,8 @@ public class FeatureBitTests
     public void FeatureListIsInBitOrderAndIgnoresUndefinedBits()
     {
         Assert.Equal(
-            [Feature.Reset, Feature.Excl, Feature.Pads],
-            WithFeatures(0x8a).FeatureList());
+            [Feature.Reset, Feature.Excl, Feature.Pads, Feature.StartAt],
+            WithFeatures(0x18a).FeatureList());
         Assert.Empty(WithFeatures(0).FeatureList());
         Assert.Equal(FeatureBits.All, WithFeatures(0xffff_ffff).FeatureList());
     }

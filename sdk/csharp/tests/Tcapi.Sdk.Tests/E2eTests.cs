@@ -15,6 +15,27 @@ public class E2eTests
 
     private static void AssertScriptFollowed(GoldenFw fw) => Assert.Empty(fw.Mismatches);
 
+    /// <summary>Send the <c>map stage</c> / <c>map commit</c> requests the golden case
+    /// has next, with the exact lines of the transcript (<c>PinMap.ToDraft</c>
+    /// always states every pin, the firmware's own tests stage only the pins they
+    /// care about). Returns the response of the commit.</summary>
+    private static IReadOnlyList<string> GoldenMap(GoldenFw fw, Connection conn)
+    {
+        IReadOnlyList<string> response = [];
+        while (fw.NextRequest is { } step
+            && (step.Text.StartsWith("map stage", StringComparison.Ordinal)
+                || step.Text == "map commit"))
+        {
+            response = conn.Raw(step.Text);
+            if (step.Text == "map commit")
+            {
+                break;
+            }
+        }
+
+        return response;
+    }
+
     /// <summary>The pin map "B" the golden io transcripts use: GP0-GP3
     /// outputs (default level 0x5), GP4 and up inputs.</summary>
     private static readonly PinMap MapB = new(
@@ -106,20 +127,20 @@ public class E2eTests
     {
         var fw = Fw("version-info", "caps follows the direction mask");
         using var conn = fw.Connect();
-        conn.MapSet(PinMap.Default with
-        {
-            Direction = 0x3,
-            PullDown = 0x0C7F_FFFC,
-            Edge = 0x0C7F_FFFC,
-        });
+        GoldenMap(fw, conn);
         var caps = conn.Caps();
         // The feature mask is the one of the transcript's firmware revision: pin
-        // neither its value nor its history, only the defined bits (0..=7).
+        // neither its value nor its history, only the defined bits (0..=8).
         Assert.Equal(25, caps.Dio);
         Assert.Equal(2, caps.Out);
         Assert.Equal(23, caps.In);
-        Assert.Equal(0u, caps.Features & ~0xFFu);
-        Assert.True(caps.HasSync && caps.HasReset);
+        Assert.Equal(150_000_000U, caps.TickHz);
+        Assert.Equal(5_000_000U, caps.PatternTickHz);
+        Assert.Equal((256, 16384U), (caps.PatternMax, caps.Ring));
+        Assert.Equal((1000U, 1_500_000_000U), (caps.SyncPeriodMin, caps.SyncPeriodMax));
+        Assert.Equal((16384U, 1_500_000_000U), (caps.Evbuf, caps.WarpMax));
+        Assert.Equal(0u, caps.Features & ~FeatureBits.Mask);
+        Assert.True(caps.HasSync && caps.HasReset && caps.Has(Feature.StartAt));
         AssertScriptFollowed(fw);
     }
 
@@ -155,7 +176,7 @@ public class E2eTests
     {
         var fw = Fw("io", "write: only the masked pins change");
         using var conn = fw.Connect();
-        conn.MapSet(MapB);
+        GoldenMap(fw, conn);
         conn.Write(0x2, 0x3);
         Assert.Equal(new IoState(0, 0x06), conn.State());
         AssertScriptFollowed(fw);
@@ -166,7 +187,7 @@ public class E2eTests
     {
         var fw = Fw("io", "write: mask covers a pin that is not an output");
         using var conn = fw.Connect();
-        conn.MapSet(MapB);
+        GoldenMap(fw, conn);
         TestHelpers.AssertSdkThrows(ErrorCode.BadParam, () => conn.Write(0x10, 0x10));
         TestHelpers.AssertSdkThrows(ErrorCode.BadParam, () => conn.Write(0xF, 0x1F));
         Assert.Equal(new IoState(0, 0x05), conn.State()); // nothing changed
@@ -189,7 +210,7 @@ public class E2eTests
     {
         var fw = Fw("io", "read: ipol inverts the input pins");
         using var conn = fw.Connect();
-        conn.MapSet(new PinMap(0, 0x0F, 0xF0, 0x0C7F_FF00, 0x05, 0x08, 0x100, 0x0C7F_FFF0));
+        GoldenMap(fw, conn);
         Assert.Equal(0x1F0U, conn.Read());
         Assert.Equal(0x100U, conn.Read());
         AssertScriptFollowed(fw);
@@ -200,24 +221,90 @@ public class E2eTests
     {
         var fw = Fw("io", "read: no input pins configured");
         using var conn = fw.Connect();
-        conn.MapSet(PinMap.Default with { Direction = Pins.ValidDioMask, PullDown = 0, Edge = 0 });
+        GoldenMap(fw, conn);
         TestHelpers.AssertSdkThrows(ErrorCode.NoResource, () => conn.Read());
         AssertScriptFollowed(fw);
     }
 
     [Fact]
-    public void MapRoundTripsAndAnInvalidMapIsNeverSent()
+    public void MapGetReturnsThePinsAndTheFunctionInstanceCount()
     {
-        var fw = Fw("map", "map set: full map, then get echoes it");
+        var fw = Fw("map", "map stage+commit: full map, then get echoes it");
         using var conn = fw.Connect();
-        conn.MapSet(PinMapTests.DocMap);
-        Assert.Equal(PinMapTests.DocMap, conn.MapGet());
+        GoldenMap(fw, conn);
+        var view = conn.MapGet();
+        Assert.Equal(PinMapTests.DocMap, view.Pins);
+        Assert.Equal(0, view.FnCount);
         AssertScriptFollowed(fw);
+    }
 
-        var sent = fw.Port.Written.Count;
+    [Fact]
+    public void AMapDraftStagesEveryPinAndCommitsAndAnInvalidMapIsNeverSent()
+    {
+        var port = new FakePort();
+        port.OnCommand = line => port.Feed(
+            line == "version"
+                ? GoldenCorpus.FirstResponse("version").ToArray()
+                : line == "map commit" ? ["OK count=0"] : ["OK"]);
+        using var conn = Connection.FromPort(port);
+        conn.MapStage(PinMapTests.DocMap.ToDraft());
+        conn.MapCommit();
+        var stage = PinMapTests.DocMap.ToStageCommands();
+        Assert.Equal(["version", .. stage, "map commit"], port.Written);
+        Assert.DoesNotContain(port.Written, l => l.StartsWith("map set", StringComparison.Ordinal));
+        Assert.Equal($"map stage count={stage.Count - 1}", stage[0]);
+
+        var sent = port.Written.Count;
         TestHelpers.AssertSdkThrows(
-            ErrorCode.InvalidArgument, () => conn.MapSet(PinMapTests.DocMap with { Flags = 1 }));
-        Assert.Equal(sent, fw.Port.Written.Count);
+            ErrorCode.InvalidArgument, () => (PinMapTests.DocMap with { Flags = 1 }).ToDraft());
+        Assert.Equal(sent, port.Written.Count);
+        Assert.Null(typeof(Connection).GetMethod("MapSet"));
+    }
+
+    [Fact]
+    public void ACommitRejectedWithAPinListIsTypedKeepsItsLinesAndTheConnectionStaysUsable()
+    {
+        var port = new FakePort();
+        port.OnCommand = line =>
+        {
+            if (line == "version")
+            {
+                port.Feed(GoldenCorpus.FirstResponse("version").ToArray());
+            }
+            else if (line == "map commit")
+            {
+                port.Feed("ERR BAD_MAP count=1", "  pin=7 owner=fn.pwm0");
+            }
+            else if (line.StartsWith("ping ", StringComparison.Ordinal))
+            {
+                port.Feed("OK pong=" + line["ping ".Length..]);
+            }
+            else
+            {
+                port.Feed("OK");
+            }
+        };
+        using var conn = Connection.FromPort(port);
+        var ex = Assert.IsType<BadMapException>(
+            Assert.ThrowsAny<SdkException>(() =>
+            {
+                conn.MapStage(PinMap.Default.ToDraft());
+                conn.MapCommit();
+            }));
+        Assert.Null(ex.Word);
+        Assert.Equal("fn.pwm0", Assert.Single(ex.Details).Get("owner"));
+
+        // The continuation line was consumed: the next command is answered in step.
+        Assert.Equal(1U, conn.Ping(1));
+    }
+
+    [Fact]
+    public void ADeviceThatRejectsTheDraftIsATypedErrorWithItsWord()
+    {
+        var fw = Fw("map", "map stage+commit rejected: the first item must be version=3");
+        using var conn = fw.Connect();
+        Assert.Equal(["ERR BAD_MAP version"], GoldenMap(fw, conn));
+        AssertScriptFollowed(fw);
     }
 
     // --- pattern ---
@@ -227,12 +314,7 @@ public class E2eTests
     {
         var fw = Fw("pattern", "pattern add: totals accumulate over calls");
         using var conn = fw.Connect();
-        conn.MapSet(PinMap.Default with
-        {
-            Direction = 0x3,
-            PullDown = 0x0C7F_FFFC,
-            Edge = 0x0C7F_FFFC,
-        });
+        GoldenMap(fw, conn);
         Assert.Equal(2, conn.PatternAdd([new(1, 5), new(0, 10)]));
         Assert.Equal(3, conn.PatternAdd([new(2, 1)]));
         Assert.Equal(6, conn.PatternAdd([new(3, 7), new(0, 7), new(1, 7)]));
@@ -296,46 +378,57 @@ public class E2eTests
     // --- timestamps ---
 
     [Fact]
-    public void TimestampsUnderSyncCarryRawCountsAndPhases()
+    public void TsGetReturnsTicksAndTheTimeKindAndTheStatusKeepsThePeak()
     {
-        var fw = Fw("timestamp", "ts under sync");
+        var fw = Fw("timestamp", "ts rising: only logical rising edges are recorded");
         using var conn = fw.Connect();
-        conn.SyncMaster();
-        conn.SyncStart();
-        conn.TsArm(0x1, EdgeMode.Both);
-        conn.SyncStop();
+        conn.TsArm(0x1, EdgeMode.Rising);
+        var status = conn.TsStatus();
+        Assert.Equal((2U, 2U), (status.Pending, status.Maxused));
         var result = conn.TsGet(10);
-
         Assert.False(result.Overflow);
         Assert.Equal(
             [
-                new TimestampEvent(1, 2, 12, true),
-                new TimestampEvent(0, 3, 24, true),
-                new TimestampEvent(1, 4, 0, true),
-                new TimestampEvent(0, 107, 0, false),
+                new TimestampEvent(1, 150_000, TimeKind.Local),
+                new TimestampEvent(1, 225_000, TimeKind.Local),
             ],
             result.Events);
-
-        // The caller supplies the resolution from caps; there is no constant.
-        Assert.Equal([2480L, 3960L, 4000L, 107_000L], result.Events.Select(e => e.Ns(40)));
+        var after = conn.TsStatus();
+        Assert.Equal((0U, 2U), (after.Pending, after.Maxused)); // the peak stays
         AssertScriptFollowed(fw);
     }
 
     [Fact]
-    public void TsGetReportsTheOverflowFlagOnce()
+    public void TsGetReportsTheOverflowFlagOnceAndTheOldestEventsFirst()
     {
-        var fw = Fw("timestamp", "ts ring overflow");
+        var fw = Fw("timestamp", "ts ring overflow: newest events are dropped");
         using var conn = fw.Connect();
         conn.TsArm(0x1, EdgeMode.Both);
-        Assert.Equal(new TsStatus(true, 256, true), conn.TsStatus());
+        Assert.Equal(new TsStatus(true, 16384, true, 16384), conn.TsStatus());
         var first = conn.TsGet(5);
         Assert.True(first.Overflow);
-        Assert.Equal(new uint[] { 20, 30, 40, 50, 60 }, first.Events.Select(e => e.RawCount));
+        Assert.Equal(
+            new ulong[] { 1500, 3000, 4500, 6000, 7500 }, first.Events.Select(e => e.Ticks));
         // The overflow flag is reported once and then cleared.
-        Assert.Equal(new TsStatus(true, 251, false), conn.TsStatus());
+        var status = conn.TsStatus();
+        Assert.Equal((16379U, false), (status.Pending, status.Overflow));
         var second = conn.TsGet(2);
         Assert.False(second.Overflow);
-        Assert.Equal(new uint[] { 70, 80 }, second.Events.Select(e => e.RawCount));
+        Assert.Equal(new ulong[] { 9000, 10500 }, second.Events.Select(e => e.Ticks));
+        AssertScriptFollowed(fw);
+    }
+
+    [Theory]
+    [InlineData("events carry global time, k=1, once the servo is locked", TimeKind.Global, 9_000_000UL)]
+    [InlineData("events carry the local time, k=0, before the servo locks", TimeKind.Local, 150_000UL)]
+    public void EventsCarryTheTimeKindOfTheServo(string title, TimeKind kind, ulong ticks)
+    {
+        var fw = Fw("sync", title);
+        using var conn = fw.Connect();
+        conn.SyncArm();
+        conn.TsArm(0x1, EdgeMode.Rising);
+        var ev = Assert.Single(conn.TsGet(10).Events);
+        Assert.Equal((ticks, kind), (ev.Ticks, ev.Kind));
         AssertScriptFollowed(fw);
     }
 
@@ -345,72 +438,206 @@ public class E2eTests
         var fw = Fw("timestamp", "ts get: not armed");
         using var conn = fw.Connect();
         TestHelpers.AssertSdkThrows(ErrorCode.NotArmed, () => conn.TsGet(1));
+        conn.TsArm(0x1, EdgeMode.Both);
+        conn.TsDisarm();
+        TestHelpers.AssertSdkThrows(ErrorCode.NotArmed, () => conn.TsGet(1));
         AssertScriptFollowed(fw);
     }
 
     [Theory]
     [InlineData(0)]
+    [InlineData(64)]
+    [InlineData(85)]
     [InlineData(86)]
-    public void TsGetOutsideOneTo85IsRefusedBeforeSending(ushort max)
+    public void TsGetOutsideOneTo63IsRefusedBeforeSending(ushort max)
     {
-        var fw = Fw("timestamp", "ts get: max outside 1-85 is refused");
+        var fw = Fw("timestamp", "ts get: max outside 1-63 is refused");
         using var conn = fw.Connect();
         TestHelpers.AssertSdkThrows(ErrorCode.InvalidArgument, () => conn.TsGet(max));
         Assert.Single(fw.Port.Written);
     }
 
     [Fact]
-    public void ReconcilePipelineFromTsGetUsesTheResolutionFromCaps()
+    public void TsGet63IsSent()
     {
-        // Two events of one physical instant, a count apart (straddle):
-        // naive values differ by 1000 ns, reconcile makes them agree.
-        var events = new[]
-        {
-            new TimestampEvent(0x1, 1001, 2, true),
-            new TimestampEvent(0x3, 1000, 2, true),
-        };
-        var caps = new Capabilities(25, 0, 25, TsResNs: 40, 200, 256, 256, 3);
-        var groups = Reconciler.GroupEvents(
-            events.Select((ev, i) => new SourceEvent(
-                "local", Pins.PinLabel((byte)i), ev.Inputs, ev.RawCount, ev.RawPhase,
-                ev.SyncActive)).ToList(),
-            caps.TsResNs);
-        Assert.Single(groups);
-        Assert.True(groups[0].Reconciled);
-        Assert.Equal(groups[0].ReconciledNs[0], groups[0].ReconciledNs[1]);
+        var port = new FakePort();
+        port.OnCommand = line => port.Feed(
+            line == "version"
+                ? GoldenCorpus.FirstResponse("version").ToArray()
+                : ["OK count=0 overflow=0"]);
+        using var conn = Connection.FromPort(port);
+        Assert.Equal(new TimestampResult([], false), conn.TsGet(63) with { Events = [] });
+        Assert.Equal(["version", "ts get 63"], port.Written);
+    }
+
+    [Theory]
+    [InlineData((ushort)10, "OK count=11 overflow=0")]
+    [InlineData((ushort)5, "OK count=500 overflow=0")]
+    [InlineData((ushort)63, "OK count=64 overflow=0")]
+    [InlineData((ushort)10, "OK count=+3 overflow=0")]
+    [InlineData((ushort)10, "OK count=3x overflow=0")]
+    [Trait("Category", "Negative")]
+    public void ATsGetHeaderAboveTheRequestedMaximumOrNotDigitsOnlyIsAParseError(
+        ushort max, string header)
+    {
+        var port = new FakePort();
+        port.OnCommand = line => port.Feed(
+            line == "version" ? GoldenCorpus.FirstResponse("version").ToArray() : [header]);
+        using var conn = Connection.FromPort(port);
+        conn.CommandTimeout = TimeSpan.FromMilliseconds(200);
+        TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => conn.TsGet(max));
     }
 
     // --- sync ---
 
     [Fact]
-    public void SyncCountIsASingleLineAndFollowsTheClock()
+    public void SyncMasterCycleAndStatus()
     {
-        var fw = Fw("sync", "sync master -> start -> count -> stop");
+        var fw = Fw(
+            "sync", "sync master -> start -> the master hears its own pulses and locks on them");
         using var conn = fw.Connect();
-        conn.SyncMaster();
+        conn.SyncMaster(150_000);
         conn.SyncStart();
-        Assert.Equal(0UL, conn.SyncCount());
-        Assert.Equal(1000UL, conn.SyncCount());
-        Assert.Equal(1000UL, conn.SyncCount());
-        Assert.Equal(1001UL, conn.SyncCount());
-        conn.SyncStop();
-        TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncCount());
+        var status = conn.SyncStatus();
+        Assert.Equal((SyncServo.Acquiring, 150_000U, 0U), (status.State, status.PeriodTick, status.SeenTick));
+        Assert.Equal(new SyncStart(SyncStartState.Idle), status.Start);
+        Assert.Equal(150_000U, conn.SyncStatus().SeenTick);
+        var locked = conn.SyncStatus();
+        Assert.Equal(
+            (SyncServo.Locked, (byte)1, 0, 0.0),
+            (locked.State, locked.Generation, locked.ResidualTick, locked.FreqPpm));
         AssertScriptFollowed(fw);
     }
 
     [Fact]
-    public void SyncArmTwiceIsASyncStateError()
+    public void SyncArmThenDisarmKeepsTheGeneration()
     {
-        var fw = Fw("sync", "sync arm: slave-armed state");
+        var fw = Fw("sync", "sync disarm leaves the acquiring state");
+        using var conn = fw.Connect();
+        conn.SyncArm();
+        conn.SyncDisarm();
+        var status = conn.SyncStatus();
+        Assert.Equal((SyncServo.Unsynced, (byte)1), (status.State, status.Generation));
+        conn.SyncMaster(150_000);
+        AssertScriptFollowed(fw);
+    }
+
+    [Fact]
+    public void ASlaveRefusesEveryOtherTransitionWithSyncState()
+    {
+        var fw = Fw("sync", "sync arm: acquiring state, every other transition is refused");
         using var conn = fw.Connect();
         conn.SyncArm();
         TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncArm());
-        TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncMaster());
+        TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncMaster(150_000));
         TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncStart());
         TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncStop());
-        TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncCount());
+        TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncStartAt(1));
+        TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncSetPeriod(15_000));
+        Assert.Equal(SyncServo.Acquiring, conn.SyncStatus().State);
         AssertScriptFollowed(fw);
     }
+
+    [Fact]
+    public void SyncPeriodReadsAndSets()
+    {
+        var fw = Fw("sync", "sync period: reads the period, sets it while unsynced");
+        using var conn = fw.Connect();
+        Assert.Equal(150_000U, conn.SyncPeriod());
+        Assert.Equal(15_000U, conn.SyncSetPeriod(15_000));
+        Assert.Equal(15_000U, conn.SyncPeriod());
+        foreach (var bad in new long[] { 999, 1_500_000_001, 0, 4_294_967_295 })
+        {
+            TestHelpers.AssertSdkThrows(ErrorCode.BadParam, () => conn.SyncSetPeriod(bad));
+        }
+
+        Assert.Equal(1000U, conn.SyncSetPeriod(1000));
+        Assert.Equal(1_500_000_000U, conn.SyncSetPeriod(1_500_000_000));
+        conn.SyncArm();
+        TestHelpers.AssertSdkThrows(ErrorCode.BadParam, () => conn.SyncSetPeriod(999));
+        TestHelpers.AssertSdkThrows(ErrorCode.SyncState, () => conn.SyncSetPeriod(15_000));
+        Assert.Equal(1_500_000_000U, conn.SyncPeriod());
+        AssertScriptFollowed(fw);
+    }
+
+    [Fact]
+    public void TheSyncCommandsSendTheDocumentedText()
+    {
+        var port = new FakePort();
+        port.OnCommand = line => port.Feed(
+            line == "version"
+                ? GoldenCorpus.FirstResponse("version").ToArray()
+                : line.StartsWith("sync period", StringComparison.Ordinal)
+                    ? ["OK period_tick=15000"]
+                    : ["OK"]);
+        using var conn = Connection.FromPort(port);
+        conn.SyncMaster();
+        conn.SyncMaster(15_000);
+        conn.SyncStartAt(900);
+        conn.SyncStartAt(900, PatternMode.Loop, 3);
+        conn.SyncStartAt(ulong.MaxValue, PatternMode.Once, 7); // the repeat is not sent
+        conn.SyncPeriod();
+        conn.SyncSetPeriod(15_000);
+        Assert.Equal(
+            [
+                "version", "sync master", "sync master 15000", "sync start_at 900",
+                "sync start_at 900 loop 3", "sync start_at 18446744073709551615", "sync period",
+                "sync period 15000",
+            ],
+            port.Written);
+    }
+
+    [Fact]
+    public void SyncStartAtInThePastIsTypedAndBadArgumentsAreRefusedLocally()
+    {
+        var fw = Fw("sync", "sync start_at: a time that has passed, or is closer than 1 ms");
+        using var conn = fw.Connect();
+        conn.SyncMaster(150_000);
+        conn.SyncStart();
+        foreach (var past in new ulong[] { 1, 7_500_000, 7_649_999 })
+        {
+            TestHelpers.AssertSdkThrows(ErrorCode.SyncStartPast, () => conn.SyncStartAt(past));
+        }
+
+        AssertScriptFollowed(fw);
+        var sent = fw.Port.Written.Count;
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.InvalidArgument, () => conn.SyncStartAt(1, PatternMode.Loop, 0));
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.InvalidArgument, () => conn.SyncStartAt(1, PatternMode.Loop, 65536));
+        TestHelpers.AssertSdkThrows(ErrorCode.InvalidArgument, () => conn.SyncMaster(-1));
+        TestHelpers.AssertSdkThrows(ErrorCode.InvalidArgument, () => conn.SyncMaster(1L << 32));
+        TestHelpers.AssertSdkThrows(ErrorCode.InvalidArgument, () => conn.SyncSetPeriod(1L << 32));
+        Assert.Equal(sent, fw.Port.Written.Count);
+    }
+
+    [Fact]
+    public void ADroppedStartNamesItsReason()
+    {
+        var fw = Fw(
+            "sync", "sync status: a start whose pattern could not start at the arming is dropped");
+        using var conn = fw.Connect();
+        var statuses = new List<SyncStatus>();
+        while (fw.NextRequest is { } step)
+        {
+            if (step.Text == "sync status")
+            {
+                statuses.Add(conn.SyncStatus());
+            }
+            else
+            {
+                conn.Raw(step.Text);
+            }
+        }
+
+        Assert.Equal(SyncStartState.Dropped, statuses[^1].Start.State);
+        Assert.NotNull(statuses[^1].Start.Reason);
+        AssertScriptFollowed(fw);
+    }
+
+    [Fact]
+    public void SyncCountIsGone() =>
+        Assert.Null(typeof(Connection).GetMethod("SyncCount"));
 
     // --- reset ---
 
@@ -538,12 +765,7 @@ public class E2eTests
         using var conn = fw.Connect();
         var a = new Collector();
         var b = new Collector();
-        conn.MapSet(PinMap.Default with
-        {
-            Direction = 0x3,
-            PullDown = 0x0C7F_FFFC,
-            Edge = 0x0C7F_FFFC,
-        });
+        GoldenMap(fw, conn);
         // Not disposed: the transcript ends without `subscribe off`.
         conn.Events.Subscribe(a);
         conn.Events.Subscribe(b);
@@ -558,18 +780,91 @@ public class E2eTests
     }
 
     [Fact]
-    public void InputEventsStopAfterTheLastSubscriberLeaves()
+    public void TheStreamDeliversDecodedBlocksAndTheEndBlockEndsIt()
     {
-        var fw = Fw("events", "INPUT: events are not sent before subscribe on");
+        var fw = Fw("stream", "stream_a_new_subscription_starts_at_seq_0");
         using var conn = fw.Connect();
         var events = new Collector();
-        var subscription = conn.Events.Subscribe(events);
-        fw.PumpEvents(); // the transcript has an event after `subscribe on`
+        var first = conn.Events.Subscribe(events);
+        fw.PumpEvents(); // the transcript has a block after `subscribe on`
         events.WaitForCount(1);
-        Assert.Equal([new InputChangeEvent(0, 2)], events.Snapshot());
-        subscription.Dispose();
+        var block = Assert.IsType<EventBlock>(events.Snapshot()[0]);
+        Assert.Equal((0, false, TimeKind.Local), ((int)block.Seq, block.End, block.Kind));
+        first.Dispose(); // `subscribe off`: the END block comes ahead of the OK, after the observer left
+
+        // A new subscription numbers its blocks from 0 again: no loss.
+        var again = new Collector();
+        conn.Events.Subscribe(again);
+        fw.PumpEvents();
+        again.WaitForCount(1);
+        Assert.Equal(0, Assert.IsType<EventBlock>(again.Snapshot()[0]).Seq);
         AssertScriptFollowed(fw);
-        Assert.True(fw.Finished);
+    }
+
+    [Fact]
+    public void AGapIsALossAheadOfTheBlockAndAnUnconfirmedSubscribeOnLeavesTheNumberingOpen()
+    {
+        var port = new FakePort();
+        var answerOn = false;
+        port.OnCommand = line =>
+        {
+            if (line == "version")
+            {
+                port.Feed(GoldenCorpus.FirstResponse("version").ToArray());
+            }
+            else if (line == "subscribe on" && answerOn)
+            {
+                port.Feed("OK");
+            }
+            else if (line.StartsWith("ping ", StringComparison.Ordinal))
+            {
+                port.Feed("OK pong=" + line["ping ".Length..]);
+            }
+
+            // The first `subscribe on` is not answered.
+        };
+        using var conn = Connection.FromPort(port);
+        conn.CommandTimeout = TimeSpan.FromMilliseconds(100);
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.Timeout, () => conn.Events.Subscribe(new Collector()));
+
+        answerOn = true;
+        var events = new Collector();
+        conn.Events.Subscribe(events);
+        port.Feed(TransportTests.EmptyBlockLine(40), TransportTests.EmptyBlockLine(43));
+        events.WaitForCount(3);
+        var seen = events.Snapshot();
+        Assert.IsType<EventBlock>(seen[0]); // seq 40 taken as it came: no loss for a device that kept its numbering
+        Assert.Equal(new SeqGapLoss(41, 43, 2), seen[1]);
+        Assert.IsType<EventBlock>(seen[2]);
+    }
+
+    [Fact]
+    public void ACommandIsAnsweredWhileTheStreamDelivers()
+    {
+        var port = new FakePort();
+        port.OnCommand = line =>
+        {
+            if (line == "version")
+            {
+                port.Feed(GoldenCorpus.FirstResponse("version").ToArray());
+            }
+            else if (line == "ts status")
+            {
+                // A block arrives between the request and its response.
+                port.Feed(TransportTests.StreamBlockLine(), "OK armed=0 pending=0 overflow=0 maxused=0");
+            }
+            else
+            {
+                port.Feed("OK");
+            }
+        };
+        using var conn = Connection.FromPort(port);
+        var events = new Collector();
+        conn.Events.Subscribe(events);
+        Assert.Equal(new TsStatus(false, 0, false, 0), conn.TsStatus());
+        events.WaitForCount(1);
+        Assert.IsType<EventBlock>(events.Snapshot()[0]);
     }
 
     [Fact]
@@ -577,7 +872,7 @@ public class E2eTests
     {
         var fw = Fw("timestamp", "subscribe on: no input pins configured");
         using var conn = fw.Connect();
-        conn.MapSet(PinMap.Default with { Direction = Pins.ValidDioMask, PullDown = 0, Edge = 0 });
+        GoldenMap(fw, conn);
         var events = new Collector();
         TestHelpers.AssertSdkThrows(ErrorCode.NoResource, () => conn.Events.Subscribe(events));
         AssertScriptFollowed(fw);
@@ -627,7 +922,7 @@ public class E2eTests
             }
             else if (line == "caps")
             {
-                fw.Port.Feed("OK dio=25 out=oops");
+                fw.Port.Feed("OK dio=25 out=oops tick_hz=150000000");
             }
             else
             {
@@ -637,6 +932,28 @@ public class E2eTests
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => conn.Caps());
         Assert.Equal(new VersionInfo(0, 1, 3, 2), conn.Version());
         Assert.StartsWith("ping ", fw.Port.Written[^2], StringComparison.Ordinal);
+    }
+
+    // HOST-013: an old wire device still says proto=2, so it opens; the first
+    // command that shows the difference fails with the dedicated error.
+    [Fact]
+    [Trait("Category", "Negative")]
+    public void AnOldWireDeviceOpensAndCapsAndMapGetFailWithTheOldWireError()
+    {
+        var port = new FakePort();
+        port.OnCommand = line => port.Feed(line switch
+        {
+            "version" => "OK fw=0.1.3 proto=2",
+            "caps" => "OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003",
+            "map get" => "OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0",
+            _ => "ERR UNKNOWN_CMD",
+        });
+        using var conn = Connection.FromPort(port);
+        var caps = TestHelpers.AssertSdkThrows(ErrorCode.OldWire, () => conn.Caps());
+        Assert.Contains("old wire firmware", caps.Message);
+        Assert.Contains("tick_hz", caps.Message);
+        var map = TestHelpers.AssertSdkThrows(ErrorCode.OldWire, () => conn.MapGet());
+        Assert.Contains("v=2", map.Message);
     }
 
     [Fact]

@@ -1,0 +1,8 @@
+# autostart must be a boolean.
+# expected_error: fn.p0: autostart must be a boolean
+# expected_line: 8
+version = 3
+
+[fn.p0]
+kind = "pwm"
+autostart = "yes"

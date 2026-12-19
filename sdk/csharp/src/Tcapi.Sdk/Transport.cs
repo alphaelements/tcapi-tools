@@ -82,11 +82,16 @@ internal sealed class SerialDuplexPort : IDuplexPort
 /// A background reader thread owns the read half of the port. It splits the
 /// byte stream into lines and routes them: push lines (<c>! ...</c>) go to
 /// the event callback, everything else goes to the response queue, so a push
-/// event arriving mid-command never corrupts response parsing.
+/// event arriving mid-command never corrupts response parsing. <c>! TS</c>
+/// blocks are decoded here and followed by a <see cref="StreamMonitor"/>: a gap
+/// in the block numbers or an undecodable block is delivered as a
+/// <see cref="StreamLoss"/> event, in order, ahead of the block that revealed
+/// it.
 ///
 /// One command produces exactly one response: a single <c>OK</c>/<c>ERR</c>
 /// line (<see cref="Command"/>) or a header with <c>count=N</c> followed by
-/// exactly N lines (<see cref="CommandCounted"/>, <see cref="Raw"/>). There is
+/// exactly N lines (<see cref="CommandCounted"/>, <see cref="Raw"/>; an
+/// <c>ERR NAME count=N</c> is followed by N lines too). There is
 /// no draining of "extra" lines. A timeout, an unparseable line or a short
 /// counted response leaves the connection out of step ("desync"); the next
 /// operation first resynchronises with <c>ping &lt;random u32&gt;</c> and
@@ -96,6 +101,9 @@ public sealed class Transport : IDisposable
 {
     /// <summary>Conventional baud rate. Irrelevant for USB CDC but required by the API.</summary>
     public const int BaudRate = 115_200;
+
+    /// <summary>Most continuation lines any counted response may announce.</summary>
+    internal const int MaxCountedLines = 1024;
 
     /// <summary>Default time to wait for a command response.</summary>
     public static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(2);
@@ -112,6 +120,8 @@ public sealed class Transport : IDisposable
     private readonly object _eventLock = new();
     private readonly ManualResetEventSlim _disconnected = new(false);
     private readonly Thread _reader;
+    private readonly StreamMonitor _monitor = new();
+    private readonly object _monitorLock = new();
     private Action<PushEvent>? _eventCallback;
     private volatile bool _shutdown;
     private bool _closed;
@@ -186,11 +196,23 @@ public sealed class Transport : IDisposable
     }
 
     /// <summary>Send a command expecting a single OK/ERR response line and
-    /// return the OK data.</summary>
+    /// return the OK data. A device <c>ERR</c> becomes a typed
+    /// <see cref="SdkException"/> (with the continuation lines of a
+    /// <c>count=N</c> form attached); a counted <c>OK</c> response is a parse
+    /// error.</summary>
     public string Command(string cmd, CancellationToken cancellationToken = default) =>
         Exchange(
             cmd,
-            () => Protocol.ParseResponse(RecvResponse(cancellationToken)).OkData(),
+            () =>
+            {
+                var (header, response, lines) = ReadResponse(cmd, MaxCountedLines, cancellationToken);
+                var data = OkDataOf(response, lines);
+                return lines.Count == 0
+                    && (CountIsNotLines(cmd) || Protocol.TryParseCountField(data) is null)
+                    ? data
+                    : throw new SdkException(
+                        ErrorCode.Parse, $"unexpected counted response to `{cmd}`: {header}");
+            },
             cancellationToken);
 
     /// <summary>Send a command whose response is <c>OK count=N</c> followed
@@ -198,30 +220,56 @@ public sealed class Transport : IDisposable
     /// data and the N lines, which keep their two leading spaces.</summary>
     public (string Data, IReadOnlyList<string> Lines) CommandCounted(
         string cmd, CancellationToken cancellationToken = default) =>
+        CommandCounted(cmd, MaxCountedLines, cancellationToken);
+
+    /// <summary>Like <see cref="CommandCounted(string, CancellationToken)"/> with a
+    /// tighter bound: a header announcing more than <paramref name="maxCount"/>
+    /// lines is a protocol violation (<c>ts get &lt;max&gt;</c> answers at most
+    /// <c>max</c> events), refused before any line is waited for; the stream is
+    /// then out of step and resynchronises before the next command.</summary>
+    public (string Data, IReadOnlyList<string> Lines) CommandCounted(
+        string cmd, int maxCount, CancellationToken cancellationToken = default) =>
         Exchange(cmd, () =>
         {
-            var data = Protocol.ParseResponse(RecvResponse(cancellationToken)).OkData();
-            return (data, ReadCountedLines(Protocol.ParseCountField(data), cancellationToken));
+            var limit = Math.Min(maxCount, MaxCountedLines);
+            var (_, response, lines) = ReadResponse(cmd, limit, cancellationToken);
+            var data = OkDataOf(response, lines);
+            _ = Protocol.ParseCountField(data);
+            return (data, (IReadOnlyList<string>)lines);
         }, cancellationToken);
 
     /// <summary>Send an arbitrary command and return <b>all</b> lines of the
     /// response under the same rules as every other command: one line
     /// (<c>OK ...</c> / <c>ERR ...</c>), or for a counted response the header
-    /// and its N lines. The lines are returned as received, without CR/LF.</summary>
+    /// and its N lines (an <c>ERR NAME count=N</c> too). The lines are returned
+    /// as received, without CR/LF.</summary>
     public IReadOnlyList<string> Raw(string cmd, CancellationToken cancellationToken = default) =>
         Exchange(cmd, () =>
         {
-            var header = RecvResponse(cancellationToken);
-            var response = Protocol.ParseResponse(header);
-            var lines = new List<string> { header };
-            if (response.Kind == ResponseKind.Ok
-                && Protocol.TryParseCountField(response.Data) is { } count)
-            {
-                lines.AddRange(ReadCountedLines(count, cancellationToken));
-            }
-
-            return lines;
+            var (header, _, lines) = ReadResponse(cmd, MaxCountedLines, cancellationToken);
+            return (IReadOnlyList<string>)[header, .. lines];
         }, cancellationToken);
+
+    /// <summary>The device starts a new subscription (<c>subscribe on</c> is about
+    /// to be sent): its blocks are numbered from 0 again.</summary>
+    internal void RestartStream()
+    {
+        lock (_monitorLock)
+        {
+            _monitor.Restart();
+        }
+    }
+
+    /// <summary>The device's subscription state is unknown (a <c>subscribe on</c>
+    /// / <c>off</c> went unconfirmed): the next block is accepted whatever its
+    /// number.</summary>
+    internal void ResyncStream()
+    {
+        lock (_monitorLock)
+        {
+            _monitor.Resync();
+        }
+    }
 
     /// <summary>Stop the reader thread and close the port.</summary>
     public void Close()
@@ -312,6 +360,51 @@ public sealed class Transport : IDisposable
             _commandGate.Release();
         }
     }
+
+    /// <summary>Read one complete response: the header, and the continuation
+    /// lines an <c>OK</c> or an <c>ERR</c> header announces with <c>count=N</c>. A
+    /// count above <paramref name="limit"/> is refused before any line is waited
+    /// for.</summary>
+    /// <summary>True for the command whose <c>count=</c> is not the number of
+    /// continuation lines: <c>i2c scan</c> answers <c>OK count=&lt;n&gt;
+    /// addrs=&lt;hex&gt;,...</c> in one line, <c>n</c> being the number of addresses
+    /// that acknowledged.</summary>
+    private static bool CountIsNotLines(string cmd)
+    {
+        var words = cmd.Split((char[]?)null, 3, StringSplitOptions.RemoveEmptyEntries);
+        return words.Length >= 2
+            && words[0].Equals("i2c", StringComparison.OrdinalIgnoreCase)
+            && words[1].Equals("scan", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private (string Header, Response Response, List<string> Lines) ReadResponse(
+        string cmd, int limit, CancellationToken cancellationToken)
+    {
+        var header = RecvResponse(cancellationToken);
+        var response = Protocol.ParseResponse(header);
+        var lines = new List<string>();
+        if (response.Kind != ResponseKind.Push
+            && !(response.Kind == ResponseKind.Ok && CountIsNotLines(cmd))
+            && Protocol.TryParseCountField(response.Data) is { } count)
+        {
+            if (count > (ulong)limit)
+            {
+                throw new SdkException(
+                    ErrorCode.Parse, $"count={count} exceeds the {limit} line limit: {header}");
+            }
+
+            lines = ReadCountedLines(count, cancellationToken);
+        }
+
+        return (header, response, lines);
+    }
+
+    /// <summary>The <c>OK</c> data of a response; an <c>ERR</c> becomes its typed
+    /// error with the continuation lines attached.</summary>
+    private static string OkDataOf(Response response, IReadOnlyList<string> lines) =>
+        response.Kind == ResponseKind.Err
+            ? throw SdkException.FromDeviceError(response.Data, lines)
+            : response.OkData();
 
     private List<string> ReadCountedLines(ulong count, CancellationToken cancellationToken)
     {
@@ -508,20 +601,83 @@ public sealed class Transport : IDisposable
         }
     }
 
+    /// <summary>Push events whose loss must not pass unseen: a malformed one is delivered
+    /// as a <see cref="CorruptLoss"/> notice and not just logged (a failsafe trip, the data
+    /// of a burst, the end of a sequence or burst, received bytes).</summary>
+    private static readonly string[] NeverSilentEvents =
+        ["FAILSAFE", "BD", "BURST_DONE", "SEQ_DONE", "SHIFT_CHANGE", "UART_RX"];
+
     /// <summary>Route one push line. An unknown or malformed event is logged
     /// as an error and discarded: it is never delivered to a subscriber and
-    /// never queued as a response.</summary>
+    /// never queued as a response. Exceptions are losses, delivered as a
+    /// <see cref="CorruptLoss"/>: a <c>! TS</c> line that does not decode (both block
+    /// versions are decoded, each with its own block numbering) and a malformed event of
+    /// <see cref="NeverSilentEvents"/>.</summary>
     private void DispatchEvent(string payload)
     {
-        PushEvent ev;
+        var events = new List<PushEvent>(2);
         try
         {
-            ev = Protocol.ParsePushEvent(payload);
+            var ev = Protocol.ParsePushEvent(payload);
+            switch (ev)
+            {
+                case UnknownEvent:
+                    LogError($"dropping unknown event \"! {payload}\"");
+                    return;
+                case EventBlock block:
+                    SeqGapLoss? loss;
+                    lock (_monitorLock)
+                    {
+                        loss = _monitor.Observe(block);
+                    }
+
+                    if (loss is not null)
+                    {
+                        events.Add(loss);
+                    }
+
+                    events.Add(block);
+                    break;
+                case ShiftBlock shiftBlock:
+                    SeqGapLoss? shiftLoss;
+                    lock (_monitorLock)
+                    {
+                        shiftLoss = _monitor.ObserveShift(shiftBlock);
+                    }
+
+                    if (shiftLoss is not null)
+                    {
+                        events.Add(shiftLoss);
+                    }
+
+                    events.Add(shiftBlock);
+                    break;
+                default:
+                    events.Add(ev);
+                    break;
+            }
         }
         catch (SdkException ex)
         {
-            LogError($"discarded event line \"! {payload}\": {ex.Message}");
-            return;
+            var trimmed = payload.Trim();
+            var name = trimmed.Split(' ', 2)[0];
+            if (NeverSilentEvents.Contains(name))
+            {
+                events.Add(new CorruptLoss($"malformed {name} event ({ex.Message}): ! {payload}"));
+            }
+            else if (trimmed != "TS" && !trimmed.StartsWith("TS ", StringComparison.Ordinal))
+            {
+                LogError($"discarded event line \"! {payload}\": {ex.Message}");
+                return;
+            }
+            else
+            {
+                // A `! TS` line that does not decode is a loss, not noise.
+                lock (_monitorLock)
+                {
+                    events.Add(_monitor.ObserveCorrupt(trimmed[2..].Trim(), ex.Message));
+                }
+            }
         }
 
         Action<PushEvent>? callback;
@@ -535,14 +691,17 @@ public sealed class Transport : IDisposable
             return; // no subscriber installed
         }
 
-        try
+        foreach (var item in events)
         {
-            callback(ev);
-        }
-        catch (Exception ex)
-        {
-            // A faulty subscriber must not kill the reader thread.
-            LogError($"event subscriber threw on \"! {payload}\": {ex}");
+            try
+            {
+                callback(item);
+            }
+            catch (Exception ex)
+            {
+                // A faulty subscriber must not kill the reader thread.
+                LogError($"event subscriber threw on \"! {payload}\": {ex}");
+            }
         }
     }
 

@@ -1,0 +1,695 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+#
+# Push delivery of `subscribe on` (docs/30-usb-protocol.md section 14.6): the event blocks of section 14.2 as `! TS <base64>`
+# lines. Every `< ! TS` line is one block; protocol/golden/xfer-events.txt documents how a block decodes, and
+# `check_golden.py` decodes every line of this file with an independent reference decoder.
+# Timing: the stream starts at the `subscribe on`; a block leaves when 128 events wait (EVENTS_TRIGGER) or
+# 2000 us (FLUSH_US) after the last send, and a line appears at the poll that sees it (the simulator polls at every
+# `~ in=` and `~ advance`). 1 us = 150 ticks, so the times in a block are in ticks of the 150 MHz time base.
+# Capture directives (README "Directives"): `~ stream_loss [torn=<n>] [stall]` makes the capture hardware lose events
+# (counted: torn by the DMA ring; not counted: a PIO FIFO stall); `~ host_read 0|1` stops/resumes the host reading
+# the port, so the stream has no room to send.
+
+# --- stream_idle_sends_nothing ---
+# SPEC-XFER-PUSH-001 AC3: with no event and no unreported loss the stream sends no data, however long it waits.
+> subscribe on
+< OK
+~ advance us=10000
+~ in=0x00000000
+~ advance us=1000000
+
+# --- stream_event_leaves_with_the_timer ---
+# An event waits for the 2 ms timer (FLUSH_US, measured from the last send; the stream starts at the subscribe).
+# The first block's reference is the instant of `subscribe on` (time0=0, pins0=0, local time): 5 us = 750 ticks.
+# After the block left the stream is silent again.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ advance us=1994
+~ advance us=1
+< ! TS EAAAAQAAAAAA7gUB
+~ advance us=100000
+
+# --- stream_events_within_the_timer_share_a_block ---
+# Three changes in 4 us: one block. A change of several pins at once (0 -> 3) takes the full-snapshot form.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ advance us=3
+~ in=0x00000000
+~ advance us=1
+~ in=0x00000003
+~ advance us=2000
+< ! TS EAAAAwAAAAAA7gUBwgMAlgGAAw==
+
+# --- stream_128_events_leave_at_once ---
+# EVENTS_TRIGGER: the 128th event closes the block at once, long before the 2 ms timer.
+# Pin 0 toggles every 600 ns (dt=90 ticks each, one byte; with 2-byte dt a block is full at 125 events).
+> subscribe on
+< OK
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+~ advance ns=600
+~ in=0x00000001
+~ advance ns=600
+~ in=0x00000000
+< ! TS EAAAgAAAAAAAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAFoBWgBaAVoAWgFaAA==
+~ advance us=5000
+
+# --- stream_loss_is_counted_and_later_data_restores ---
+# 7 events are torn by the DMA ring between two changes: the block before the gap is sent when the next event
+# arrives, the block after it carries lost=7 and a reference (time0/pins0) that restores the later events.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ stream_loss torn=7
+~ advance us=5
+~ in=0x00000000
+< ! TS EAAAAQAAAAAA7gUB
+~ advance us=2000
+< ! TS EAEAAQAH7gUAAe4FAA==
+
+# --- stream_stall_is_flagged_without_a_count ---
+# A PIO FIFO stall loses an unknown number of events: the next block carries the STALL flag (flags=1) and lost=0.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ stream_loss stall
+~ advance us=5
+~ in=0x00000000
+< ! TS EAAAAQAAAAAA7gUB
+~ advance us=2000
+< ! TS EQEAAQAA7gUAAe4FAA==
+
+# --- stream_loss_without_a_following_event_is_sent_alone ---
+# A loss with no event after it goes out in a block with count=0 once the timer ran out, and only once.
+> subscribe on
+< OK
+~ stream_loss torn=3
+~ advance us=1999
+~ advance us=1
+< ! TS EAAAAAADAAAA
+~ advance us=100000
+
+# --- stream_subscribe_off_sends_the_last_block_before_ok ---
+# `subscribe off` sends what waits as one block with the END flag (flags=2) ahead of the OK, then the stream is over.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+> subscribe off
+< ! TS EgAAAQAAAAAA7gUB
+< OK
+~ advance us=100000
+~ in=0x00000000
+~ advance us=100000
+
+# --- stream_subscribe_off_while_idle_sends_an_empty_end_block ---
+# Nothing waited: the last block is empty (count=0) and carries END.
+> subscribe on
+< OK
+~ advance us=500
+> subscribe off
+< ! TS EgAAAAAAAAAA
+< OK
+> subscribe off
+< OK
+
+# --- stream_a_new_subscription_starts_at_seq_0 ---
+# seq counts from 0 in every subscription, not from where the previous one ended.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ advance us=2000
+< ! TS EAAAAQAAAAAA7gUB
+> subscribe off
+< ! TS EgEAAAAA7gUAAQ==
+< OK
+~ advance us=10
+~ in=0x00000000
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ advance us=2000
+< ! TS EAAAAQAAqrkSAADuBQE=
+
+# --- stream_dtr_fall_drops_the_stream_without_a_loss ---
+# R-E3: DTR low drops the waiting data (no END block, no loss reported) and switches subscribe off;
+# after reconnecting nothing arrives until the host subscribes again.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ dtr 0
+~ dtr 1
+~ advance us=100000
+~ in=0x00000000
+~ advance us=100000
+> xfer diag
+< OK maxcycle_us=0 maxused=1 lost=0 stalls=0 blocks=0
+
+# --- stream_ts_commands_are_busy_while_streaming ---
+# The stream owns the timestamp engine (docs/30 section 14.6): ts arm, ts disarm and ts get answer BUSY;
+# ts status keeps working. They work again once the stream is off.
+> subscribe on
+< OK
+> ts arm 0x1 both
+< ERR BUSY
+> ts disarm
+< ERR BUSY
+> ts get 5
+< ERR BUSY
+> ts status
+< OK armed=1 pending=0 overflow=0 maxused=0
+> subscribe off
+< ! TS EgAAAAAAAAAA
+< OK
+> ts arm 0x1 both
+< OK
+> ts get 5
+< OK count=0 overflow=0
+
+# --- stream_subscribe_while_ts_is_armed_is_busy ---
+# A host that armed the engine itself keeps it: subscribe on is refused until ts disarm.
+> ts arm 0x1 both
+< OK
+> subscribe on
+< ERR BUSY
+> ts disarm
+< OK
+> subscribe on
+< OK
+
+# --- stream_waits_while_the_host_does_not_read ---
+# The host stops reading: the stream sends nothing and the events wait in the device's buffer (maxused counts them);
+# when the host reads again they all arrive.
+> subscribe on
+< OK
+~ host_read 0
+~ advance us=5
+~ in=0x00000001
+~ advance us=3
+~ in=0x00000000
+~ advance us=100000
+> xfer diag
+< OK maxcycle_us=0 maxused=2 lost=0 stalls=0 blocks=0
+~ host_read 1
+< ! TS EAAAAgAAAAAA7gUBwgMA
+~ advance us=1
+> xfer diag
+< OK maxcycle_us=0 maxused=2 lost=0 stalls=0 blocks=1
+
+# --- stream_edge_mask_selects_the_pins ---
+# Only pins in the map's edge mask are captured; the block's pins are those pins (0x3 here).
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=in,pull=down,invert=false,edge=true;GP1=dir=in,pull=down,invert=false,edge=true;GP2=dir=in,pull=down,invert=false,edge=false;GP3=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=false;GP5=dir=in,pull=down,invert=false,edge=false;GP6=dir=in,pull=down,invert=false,edge=false;GP7=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=false;GP9=dir=in,pull=down,invert=false,edge=false;GP10=dir=in,pull=down,invert=false,edge=false;GP11=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=false;GP13=dir=in,pull=down,invert=false,edge=false;GP14=dir=in,pull=down,invert=false,edge=false;GP15=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=false;GP17=dir=in,pull=down,invert=false,edge=false;GP18=dir=in,pull=down,invert=false,edge=false;GP19=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=false;GP21=dir=in,pull=down,invert=false,edge=false;GP22=dir=in,pull=down,invert=false,edge=false;GP26=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=false
+< OK
+> map commit
+< OK count=0
+> subscribe on
+< OK
+~ advance us=10
+~ in=0x00000004
+~ advance us=10
+~ in=0x00000005
+~ advance us=10
+~ in=0x00000001
+~ advance us=10
+~ in=0x00000000
+~ advance us=2000
+< ! TS EAAAAgAAAAAAuBcBuBcA
+
+# --- stream_empty_edge_mask_is_silent ---
+# An empty edge mask: subscribe is accepted, nothing is captured, nothing is sent.
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=in,pull=down,invert=false,edge=false;GP1=dir=in,pull=down,invert=false,edge=false;GP2=dir=in,pull=down,invert=false,edge=false;GP3=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=false;GP5=dir=in,pull=down,invert=false,edge=false;GP6=dir=in,pull=down,invert=false,edge=false;GP7=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=false;GP9=dir=in,pull=down,invert=false,edge=false;GP10=dir=in,pull=down,invert=false,edge=false;GP11=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=false;GP13=dir=in,pull=down,invert=false,edge=false;GP14=dir=in,pull=down,invert=false,edge=false;GP15=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=false;GP17=dir=in,pull=down,invert=false,edge=false;GP18=dir=in,pull=down,invert=false,edge=false;GP19=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=false;GP21=dir=in,pull=down,invert=false,edge=false;GP22=dir=in,pull=down,invert=false,edge=false;GP26=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=false
+< OK
+> map commit
+< OK count=0
+> subscribe on
+< OK
+~ advance us=1
+~ in=0x00000001
+~ advance us=1
+~ in=0x0c7fffff
+~ advance us=100000
+
+# --- stream_output_pins_never_produce_events ---
+# Output pins are not inputs: only the input pin that changes is reported.
+> map stage count=6
+< OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> subscribe on
+< OK
+~ advance us=1
+~ in=0x0000000f
+~ advance us=1
+~ in=0x00000010
+~ advance us=2000
+< ! TS EAAAAQAAAAAArAIJ
+
+# --- stream_logical_levels_follow_ipol ---
+# ipol inverts pin 0: a physical high is logical 0. The reference (pins0) is the logical level at the subscribe.
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=in,pull=none,invert=true,edge=true;GP1=dir=in,pull=down,invert=false,edge=false;GP2=dir=in,pull=down,invert=false,edge=false;GP3=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=false;GP5=dir=in,pull=down,invert=false,edge=false;GP6=dir=in,pull=down,invert=false,edge=false;GP7=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=false;GP9=dir=in,pull=down,invert=false,edge=false;GP10=dir=in,pull=down,invert=false,edge=false;GP11=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=false;GP13=dir=in,pull=down,invert=false,edge=false;GP14=dir=in,pull=down,invert=false,edge=false;GP15=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=false;GP17=dir=in,pull=down,invert=false,edge=false;GP18=dir=in,pull=down,invert=false,edge=false;GP19=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=false;GP21=dir=in,pull=down,invert=false,edge=false;GP22=dir=in,pull=down,invert=false,edge=false;GP26=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=false
+< OK
+> map commit
+< OK count=0
+> subscribe on
+< OK
+~ advance us=4
+~ in=0x00000001
+~ advance us=4
+~ in=0x00000000
+~ advance us=2000
+< ! TS EAAAAgAAAAAB2AQA2AQB
+
+# --- stream_a_new_map_restarts_the_capture ---
+# A map applied under a running stream disarms the capture: the open block is sent, the capture is armed again
+# for the new pins and the next block says STALL (what the old capture held is gone without a count) and starts
+# from a new reference.
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=in,pull=down,invert=false,edge=false;GP1=dir=in,pull=down,invert=false,edge=true;GP2=dir=in,pull=down,invert=false,edge=false;GP3=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=false;GP5=dir=in,pull=down,invert=false,edge=false;GP6=dir=in,pull=down,invert=false,edge=false;GP7=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=false;GP9=dir=in,pull=down,invert=false,edge=false;GP10=dir=in,pull=down,invert=false,edge=false;GP11=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=false;GP13=dir=in,pull=down,invert=false,edge=false;GP14=dir=in,pull=down,invert=false,edge=false;GP15=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=false;GP17=dir=in,pull=down,invert=false,edge=false;GP18=dir=in,pull=down,invert=false,edge=false;GP19=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=false;GP21=dir=in,pull=down,invert=false,edge=false;GP22=dir=in,pull=down,invert=false,edge=false;GP26=dir=in,pull=down,invert=false,edge=false
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=false
+< OK
+> map commit
+< OK count=0
+~ advance us=1
+< ! TS EAAAAQAAAAAA7gUB
+~ in=0x00000003
+~ advance us=2000
+< ! TS EQEAAQAA7gUAAJYBAw==
+
+# --- stream_time_kind_switch_starts_a_reference_block ---
+# The event time follows the global time base: when the servo locks (time_kind 0 -> 1) the next block is a new
+# reference block (time0 = the event's time, time_kind0=1, dt=0). 60 ms of a 1 ms master lock the servo.
+> subscribe on
+< OK
+~ in=0x00000001
+> sync arm
+< OK
+~ sync_train period=150000
+~ advance us=60000
+< ! TS EAAAAQAAAAAAAAE=
+> sync status
+< OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle
+~ in=0x00000000
+~ advance us=2000
+< ! TS EAEAAQAAwKilBAEBAAA=
+
+# --- stream_does_not_hold_back_other_events ---
+# A pattern completion is pushed at its own time; the stream line follows with the timer.
+> map stage count=7
+< OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
+> subscribe on
+< OK
+> pattern add 0x1:5 0x0:10
+< OK total=2
+> pattern run once
+< OK
+~ advance ns=2000
+~ in=0x00000010
+~ advance ns=1266
+< ! PATTERN_DONE loops=1
+~ advance us=2000
+< ! TS EAAAAQAAAAAArAIJ
+
+# --- stream_diag_counts_loss_and_blocks ---
+# xfer diag: maxcycle_us is the super-loop cycle (the simulator does not measure it), maxused the peak of the event buffer,
+# lost the events lost and counted, stalls the stalls, blocks the blocks sent (since boot).
+> subscribe on
+< OK
+~ advance us=5
+~ in=0x00000001
+~ stream_loss torn=7
+~ stream_loss stall
+~ advance us=5
+~ in=0x00000000
+< ! TS EAAAAQAAAAAA7gUB
+~ advance us=2000
+< ! TS EQEAAQAH7gUAAe4FAA==
+> xfer diag
+< OK maxcycle_us=0 maxused=1 lost=7 stalls=1 blocks=2
+
+# --- stream_no_input_pins_is_no_resource ---
+# No input pin to watch: subscribe on is refused (the stop is still accepted).
+> map stage count=5
+< OK
+> map stage row=0 of=5 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=false,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=out,def=false,invert=false
+< OK
+> map stage row=1 of=5 data=GP5=dir=out,def=false,invert=false;GP6=dir=out,def=false,invert=false;GP7=dir=out,def=false,invert=false;GP8=dir=out,def=false,invert=false;GP9=dir=out,def=false,invert=false
+< OK
+> map stage row=2 of=5 data=GP10=dir=out,def=false,invert=false;GP11=dir=out,def=false,invert=false;GP12=dir=out,def=false,invert=false;GP13=dir=out,def=false,invert=false;GP14=dir=out,def=false,invert=false
+< OK
+> map stage row=3 of=5 data=GP15=dir=out,def=false,invert=false;GP16=dir=out,def=false,invert=false;GP17=dir=out,def=false,invert=false;GP18=dir=out,def=false,invert=false;GP19=dir=out,def=false,invert=false
+< OK
+> map stage row=4 of=5 data=GP20=dir=out,def=false,invert=false;GP21=dir=out,def=false,invert=false;GP22=dir=out,def=false,invert=false;GP26=dir=out,def=false,invert=false;GP27=dir=out,def=false,invert=false
+< OK
+> map commit
+< OK count=0
+> subscribe on
+< ERR NO_RESOURCE
+> subscribe off
+< OK

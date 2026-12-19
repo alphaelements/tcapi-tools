@@ -8,7 +8,7 @@ import { ErrorCode, SdkError } from "../src/errors.js";
 import { Transport } from "../src/transport.js";
 import type { PushEvent } from "../src/types.js";
 import { FakePort } from "./helpers/fake-port.js";
-import { goldenCase, goldenResponse } from "./helpers/golden.js";
+import { emptyTsLine, goldenCase, goldenResponse } from "./helpers/golden.js";
 
 // Assembled at runtime so the R-X1 gate does not see the removed event name in source.
 const REMOVED_EVENT = ["SYNC", "DONE"].join("_");
@@ -37,6 +37,24 @@ function setup(): { transport: Transport; port: FakePort; logged: string[] } {
 const pingNonce = (cmd: string): number | null => {
   const m = /^ping (\d+)$/.exec(cmd);
   return m ? Number(m[1]) : null;
+};
+
+/** The first block of stream_event_leaves_with_the_timer: seq 0, pin 0 rises at tick 750. */
+const BLOCK_LINE = (() => {
+  const item = goldenCase("stream", "stream_event_leaves_with_the_timer").items.find(
+    (i) => i.kind === "event",
+  );
+  if (item?.kind !== "event") throw new Error("golden case changed");
+  return item.wire;
+})();
+const BLOCK_EVENT: PushEvent = {
+  type: "events",
+  seq: 0,
+  stall: false,
+  end: false,
+  lost: 0,
+  kind: "local",
+  events: [{ ticks: 750n, inputs: 1 }],
 };
 
 const TS_GET = goldenResponse(
@@ -177,24 +195,26 @@ describe("push events", () => {
     const { transport, port } = setup();
     const events: PushEvent[] = [];
     transport.on("push-event", (ev) => events.push(ev));
-    port.onCommand = () => port.feed("! INPUT in=0x00000005 t=111", "OK in=0x00000003");
+    port.onCommand = () => port.feed(BLOCK_LINE, "OK in=0x00000003");
     await expect(transport.command("read")).resolves.toBe("in=0x00000003");
-    expect(events).toEqual([{ type: "input_change", inputs: 5, timestampUs: 111 }]);
+    expect(events).toEqual([BLOCK_EVENT]);
   });
 
-  it("delivers all three event types", () => {
+  it("delivers every event type", () => {
     const { transport, port } = setup();
     const events: PushEvent[] = [];
     transport.on("push-event", (ev) => events.push(ev));
     port.feed(
-      "! INPUT in=0x00000001 t=100",
+      BLOCK_LINE,
       "! PATTERN_DONE loops=3",
       "! PATTERN_TIMEOUT loops=2",
+      "! FAILSAFE cause=usb",
     );
     expect(events).toEqual([
-      { type: "input_change", inputs: 1, timestampUs: 100 },
+      BLOCK_EVENT,
       { type: "pattern_done", loops: 3 },
       { type: "pattern_timeout", loops: 2 },
+      { type: "failsafe", cause: "usb" },
     ]);
   });
 
@@ -205,9 +225,9 @@ describe("push events", () => {
     port.onCommand = () =>
       port.feed(
         "OK count=2 overflow=0",
-        "  in=0x00000001 c=1 p=0 s=0",
+        "  in=0x00000001 t=1 k=0",
         "! PATTERN_DONE loops=1",
-        "  in=0x00000000 c=2 p=0 s=0",
+        "  in=0x00000000 t=2 k=0",
       );
     const [, lines] = await transport.commandCounted("ts get 2");
     expect(lines).toHaveLength(2);
@@ -229,10 +249,10 @@ describe("push events", () => {
     const { transport, port, logged } = setup();
     const events: PushEvent[] = [];
     transport.on("push-event", (ev) => events.push(ev));
-    port.feed("! INPUT garbage");
+    port.feed("! PATTERN_DONE garbage");
     expect(events).toEqual([]);
     expect(logged).toHaveLength(1);
-    expect(logged[0]).toContain("INPUT garbage");
+    expect(logged[0]).toContain("PATTERN_DONE garbage");
   });
 
   it("the removed sync-done event is unknown", () => {
@@ -242,6 +262,130 @@ describe("push events", () => {
     port.feed(`! ${REMOVED_EVENT} status=ready devnum=1 ts=42`);
     expect(events).toEqual([]);
     expect(logged).toHaveLength(1);
+  });
+});
+
+describe("stream loss detection", () => {
+  const collect = (): { transport: Transport; port: FakePort; events: PushEvent[]; logged: string[] } => {
+    const { transport, port, logged } = setup();
+    const events: PushEvent[] = [];
+    transport.on("push-event", (ev) => events.push(ev));
+    return { transport, port, events, logged };
+  };
+
+  it("a gap is delivered ahead of the block that showed it", () => {
+    const { port, events } = collect();
+    port.feed(BLOCK_LINE, emptyTsLine(3));
+    expect(events.map((e) => e.type)).toEqual(["events", "loss", "events"]);
+    expect(events[1]).toEqual({ type: "loss", kind: "seq_gap", stream: "inputs", expected: 1, got: 3, missing: 2 });
+  });
+
+  it("a repeated block is delivered without a loss and does not move the numbering", () => {
+    const { port, events } = collect();
+    port.feed(BLOCK_LINE, BLOCK_LINE, emptyTsLine(1));
+    expect(events.map((e) => e.type)).toEqual(["events", "events", "events"]);
+  });
+
+  it("restartStream expects seq 0 again", () => {
+    const { transport, port, events } = collect();
+    port.feed(BLOCK_LINE);
+    transport.restartStream();
+    port.feed(BLOCK_LINE);
+    expect(events).toEqual([BLOCK_EVENT, BLOCK_EVENT]);
+  });
+
+  it("resyncStream takes the next block whatever its number", () => {
+    const { transport, port, events } = collect();
+    transport.resyncStream();
+    port.feed(emptyTsLine(40), emptyTsLine(41));
+    expect(events.map((e) => e.type)).toEqual(["events", "events"]);
+  });
+
+  it("an undecodable `! TS` line is a loss; when its number can be read the count stays in step", () => {
+    const { transport, port, events, logged } = collect();
+    // seq 0 readable (head + seq), the rest cut: a loss, and block 1 is then in step.
+    port.feed("! TS EAAAAA==", emptyTsLine(1));
+    expect(events.map((e) => e.type)).toEqual(["loss", "events"]);
+    expect(events[0]).toMatchObject({ type: "loss", kind: "corrupt" });
+    expect(logged).toEqual([]);
+    // Unreadable: the next block is accepted whatever its number.
+    port.feed("! TS ####", emptyTsLine(9));
+    expect(events.map((e) => e.type)).toEqual(["loss", "events", "loss", "events"]);
+    transport.restartStream();
+  });
+
+  it("a damaged END block leaves the next block expected at seq 0", () => {
+    const { port, events } = collect();
+    // head 0x12 = version 1 + END, seq 7, then cut.
+    port.feed("! TS EgcAAA==", emptyTsLine(0));
+    expect(events.map((e) => e.type)).toEqual(["loss", "events"]);
+  });
+
+  it("a block of another version is dropped silently: no loss, no log, numbering untouched", () => {
+    const { port, events, logged } = collect();
+    port.feed("! TS MAAAAAA=", BLOCK_LINE);
+    expect(events).toEqual([BLOCK_EVENT]);
+    expect(logged).toEqual([]);
+  });
+});
+
+describe("ERR with continuation lines", () => {
+  it("ERR NAME count=N reads N lines and attaches them", async () => {
+    const { transport, port } = setup();
+    port.onCommand = () =>
+      port.feed("ERR NO_RESOURCE count=2", "  fn=a resource=pio need=1 have=0 reason=x", "  fn=b resource=dma need=1 have=0 reason=y");
+    const err = await transport.command("map commit").then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(SdkError);
+    expect((err as SdkError).code).toBe(ErrorCode.NoResource);
+    expect((err as { details: unknown[] }).details).toHaveLength(2);
+    // The lines were consumed: the next response is not shifted.
+    port.onCommand = () => port.feed("OK");
+    await expect(transport.command("map save")).resolves.toBe("");
+  });
+
+  it("raw returns the lines of an ERR with a count too", async () => {
+    const { transport, port } = setup();
+    port.onCommand = () => port.feed("ERR BAD_MAP count=1", "  pin=7 owner=fn.pwm0");
+    await expect(transport.raw("map commit")).resolves.toEqual([
+      "ERR BAD_MAP count=1",
+      "  pin=7 owner=fn.pwm0",
+    ]);
+  });
+});
+
+describe("counted responses are bounded", () => {
+  it("a header above the requested maximum is refused before any line is waited for", async () => {
+    const { transport, port } = setup();
+    transport.timeoutMs = 50;
+    port.onCommand = () => port.feed("OK count=11 overflow=0");
+    await expectCode(transport.commandCounted("ts get 10", 10), ErrorCode.Parse);
+    // The stream is out of step: the next command resynchronises first.
+    port.onCommand = (cmd) => {
+      const n = pingNonce(cmd);
+      port.feed(n !== null ? `OK pong=${n}` : "OK fw=0.1.3 proto=2");
+    };
+    await expect(transport.command("version")).resolves.toBe("fw=0.1.3 proto=2");
+    expect(port.written.map((l) => l.replace(/^ping \d+$/, "ping N"))).toEqual([
+      "ts get 10",
+      "ping N",
+      "version",
+    ]);
+  });
+
+  it("an absurd count is refused whatever the caller asked", async () => {
+    const { transport, port } = setup();
+    port.onCommand = () => port.feed("OK count=4000000000");
+    await expectCode(transport.commandCounted("help"), ErrorCode.Parse);
+  });
+
+  it("a count equal to the maximum is read in full", async () => {
+    const { transport, port } = setup();
+    port.onCommand = () => port.feed("OK count=2 overflow=0", "  in=0x1 t=1 k=0", "  in=0x0 t=2 k=0");
+    const [, lines] = await transport.commandCounted("ts get 2", 2);
+    expect(lines).toHaveLength(2);
   });
 });
 

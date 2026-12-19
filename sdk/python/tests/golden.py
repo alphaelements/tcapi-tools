@@ -7,17 +7,88 @@ except the explicitly marked malformed-input (negative) tests.
 
 File format: see ``protocol/golden/README.md``. A blank line ends a test
 case; ``> `` is a request, ``< OK`` / ``< ERR`` a response header,
-``<   `` a continuation line, ``< ! `` an event, ``~ `` a harness directive.
+``<   `` a continuation line, ``< ! `` an event, ``~ `` a harness directive. A push line may sit between a request and its
+response header (``subscribe off``); the directives ``~ stream_loss`` and
+``~ host_read`` and the push lines of ``stream.txt`` are kept as steps like
+every other directive and event.
 """
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .fake_port import FakePort
 
 GOLDEN_DIR = Path(__file__).resolve().parents[3] / "protocol" / "golden"
+
+
+def empty_ts_line(seq: int) -> str:
+    """A ``! TS`` line of a valid block without events and with block number
+    ``seq`` (version 1, no flags, lost 0, time 0, kind 0, pins 0). Hand-built
+    (R-C4: the one allowed place): the golden files carry only the numbers of
+    real subscriptions, and the monitor tests need a number of their choosing."""
+    block = bytes([0x10, seq & 0xFF, seq >> 8, 0, 0, 0, 0, 0, 0])
+    return "! TS " + base64.b64encode(block).decode("ascii")
+
+
+def all_golden_files() -> list[str]:
+    """Every transcript in the golden directory, by name (without ``.txt``):
+    the files the replay of the digital I/O commands reads (:data:`GOLDEN_FILES`)
+    and the ones of the instance and bus commands, which the typed-method replay
+    (``test_golden_api.py``) reads as well."""
+    return sorted(path.stem for path in GOLDEN_DIR.glob("*.txt"))
+
+
+#: The names of the harness directives (``~ <name> ...``) of the golden files:
+#: instructions to the simulator or the test bench (advance the clock, drive an
+#: input, arm a fault, expect a pin). A text replay against a fake port has no
+#: device behind it, so it skips them; a name not in this set is a directive
+#: this harness has never seen, and the replay of that case fails with a reason
+#: instead of passing for a transcript it did not play.
+KNOWN_DIRECTIVES = frozenset(
+    {
+        "advance",
+        "burst_drop",
+        "build",
+        "dtr",
+        "expect_burst",
+        "expect_clk",
+        "expect_clk_aligned",
+        "expect_i2c",
+        "expect_pins",
+        "expect_pwm",
+        "expect_pwm_aligned",
+        "expect_shift",
+        "expect_spi",
+        "expect_uart",
+        "fault",
+        "host_read",
+        "i2c_fault",
+        "i2c_target",
+        "reboot",
+        "send_hex",
+        "shift_part",
+        "spi_target",
+        "stream_loss",
+        "sync_edge",
+        "sync_pulse",
+        "sync_train",
+        "uart_peer",
+        "uart_rx",
+        "usb",
+    }
+)
+
+
+def is_known_directive(name: str) -> bool:
+    """Whether the harness knows the directive ``name`` (the first word after
+    ``~``). ``~ in=0x00000001`` (set the inputs) and ``~ clock_ppm=100``
+    (offset the clock) are written without a space, so their first word is the
+    whole ``key=value``."""
+    return name in KNOWN_DIRECTIVES or name.startswith(("in=", "clock_ppm="))
+
 
 GOLDEN_FILES = (
     "version-info",
@@ -31,6 +102,7 @@ GOLDEN_FILES = (
     "boundary",
     "events",
     "safety",
+    "stream",
 )
 
 
@@ -43,6 +115,10 @@ class Request:
     text: str
     response: list[str] = field(default_factory=list)
     line_no: int = 0
+    #: Push lines (``! TS ...``) the device sends between the request and its
+    #: response header (``subscribe off`` ends the stream with an ``END``
+    #: block ahead of its ``OK``), as wire lines.
+    pre_events: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -53,13 +129,23 @@ class Directive:
 
 @dataclass
 class Event:
-    """An asynchronous event; ``wire`` is the line as sent (``! INPUT ...``)."""
+    """An asynchronous event; ``wire`` is the line as sent (``! TS ...``)."""
 
     wire: str
     line_no: int = 0
 
 
-Step = Request | Directive | Event
+@dataclass
+class Vector:
+    """A codec vector of ``xfer-events.txt`` (not a replay transcript): the
+    block bytes in hex and the ``! TS`` line the device would send for them."""
+
+    bytes_hex: str
+    wire: str
+    line_no: int = 0
+
+
+Step = Request | Directive | Event | Vector
 
 
 @dataclass
@@ -97,37 +183,67 @@ def _decode_send_hex(args: str) -> tuple[str, str | None]:
     return "binary", None
 
 
+def _read_response(lines: list[str], i: int, req: Request) -> int:
+    """Read the response that follows the request at ``lines[i - 1]``:
+    optional push lines, then the header (``< OK`` / ``< ERR``) and its
+    continuation lines. Push lines with no header after them are not part of
+    the request (they stay events of the case). Returns the next line."""
+    j = i
+    while j < len(lines) and lines[j].startswith("< ! "):
+        j += 1
+    if j >= len(lines) or not lines[j].startswith(("< OK", "< ERR")):
+        return i
+    req.pre_events = [ln[2:] for ln in lines[i:j]]
+    req.response.append(lines[j][2:])
+    j += 1
+    while j < len(lines) and lines[j].startswith("<   "):
+        req.response.append(lines[j][2:])
+        j += 1
+    return j
+
+
 def parse_file(name: str) -> list[Case]:
     path = GOLDEN_DIR / f"{name}.txt"
-    lines = path.read_text().split("\n")
+    return parse_text(name, path.read_text())
+
+
+def parse_text(name: str, text: str) -> list[Case]:
+    """The cases of one transcript given as text (``name`` only labels
+    errors)."""
+    lines = text.split("\n")
     cases: list[Case] = []
     title = ""
     case: Case | None = None
+    vector_bytes: str | None = None
     i = 0
     while i < len(lines):
         line = lines[i]
         i += 1
         if line == "":
             case = None
+            vector_bytes = None
             continue
         if line.startswith("# --- ") and line.endswith(" ---"):
             title = line[6:-4]
             continue
-        if line.startswith("# "):
+        if line == "#" or line.startswith("# "):
             continue
         if case is None:
             case = Case(file=name, title=title)
             cases.append(case)
-        if line.startswith("> "):
+        if line.startswith("bytes: "):
+            vector_bytes = line[len("bytes: ") :].strip()
+        elif line.startswith("line: "):
+            if vector_bytes is None:
+                raise AssertionError(f"{name}.txt:{i}: vector line without bytes")
+            case.steps.append(
+                Vector(vector_bytes, line[len("line: ") :].strip(), line_no=i)
+            )
+            vector_bytes = None
+        elif line.startswith("> "):
             req = Request(text=line[2:], line_no=i)
             case.steps.append(req)
-            # Header + continuation lines directly after the request.
-            if i < len(lines) and lines[i].startswith(("< OK", "< ERR")):
-                req.response.append(lines[i][2:])
-                i += 1
-                while i < len(lines) and lines[i].startswith("<   "):
-                    req.response.append(lines[i][2:])
-                    i += 1
+            i = _read_response(lines, i, req)
         elif line.startswith("< ! "):
             case.steps.append(Event(wire=line[2:], line_no=i))
         elif line.startswith("~ send_hex "):
@@ -138,12 +254,7 @@ def parse_file(name: str) -> list[Case]:
                 assert text is not None
                 req = Request(text=text, line_no=i)
                 case.steps.append(req)
-                if i < len(lines) and lines[i].startswith(("< OK", "< ERR")):
-                    req.response.append(lines[i][2:])
-                    i += 1
-                    while i < len(lines) and lines[i].startswith("<   "):
-                        req.response.append(lines[i][2:])
-                        i += 1
+                i = _read_response(lines, i, req)
         elif line.startswith("~ "):
             case.steps.append(Directive(text=line[2:], line_no=i))
         elif case.binary and line.startswith(("< OK", "< ERR", "<   ")):
@@ -197,8 +308,7 @@ def find_request(file: str, prefix: str, header_has: str = "") -> Request:
 
 def canon(request: str) -> tuple:
     """Canonical form of a request for comparison: command words are
-    case-insensitive, numbers may be decimal or hex, ``map set`` keys may
-    come in any order and a leading ``v=2`` is optional (all allowed by the
+    case-insensitive and numbers may be decimal or hex (both allowed by the
     spec, so an SDK may spell them differently from the transcript)."""
 
     def value(tok: str) -> object:
@@ -207,16 +317,7 @@ def canon(request: str) -> tuple:
         except ValueError:
             return tok.lower()
 
-    words = request.split()
-    if len(words) >= 2 and words[0].lower() == "map" and words[1].lower() == "set":
-        pairs = []
-        for tok in words[2:]:
-            key, sep, val = tok.partition("=")
-            if sep and key.lower() == "v" and val == "2":
-                continue
-            pairs.append((key.lower(), value(val) if sep else None))
-        return ("map", "set", tuple(sorted(pairs, key=lambda p: p[0])))
-    return tuple(value(w) for w in words)
+    return tuple(value(w) for w in request.split())
 
 
 class ReplayPort(FakePort):
@@ -248,6 +349,13 @@ class ReplayPort(FakePort):
             step = self._steps.pop(0)
             if isinstance(step, Event):
                 self.feed(step.wire)
+            elif isinstance(step, Directive):
+                name = step.text.split(maxsplit=1)[0] if step.text.split() else ""
+                if not is_known_directive(name):
+                    self.mismatches.append(
+                        f"golden line {step.line_no}: directive `~ {name}` is not "
+                        "known to this harness; the case cannot be replayed"
+                    )
 
     def _respond(self, line: str) -> None:
         if self._handshake_pending and line.strip().lower() == "version":
@@ -265,7 +373,7 @@ class ReplayPort(FakePort):
                 f"(golden line {expected.line_no})"
             )
             return
-        self.feed(*expected.response)
+        self.feed(*expected.pre_events, *expected.response)
         self._push_events()
 
     @property

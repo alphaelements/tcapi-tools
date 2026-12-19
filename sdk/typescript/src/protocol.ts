@@ -10,6 +10,16 @@
 
 import { SdkError } from "./errors.js";
 import {
+  decodeBurstPayload,
+  parseBurstDone,
+  parseSeqDone,
+  parseUartRx,
+  parseUartTxDone,
+} from "./bus.js";
+import { Fields } from "./fields.js";
+import { parseFnOnlyEvent, parseShiftChange } from "./instance.js";
+import { decodeTsPayload } from "./stream.js";
+import {
   MAX_EXCLUSIVE_GROUPS,
   PROTO_VERSION,
   WDOG_MAX_MS,
@@ -18,12 +28,15 @@ import {
   failsafeCauseFromName,
   hex8,
   patternStepToText,
-  pinMapToSetArgs,
   resetCauseFromName,
+  startDropReasonFromName,
+  syncServoFromName,
+  timeKindFromCode,
   validatePinMap,
   type Capabilities,
   type EdgeMode,
   type IoState,
+  type MapView,
   type Pads,
   type PatternMode,
   type PatternState,
@@ -34,6 +47,8 @@ import {
   type ResetInfo,
   type SafetyConfig,
   type SafetyState,
+  type SyncStart,
+  type SyncStatus,
   type TimestampEvent,
   type TsStatus,
   type VersionInfo,
@@ -42,15 +57,16 @@ import {
 /** Longest request line the device accepts, excluding the CR/LF terminator (R-T1). */
 export const MAX_LINE_BYTES = 256;
 
-/** Most events one `ts get` response carries (the device clamps larger values). */
-export const MAX_TS_GET_EVENTS = 85;
+/** Most events one `ts get` response carries (a response is limited by the device line buffer). */
+export const MAX_TS_GET_EVENTS = 63;
 
-/** Highest valid `p=` (raw phase) value of a timestamp event. */
-const MAX_RAW_PHASE = 24;
+/** The map version `map get` reports and `map stage` speaks. */
+export const MAP_VERSION = 3;
 
 const U8_MAX = 0xff;
 const U16_MAX = 0xffff;
 const U32_MAX = 0xffffffff;
+const U64_MAX = 0xffffffffffffffffn;
 
 /** A single response line, classified. */
 export type Response =
@@ -97,81 +113,6 @@ export function parseCountField(okDataStr: string): number | null {
   return Number(value);
 }
 
-// --- key=value field parsing ---
-
-/**
- * The `key=value` fields of one response, checked against the exact key set
- * the protocol documents for it.
- */
-class Fields {
-  private readonly pairs = new Map<string, string>();
-
-  /**
-   * Split `data` into `key=value` tokens. Every key in `keys` must be present
-   * exactly once and no other key may appear (order is free).
-   */
-  constructor(
-    private readonly ctx: string,
-    private readonly data: string,
-    keys: readonly string[],
-  ) {
-    for (const token of data.split(/\s+/).filter((t) => t.length > 0)) {
-      const idx = token.indexOf("=");
-      if (idx < 0) throw this.error(`token without '=' (${token})`);
-      const key = token.slice(0, idx);
-      if (!keys.includes(key)) throw this.error(`unexpected key ${key}=`);
-      if (this.pairs.has(key)) throw this.error(`duplicate key ${key}=`);
-      this.pairs.set(key, token.slice(idx + 1));
-    }
-    const missing = keys.find((k) => !this.pairs.has(k));
-    if (missing !== undefined) throw this.error(`missing ${missing}= field`);
-  }
-
-  private error(msg: string): SdkError {
-    return SdkError.parse(`${msg} in ${this.ctx}: ${this.data}`);
-  }
-
-  invalid(key: string): SdkError {
-    return SdkError.parse(`invalid ${key}= value in ${this.ctx}: ${this.data}`);
-  }
-
-  raw(key: string): string {
-    const value = this.pairs.get(key);
-    if (value === undefined) throw this.invalid(key);
-    return value;
-  }
-
-  /** Plain decimal integer in `0..=max`. */
-  dec(key: string, max: number = Number.MAX_SAFE_INTEGER): number {
-    const raw = this.raw(key);
-    if (!/^\d+$/.test(raw)) throw this.invalid(key);
-    const value = Number(raw);
-    if (!Number.isSafeInteger(value) || value > max) throw this.invalid(key);
-    return value;
-  }
-
-  /** Mask or bit value: `0x` hex (canonical) or decimal, as a u32. */
-  mask(key: string): number {
-    const raw = this.raw(key);
-    const ok = /^0[xX][0-9a-fA-F]+$/.test(raw) || /^\d+$/.test(raw);
-    const value = ok ? Number(raw) : Number.NaN;
-    if (!Number.isInteger(value) || value > U32_MAX) throw this.invalid(key);
-    return value;
-  }
-
-  /** `0` or `1`. */
-  flag(key: string): boolean {
-    switch (this.raw(key)) {
-      case "0":
-        return false;
-      case "1":
-        return true;
-      default:
-        throw this.invalid(key);
-    }
-  }
-}
-
 // --- version ---
 
 /**
@@ -203,30 +144,57 @@ export function assertSupportedProtocol(version: VersionInfo): void {
 
 // --- caps ---
 
+/** The value of the first `key=value` token of `data` named `key`. */
+function tokenValue(data: string, key: string): string | undefined {
+  for (const token of data.split(/\s+/)) {
+    const eq = token.indexOf("=");
+    if (eq > 0 && token.slice(0, eq) === key) return token.slice(eq + 1);
+  }
+  return undefined;
+}
+
 /**
- * Parse `dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256
- * feat=0x00000003`.
+ * Parse `dio=25 out=0 in=25 tick_hz=150000000 pattern_tick_hz=5000000
+ * pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000
+ * feat=0x000001ff evbuf=16384 warp_max=1500000000`.
+ *
+ * A reply without `tick_hz` is the old wire (HOST-013) and fails with
+ * `OldWire`, checked before the strict key set so the old keys are not
+ * reported as a malformed line.
  */
 export function parseCaps(data: string): Capabilities {
+  if (tokenValue(data, "tick_hz") === undefined) {
+    throw SdkError.oldWire(
+      `\`caps\` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): ${data}`,
+    );
+  }
   const f = new Fields("caps", data, [
     "dio",
     "out",
     "in",
-    "ts_res_ns",
-    "tick_ns",
+    "tick_hz",
+    "pattern_tick_hz",
     "pattern",
     "ring",
+    "sync_period_min",
+    "sync_period_max",
     "feat",
+    "evbuf",
+    "warp_max",
   ]);
   return {
     dio: f.dec("dio", U8_MAX),
     out: f.dec("out", U8_MAX),
     in: f.dec("in", U8_MAX),
-    tsResNs: f.dec("ts_res_ns", U32_MAX),
-    tickNs: f.dec("tick_ns", U32_MAX),
+    tickHz: f.dec("tick_hz", U32_MAX),
+    patternTickHz: f.dec("pattern_tick_hz", U32_MAX),
     patternMax: f.dec("pattern", U16_MAX),
-    ring: f.dec("ring", U16_MAX),
+    ring: f.dec("ring", U32_MAX),
+    syncPeriodMin: f.dec("sync_period_min", U32_MAX),
+    syncPeriodMax: f.dec("sync_period_max", U32_MAX),
     features: f.mask("feat"),
+    evbuf: f.dec("evbuf", U32_MAX),
+    warpMax: f.dec("warp_max", U32_MAX),
   };
 }
 
@@ -251,13 +219,20 @@ export function parsePong(data: string): number {
 // --- map ---
 
 /**
- * Parse the `map get` response `v=2 flags=0x00 dir=... edge=...` and validate
- * it (R-M1): a device reporting an invalid or non-v2 map is an error, not a
- * value.
+ * Parse the `map get` response `v=3 fn_count=0 flags=0x00 dir=... edge=...` and
+ * validate it (R-M1): a device reporting an invalid or non-v3 map is an error,
+ * not a value. `v=2` is the old wire (HOST-013) and fails with `OldWire`,
+ * whatever else the line carries.
  */
-export function parseMap(data: string): PinMap {
+export function parseMap(data: string): MapView {
+  if (tokenValue(data, "v") === "2") {
+    throw SdkError.oldWire(
+      `\`map get\` answers v=2 (this SDK speaks v=${MAP_VERSION}): ${data}`,
+    );
+  }
   const f = new Fields("map", data, [
     "v",
+    "fn_count",
     "flags",
     "dir",
     "pu",
@@ -268,12 +243,12 @@ export function parseMap(data: string): PinMap {
     "edge",
   ]);
   const version = f.dec("v", U8_MAX);
-  if (version !== PROTO_VERSION) {
+  if (version !== MAP_VERSION) {
     throw SdkError.parse(`unsupported map version v=${version} in map: ${data}`);
   }
   const flags = f.mask("flags");
   if (flags > U8_MAX) throw SdkError.parse(`invalid flags= value in map: ${data}`);
-  const map: PinMap = {
+  const pins: PinMap = {
     flags,
     direction: f.mask("dir"),
     pullUp: f.mask("pu"),
@@ -284,18 +259,13 @@ export function parseMap(data: string): PinMap {
     edge: f.mask("edge"),
   };
   try {
-    validatePinMap(map);
+    validatePinMap(pins);
   } catch (err) {
     throw SdkError.parse(
       `device reported an invalid map (${err instanceof Error ? err.message : err}): ${data}`,
     );
   }
-  return map;
-}
-
-/** Build the `map set` command for `map` (validated first). */
-export function mapSetCommand(map: PinMap): string {
-  return `map set ${pinMapToSetArgs(map)}`;
+  return { pins, fnCount: f.dec("fn_count", U16_MAX) };
 }
 
 // --- read / write / state ---
@@ -393,7 +363,7 @@ export function tsArmCommand(mask: number, mode: EdgeMode): string {
   return `ts arm 0x${mask.toString(16)} ${mode}`;
 }
 
-/** Build the `ts get <max>` command; `max` is 1-85 (R-TS3). */
+/** Build the `ts get <max>` command; `max` is 1-63 (R-TS3). */
 export function tsGetCommand(maxEvents: number): string {
   if (!Number.isInteger(maxEvents) || maxEvents < 1 || maxEvents > MAX_TS_GET_EVENTS) {
     throw SdkError.invalidArgument(`ts get max ${maxEvents} is outside 1-${MAX_TS_GET_EVENTS}`);
@@ -401,45 +371,146 @@ export function tsGetCommand(maxEvents: number): string {
   return `ts get ${maxEvents}`;
 }
 
-/** Parse the `ts status` response `armed=1 pending=2 overflow=0`. */
+/** Parse the `ts status` response `armed=1 pending=2 overflow=0 maxused=2`. */
 export function parseTsStatus(data: string): TsStatus {
-  const f = new Fields("ts status", data, ["armed", "pending", "overflow"]);
+  const f = new Fields("ts status", data, ["armed", "pending", "overflow", "maxused"]);
   return {
     armed: f.flag("armed"),
     pending: f.dec("pending", U32_MAX),
     overflow: f.flag("overflow"),
+    maxused: f.dec("maxused", U32_MAX),
   };
 }
 
 /**
  * Parse the header of a `ts get` response, `count=3 overflow=0`, into the
- * number of event lines that follow and the ring-overflow flag.
+ * number of event lines that follow and the ring-overflow flag. A count above
+ * `MAX_TS_GET_EVENTS` cannot be a legal response and is a parse error (the
+ * caller also checks it against the `max` it asked for).
  */
 export function parseTsGetHeader(data: string): { count: number; overflow: boolean } {
   const f = new Fields("ts get", data, ["count", "overflow"]);
-  return { count: f.dec("count", U32_MAX), overflow: f.flag("overflow") };
+  const count = f.dec("count", U32_MAX);
+  if (count > MAX_TS_GET_EVENTS) throw f.invalid("count");
+  return { count, overflow: f.flag("overflow") };
 }
 
 /**
- * Parse one `ts get` event line: `in=0x00000001 c=1000 p=7 s=1` (surrounding
+ * Parse one `ts get` event line: `in=0x00000001 t=150000 k=1` (surrounding
  * whitespace, including the two leading spaces of a continuation line, is
  * ignored).
  */
 export function parseTsEventLine(line: string): TimestampEvent {
-  const f = new Fields("ts event", line.trim(), ["in", "c", "p", "s"]);
-  return {
-    inputs: f.mask("in"),
-    rawCount: f.dec("c", U32_MAX),
-    rawPhase: f.dec("p", MAX_RAW_PHASE),
-    syncActive: f.flag("s"),
-  };
+  const f = new Fields("ts event", line.trim(), ["in", "t", "k"]);
+  const kind = timeKindFromCode(f.dec("k", U8_MAX));
+  if (kind === undefined) throw f.invalid("k");
+  return { inputs: f.mask("in"), ticks: f.u64("t"), kind };
 }
 
 // --- sync ---
 
-/** Parse the `sync count` response `clocks=1000000`. */
-export function parseSyncCount(data: string): number {
-  return new Fields("sync count", data, ["clocks"]).dec("clocks");
+function checkU32(what: string, value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
+    throw SdkError.invalidArgument(`${what} ${value} is not a u32`);
+  }
+}
+
+/**
+ * Build `sync master [<periodTick>]`. The range is the device's (`caps`
+ * `syncPeriodMin`..`syncPeriodMax`); the SDK leaves the check to the device,
+ * which answers `ERR BAD_PARAM`.
+ */
+export function syncMasterCommand(periodTick?: number): string {
+  if (periodTick === undefined) return "sync master";
+  checkU32("sync master period", periodTick);
+  return `sync master ${periodTick}`;
+}
+
+/** Build `sync period [<ticks>]`: a read without an argument, a set with one. */
+export function syncPeriodCommand(periodTick?: number): string {
+  if (periodTick === undefined) return "sync period";
+  checkU32("sync period", periodTick);
+  return `sync period ${periodTick}`;
+}
+
+/** Parse the `sync period` response `period_tick=150000`. */
+export function parseSyncPeriod(data: string): number {
+  return new Fields("sync period", data, ["period_tick"]).dec("period_tick", U32_MAX);
+}
+
+/**
+ * Build `sync start_at <time> [loop <repeat>]`: start the loaded pattern when
+ * the global time reaches `time` (ticks, a u64). `once` is sent without a
+ * repeat count (the device ignores one); `loop` needs 1-65535.
+ */
+export function syncStartAtCommand(time: number | bigint, mode: PatternMode, repeat = 0): string {
+  const wide = typeof time === "bigint" ? time : Number.isSafeInteger(time) ? BigInt(time) : -1n;
+  if (wide < 0n || wide > U64_MAX) {
+    throw SdkError.invalidArgument(`sync start_at time ${time} is not a u64`);
+  }
+  if (mode === "once") return `sync start_at ${wide}`;
+  if (!Number.isInteger(repeat) || repeat < 1 || repeat > U16_MAX) {
+    throw SdkError.invalidArgument(`sync start_at loop needs a repeat of 1-${U16_MAX}`);
+  }
+  return `sync start_at ${wide} loop ${repeat}`;
+}
+
+/**
+ * Parse the `sync status` response `state=locked gen=1 freq_ppm=+0.0000
+ * residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000
+ * start=idle`; a dropped start adds `start_reason=<reason>`.
+ */
+export function parseSyncStatus(data: string): SyncStatus {
+  const hasReason = data.split(/\s+/).some((t) => t.startsWith("start_reason="));
+  const keys = [
+    "state",
+    "gen",
+    "freq_ppm",
+    "residual_tick",
+    "holdover_ms",
+    "period_tick",
+    "seen_tick",
+    "start",
+  ];
+  const f = new Fields("sync status", data, hasReason ? [...keys, "start_reason"] : keys);
+  const state = syncServoFromName(f.raw("state"));
+  if (state === undefined) throw f.invalid("state");
+  const startName = f.raw("start");
+  let start: SyncStart;
+  if (startName === "dropped") {
+    if (!hasReason) throw f.invalid("start");
+    const reason = startDropReasonFromName(f.raw("start_reason"));
+    if (reason === undefined) throw f.invalid("start_reason");
+    start = { state: "dropped", reason };
+  } else if (
+    !hasReason &&
+    (startName === "idle" ||
+      startName === "scheduled" ||
+      startName === "armed" ||
+      startName === "started")
+  ) {
+    start = { state: startName };
+  } else {
+    // An unknown name, or a reason on a start that did not drop.
+    throw f.invalid("start");
+  }
+  const ppm = f.raw("freq_ppm");
+  const residual = f.raw("residual_tick");
+  if (!/^[+-]?\d+\.\d+$/.test(ppm)) throw f.invalid("freq_ppm");
+  const residualValue = Number(residual);
+  if (!/^[+-]?\d+$/.test(residual) || residualValue < -(2 ** 31) || residualValue >= 2 ** 31) {
+    throw f.invalid("residual_tick");
+  }
+  return {
+    state,
+    generation: f.dec("gen", U8_MAX),
+    freqPpm: Number(ppm),
+    residualTick: residualValue,
+    holdoverMs: f.dec("holdover_ms", U32_MAX),
+    periodTick: f.dec("period_tick", U32_MAX),
+    seenTick: f.dec("seen_tick", U32_MAX),
+    start,
+  };
 }
 
 // --- safety functions ---
@@ -572,10 +643,15 @@ export function parseExclGet(header: string, lines: readonly string[]): number[]
 
 // --- push events ---
 
-/** A push line of a name this SDK does not know. */
+/**
+ * A push line this SDK does not read: a name it does not know, or a `! TS`
+ * block of another version (`reason: "block_version"`, function-instance
+ * samples: valid traffic, not an error).
+ */
 export interface UnknownPushEvent {
   type: "unknown";
   raw: string;
+  reason?: "block_version";
 }
 
 /**
@@ -591,10 +667,36 @@ export function parsePushEvent(payload: string): PushEvent | UnknownPushEvent {
   const rest = spaceIdx < 0 ? "" : trimmed.slice(spaceIdx + 1);
 
   switch (kind) {
-    case "INPUT": {
-      const f = new Fields("INPUT event", rest, ["in", "t"]);
-      return { type: "input_change", inputs: f.mask("in"), timestampUs: f.dec("t") };
+    case "TS": {
+      // The block version tells the kind: 1 input events, 2 shift register
+      // samples. A version this SDK does not know is surfaced as `unknown`.
+      const decoded = decodeTsPayload(rest);
+      switch (decoded.kind) {
+        case "events":
+          return { type: "events", ...decoded.block };
+        case "shift":
+          return { type: "shift_samples", ...decoded.block };
+        case "other":
+          return { type: "unknown", raw: trimmed, reason: "block_version" };
+      }
+      break;
     }
+    case "BD":
+      return { type: "burst_data", ...decodeBurstPayload(rest) };
+    case "SEQ_DONE":
+      return { type: "seq_done", ...parseSeqDone(rest) };
+    case "BURST_DONE":
+      return { type: "burst_done", ...parseBurstDone(rest) };
+    case "UART_RX":
+      return { type: "uart_rx", ...parseUartRx(rest) };
+    case "UART_TX_DONE":
+      return { type: "uart_tx_done", function: parseUartTxDone(rest) };
+    case "SHIFT_CHANGE":
+      return { type: "shift_change", ...parseShiftChange(rest) };
+    case "CLK_DONE":
+      return { type: "clk_done", function: parseFnOnlyEvent("CLK_DONE event", rest) };
+    case "SERVO_DONE":
+      return { type: "servo_done", function: parseFnOnlyEvent("SERVO_DONE event", rest) };
     case "PATTERN_DONE":
       return {
         type: "pattern_done",

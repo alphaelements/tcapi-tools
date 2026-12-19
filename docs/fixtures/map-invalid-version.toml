@@ -1,5 +1,5 @@
-# Unsupported schema version (only 2 is accepted).
-# expected_error: unsupported version: expected 2, got 1
+# Unsupported schema version (only 3 is accepted).
+# expected_error: unsupported version: expected 3, got 1
 # expected_line: 4
 version = 1
 

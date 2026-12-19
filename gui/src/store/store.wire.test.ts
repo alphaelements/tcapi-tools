@@ -1,0 +1,480 @@
+// The store on the dio main wire: capabilities in Hz, timestamp rows in ticks
+// with a time kind, the event-block and stream-loss subscriptions, the sync
+// status and the map v3 apply, against a scripted backend.
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { FEATURES_ALL } from "../lib/features";
+
+type Handler = (args?: Record<string, unknown>) => unknown;
+const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
+let commands: Record<string, Handler> = {};
+const listeners = new Map<string, (payload: unknown) => void>();
+
+vi.mock("../lib/tauri", () => ({
+  tauriAvailable: true,
+  invoke: async (cmd: string, args?: Record<string, unknown>) => {
+    calls.push({ cmd, args });
+    const h = commands[cmd];
+    if (!h) throw `unexpected command ${cmd}`;
+    return h(args);
+  },
+  listen: async (event: string, handler: (payload: unknown) => void) => {
+    listeners.set(event, handler);
+    return () => {};
+  },
+}));
+
+vi.stubGlobal("requestAnimationFrame", () => 0);
+
+const { TcapiStore } = await import("./store");
+
+const PINS = {
+  flags: 0, direction: 0xfff, pull_up: 0, pull_down: 0x0c7ff000,
+  out_default: 0, out_polarity: 0, in_polarity: 0, edge: 0x0c7ff000,
+};
+
+function caps(features = FEATURES_ALL) {
+  return {
+    dio: 25, out: 12, in: 13, tick_hz: 150_000_000, pattern_tick_hz: 5_000_000,
+    pattern_max: 256, ring: 16384, sync_period_min: 1000, sync_period_max: 1_500_000_000,
+    features, evbuf: 16384, warp_max: 1_500_000_000,
+  };
+}
+
+const SYNC_LOCKED = {
+  state: "locked", generation: 2, freq_ppm: 1.2, residual_tick: -3, holdover_ms: 0,
+  period_tick: 150_000, seen_tick: 150_001, start: { state: "started" },
+};
+
+function healthy(overrides: Record<string, Handler> = {}) {
+  commands = {
+    disconnect: () => null,
+    connect: () => ({ uid: "u", device_number: 1, port: "/dev/x", version: "0.1.3" }),
+    get_version: () => ({ major: 0, minor: 1, patch: 3, protocol_version: 2 }),
+    get_caps: () => caps(),
+    map_get: () => ({ pins: PINS, fn_count: 3 }),
+    subscribe: () => null,
+    read_state: () => ({ inputs: 0, outputs: 0 }),
+    get_safety: () => ({
+      wdog_ms: 0, remaining_ms: 0, failsafe: false, cause: "none", usbsafe: false, excl: 0,
+    }),
+    excl_get: () => [],
+    ...overrides,
+  };
+}
+
+async function connect() {
+  TcapiStore.get().devices = [{ uid: "u", num: 1, port: "/dev/x", fw: "0.1.3" }];
+  await TcapiStore.connect("u");
+  expect(TcapiStore.get().connStatus).toBe("connected");
+  TcapiStore.startLoop();
+  return TcapiStore;
+}
+
+beforeEach(async () => {
+  calls.length = 0;
+  healthy();
+  await TcapiStore.disconnect();
+});
+
+describe("capabilities", () => {
+  it("are kept in Hz: tickHz and patternTickHz, with no nanosecond tick", async () => {
+    const S = (await connect()).get();
+    expect(S.capabilities?.tickHz).toBe(150_000_000);
+    expect(S.capabilities?.patternTickHz).toBe(5_000_000);
+    expect(S.capabilities?.syncPeriodMin).toBe(1000);
+    expect(S.capabilities?.syncPeriodMax).toBe(1_500_000_000);
+    expect(Object.keys(S.capabilities ?? {})).not.toContain("tickNs");
+    expect(Object.keys(S.capabilities ?? {})).not.toContain("tsResNs");
+  });
+
+  it("do not fail without the old nanosecond fields, and give the pattern tick in ns from Hz", async () => {
+    await connect();
+    expect(TcapiStore.patternTickHz()).toBe(5_000_000);
+    expect(TcapiStore.holdNs(5)).toBe(1000);
+  });
+
+  it("read the pin map and the function instance count of a v3 map view", async () => {
+    const S = (await connect()).get();
+    expect(S.map.direction).toBe(0xfff);
+    expect(S.fnCount).toBe(3);
+  });
+});
+
+describe("subscriptions", () => {
+  it("listens to the event blocks and the stream loss, and not to the old input event", async () => {
+    await connect();
+    expect(listeners.has("tcapi://input-events")).toBe(true);
+    expect(listeners.has("tcapi://stream-loss")).toBe(true);
+    expect(listeners.has("tcapi://input")).toBe(false);
+  });
+
+  it("puts the events of a block on the pins at their device time", async () => {
+    const store = await connect();
+    const S = store.get();
+    // GP12 is the first input of the rig map (channel 12).
+    listeners.get("tcapi://input-events")?.({
+      seq: 0, lost: 0, stall: false, end: false, timeKind: "local",
+      events: [
+        { ticks: 150_000, inputs: 0x1000 },
+        { ticks: 300_000, inputs: 0x0000 },
+      ],
+    });
+    expect(S.inputs).toBe(0);
+    expect(S.pinMeta[12].edges).toBe(2);
+    expect(S.pinMeta[12].value).toBe(0);
+  });
+
+  it("only moves the pins the map watches (a pin without edge capture is not in the block)", async () => {
+    healthy({
+      map_get: () => ({ pins: { ...PINS, edge: 0x00001000 | 0x00002000 }, fn_count: 0 }),
+    });
+    const store = await connect();
+    const S = store.get();
+    S.pinMeta[14].value = 1; // an input outside the edge mask keeps its level
+    listeners.get("tcapi://input-events")?.({
+      seq: 0, lost: 0, stall: false, end: false, timeKind: "local",
+      events: [{ ticks: 150, inputs: 0x1000 }],
+    });
+    expect(S.pinMeta[12].value).toBe(1);
+    expect(S.pinMeta[14].value).toBe(1);
+  });
+
+  it("names the time base of the events and re-anchors the time axis when it switches", async () => {
+    const store = await connect();
+    expect(store.get().streamKind).toBeNull();
+    listeners.get("tcapi://input-events")?.({
+      seq: 0, lost: 0, stall: false, end: false, timeKind: "local",
+      events: [{ ticks: 150_000, inputs: 0x1000 }],
+    });
+    expect(store.get().streamKind).toBe("local");
+    expect(store.get()._tsOffset).not.toBeNull();
+    // The servo locks: the time axis restarts on the master's time base.
+    listeners.get("tcapi://input-events")?.({
+      seq: 1, lost: 0, stall: false, end: false, timeKind: "global", events: [],
+    });
+    expect(store.get().streamKind).toBe("global");
+    expect(store.get()._tsOffset).toBeNull();
+  });
+
+  it("tells the user about a stream loss", async () => {
+    const store = await connect();
+    expect(store.get().streamLoss.notices).toEqual([]);
+    listeners.get("tcapi://stream-loss")?.({
+      kind: "seq_gap", stream: "inputs", expected: 1, got: 3, missing: 2,
+    });
+    const loss = store.get().streamLoss;
+    expect(loss.notices).toHaveLength(1);
+    expect(loss.notices[0]).toMatch(/2 blocks/);
+    expect(store.get().log.slice(-1)[0]).toMatchObject({ direction: "error" });
+  });
+
+  it("counts the events a block says the device lost, and its stall", async () => {
+    const store = await connect();
+    listeners.get("tcapi://input-events")?.({
+      seq: 1, lost: 7, stall: true, end: false, timeKind: "global", events: [],
+    });
+    const loss = store.get().streamLoss;
+    expect(loss.events).toBe(7);
+    expect(loss.notices.join(" ")).toMatch(/stall/i);
+    store.clearStreamLoss();
+    expect(store.get().streamLoss).toEqual({ events: 0, notices: [] });
+  });
+});
+
+describe("timestamp capture", () => {
+  it("asks ts_get only and keeps ticks and the time kind of every row", async () => {
+    healthy({
+      ts_get: () => ({
+        overflow: false,
+        events: [
+          { inputs: 0x1000, ticks: 150_000, time_kind: "local", timestamp_ns: 1_000_000 },
+          { inputs: 0, ticks: 9_000_000, time_kind: "global", timestamp_ns: 60_000_000 },
+          { inputs: 0x1000, ticks: 9_000_150, time_kind: "holdover", timestamp_ns: 60_001_000 },
+        ],
+      }),
+    });
+    const store = await connect();
+    await store.captureTs();
+    expect(calls.map((c) => c.cmd)).toContain("ts_get");
+    expect(calls.map((c) => c.cmd)).not.toContain("ts_get_reconciled");
+    const res = store.get().ts.result;
+    expect(res?.rows.map((r) => r.timeKind)).toEqual(["local", "global", "holdover"]);
+    expect(res?.rows[1]).toMatchObject({ ticks: 9_000_000, computedNs: 60_000_000 });
+    expect(res?.rows[0]).not.toHaveProperty("rawCount");
+    expect(res?.span).toBe(59_001_000);
+  });
+
+  it("stops the event stream before arming (the stream owns the engine) and restores it on disarm", async () => {
+    healthy({ ts_arm: () => null, ts_disarm: () => null });
+    const store = await connect();
+    calls.length = 0;
+    await store.armTs(0x1000, "rising");
+    expect(calls.map((c) => c.cmd)).toEqual(["subscribe", "ts_arm"]);
+    expect(calls[0].args).toEqual({ enable: false });
+    expect(store.get().ts.armed).toBe(true);
+    calls.length = 0;
+    await store.disarmTs();
+    expect(calls.map((c) => c.cmd)).toEqual(["ts_disarm", "subscribe"]);
+    expect(calls[1].args).toEqual({ enable: true });
+  });
+
+  it("keeps the Live choice made while armed and applies it at disarm", async () => {
+    healthy({ ts_arm: () => null, ts_disarm: () => null });
+    const store = await connect();
+    await store.armTs(0x1000, "rising");
+    calls.length = 0;
+    await store.setSubscribe(false);
+    expect(calls).toEqual([]);
+    await store.disarmTs();
+    expect(calls.map((c) => c.cmd)).toEqual(["ts_disarm"]);
+    expect(store.get().subscribed).toBe(false);
+    // And the other way: Live turned on while armed starts at disarm.
+    await store.armTs(0x1000, "rising");
+    await store.setSubscribe(true);
+    calls.length = 0;
+    await store.disarmTs();
+    expect(calls.map((c) => c.cmd)).toEqual(["ts_disarm", "subscribe"]);
+    expect(calls[1].args).toEqual({ enable: true });
+  });
+
+  it("does not turn the stream on at disarm when the user had it off", async () => {
+    healthy({ ts_arm: () => null, ts_disarm: () => null });
+    const store = await connect();
+    await store.setSubscribe(false);
+    calls.length = 0;
+    await store.armTs(0x1000, "rising");
+    await store.disarmTs();
+    expect(calls.map((c) => c.cmd)).toEqual(["ts_arm", "ts_disarm"]);
+  });
+});
+
+describe("sync status", () => {
+  it("reads every item of sync status", async () => {
+    healthy({ sync_status: () => SYNC_LOCKED });
+    const store = await connect();
+    await store.refreshSync();
+    const sync = store.get().sync;
+    expect(sync.error).toBeNull();
+    expect(sync.status).toEqual({
+      state: "locked", generation: 2, freqPpm: 1.2, residualTick: -3, holdoverMs: 0,
+      periodTick: 150_000, seenTick: 150_001, start: "started", startReason: null,
+    });
+  });
+
+  it("keeps the reason of a dropped start and has none otherwise", async () => {
+    healthy({
+      sync_status: () => ({ ...SYNC_LOCKED, start: { state: "dropped", reason: "not_locked" } }),
+    });
+    const store = await connect();
+    await store.refreshSync();
+    expect(store.get().sync.status).toMatchObject({ start: "dropped", startReason: "not_locked" });
+    commands.sync_status = () => ({ ...SYNC_LOCKED, start: { state: "idle" } });
+    await store.refreshSync();
+    expect(store.get().sync.status).toMatchObject({ start: "idle", startReason: null });
+  });
+
+  it("shows each servo state as itself", async () => {
+    const store = await connect();
+    for (const state of ["unsynced", "acquiring", "locked", "holdover"]) {
+      commands.sync_status = () => ({ ...SYNC_LOCKED, state });
+      await store.refreshSync();
+      expect(store.get().sync.status?.state).toBe(state);
+    }
+  });
+
+  it("sends the sync commands and refreshes the status after each", async () => {
+    healthy({
+      sync_status: () => SYNC_LOCKED,
+      sync_arm: () => null,
+      sync_master: () => null,
+      sync_start: () => null,
+      sync_stop: () => null,
+      sync_disarm: () => null,
+      sync_period: () => 15_000,
+    });
+    const store = await connect();
+    calls.length = 0;
+    await store.syncArm();
+    await store.syncMaster(15_000);
+    await store.syncStart();
+    await store.syncStop();
+    await store.syncDisarm();
+    await store.syncSetPeriod(15_000);
+    const sent = calls.map((c) => c.cmd).filter((c) => c !== "sync_status");
+    expect(sent).toEqual([
+      "sync_arm", "sync_master", "sync_start", "sync_stop", "sync_disarm", "sync_period",
+    ]);
+    expect(calls.find((c) => c.cmd === "sync_master")?.args).toEqual({ periodTick: 15_000 });
+    expect(calls.filter((c) => c.cmd === "sync_status")).toHaveLength(6);
+  });
+
+  it("shows a failed sync command and still reads the status", async () => {
+    healthy({
+      sync_status: () => SYNC_LOCKED,
+      sync_start: () => {
+        throw "device error: SYNC_STATE (invalid sync state transition)";
+      },
+    });
+    const store = await connect();
+    await store.syncStart();
+    expect(store.get().sync.error).toContain("SYNC_STATE");
+    expect(store.get().sync.status?.state).toBe("locked");
+  });
+});
+
+describe("map v3", () => {
+  it("replaces the whole map with the edited pin map (map_replace) and shows what the commit did", async () => {
+    healthy({
+      map_replace: () => [{ function: "pwm0", change: "removed" }],
+      read_state: () => ({ inputs: 0, outputs: 0 }),
+    });
+    const store = await connect();
+    await store.applyMap();
+    const set = calls.find((c) => c.cmd === "map_replace");
+    expect(set?.args).toMatchObject({ force: false });
+    expect(store.get().mapApplied).toBe(true);
+    expect(store.get().mapResult.changes).toEqual([{ function: "pwm0", change: "removed" }]);
+    expect(store.get().mapResult.error).toBeNull();
+  });
+
+  it("keeps every continuation line of a refusal, in order, and leaves the map unapplied", async () => {
+    const refusal =
+      "device error: BAD_MAP (map validation failed)\n  pin=7 owner=fn.pwm0\n  pin=8 owner=fn.pwm1";
+    healthy({
+      map_replace: () => {
+        throw refusal;
+      },
+    });
+    const store = await connect();
+    store.get().mapApplied = false;
+    await store.applyMap();
+    expect(store.get().mapApplied).toBe(false);
+    const lines = (store.get().mapResult.error ?? "").split("\n");
+    expect(lines).toEqual([
+      "device error: BAD_MAP (map validation failed)",
+      "  pin=7 owner=fn.pwm0",
+      "  pin=8 owner=fn.pwm1",
+    ]);
+  });
+
+  it("forces a commit only when asked", async () => {
+    healthy({ map_replace: () => [] });
+    const store = await connect();
+    await store.applyMap(true);
+    expect(calls.find((c) => c.cmd === "map_replace")?.args).toMatchObject({ force: true });
+  });
+
+  it("applies a map file with instances through map_apply_file", async () => {
+    healthy({
+      map_apply_file: () => [
+        { function: "pwm0", change: "added" },
+        { function: "clk0", change: "unchanged" },
+      ],
+      map_get: () => ({ pins: PINS, fn_count: 2 }),
+      map_usage: () => [],
+      caps_fn: () => [],
+    });
+    const store = await connect();
+    await store.applyMapFile("/mock/sample.toml", false);
+    expect(calls.find((c) => c.cmd === "map_apply_file")?.args).toEqual({
+      path: "/mock/sample.toml", force: false,
+    });
+    expect(store.get().mapResult.changes.map((c) => c.function)).toEqual(["pwm0", "clk0"]);
+    expect(store.get().fnCount).toBe(2);
+  });
+
+  it("refuses a version 2 file with the SDK's message and sends nothing else", async () => {
+    healthy({
+      map_apply_file: () => {
+        throw "/mock/old.toml:4: unsupported version: expected 3, got 2";
+      },
+    });
+    const store = await connect();
+    await store.applyMapFile("/mock/old.toml", false);
+    expect(store.get().mapResult.error).toContain("expected 3, got 2");
+    expect(calls.some((c) => c.cmd === "map_replace")).toBe(false);
+  });
+});
+
+describe("function instances", () => {
+  it("reads the kinds and what is left of each", async () => {
+    healthy({
+      caps_fn: () => [{ kind: "pwm", version: 1, signals: ["out"], pins: 0x7fffff, limits: [] }],
+      map_usage: () => [{ kind: "pwm", left: 8, buf_used: 0, buf_total: 192 }],
+    });
+    const store = await connect();
+    await store.refreshFunctions();
+    expect(store.get().functions.kinds.map((k) => k.kind)).toEqual(["pwm"]);
+    expect(store.get().functions.usage).toEqual([{ kind: "pwm", left: 8, bufUsed: 0, bufTotal: 192 }]);
+  });
+
+  it("sets, starts, reads and stops an instance through the backend", async () => {
+    healthy({
+      pwm_set: () => ({ requested: 25, actual: 25, error: 0, steps: 10000, step_ns: 6, freq_hz: 1000 }),
+      fn_start: () => null,
+      fn_stop: () => null,
+      fn_state: () => ({ running: true, actual: 25 }),
+    });
+    const store = await connect();
+    await store.fnSet("pwm", "pwm0", { freqHz: 1000, dutyPct: 25 });
+    expect(calls.find((c) => c.cmd === "pwm_set")?.args).toEqual({
+      id: "pwm0", freqHz: 1000, dutyPct: 25, pulseUs: null,
+    });
+    await store.fnStart("pwm", "pwm0");
+    expect(calls.find((c) => c.cmd === "fn_start")?.args).toEqual({ kind: "pwm", ids: ["pwm0"] });
+    expect(store.get().functions.states["pwm0"]).toEqual({ running: true, actual: 25 });
+    await store.fnStop("pwm", "pwm0");
+    expect(calls.find((c) => c.cmd === "fn_stop")?.args).toEqual({ kind: "pwm", ids: ["pwm0"] });
+  });
+
+  it("shows an ERR with its code, its data and its continuation lines", async () => {
+    healthy({
+      fn_start: () => {
+        throw "device error: BUSY (device is busy) fn=pwm0\n  detail=x";
+      },
+    });
+    const store = await connect();
+    await store.fnStart("pwm", "pwm0");
+    const error = store.get().functions.error ?? "";
+    expect(error).toContain("BUSY");
+    expect(error).toContain("fn=pwm0");
+    expect(error).toContain("\n  detail=x");
+  });
+});
+
+describe("a device of the old wire (HOST-013)", () => {
+  const OLD_WIRE =
+    "old wire firmware: `caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): " +
+    "dio=25 out=2 in=23 ts_res_ns=40; update the device firmware to the dio main wire";
+
+  it("fails the connection with the explicit error and shows no value", async () => {
+    healthy({
+      connect: () => {
+        throw OLD_WIRE;
+      },
+    });
+    TcapiStore.get().devices = [{ uid: "u", num: 1, port: "/dev/x", fw: "0.1.3" }];
+    await TcapiStore.connect("u");
+    const s = TcapiStore.get();
+    expect(s.connStatus).toBe("error");
+    expect(s.log.some((l) => l.direction === "error" && l.text.includes("old wire firmware"))).toBe(
+      true,
+    );
+    // Nothing of the device is kept: the connection is released again.
+    expect(calls.map((c) => c.cmd)).toContain("disconnect");
+    expect(calls.map((c) => c.cmd)).not.toContain("get_caps");
+  });
+
+  it("fails when the map get of the device answers v=2", async () => {
+    healthy({
+      map_get: () => {
+        throw "old wire firmware: `map get` answers v=2 (this SDK speaks v=3); update the device firmware to the dio main wire";
+      },
+    });
+    TcapiStore.get().devices = [{ uid: "u", num: 1, port: "/dev/x", fw: "0.1.3" }];
+    await TcapiStore.connect("u");
+    expect(TcapiStore.get().connStatus).toBe("error");
+    expect(TcapiStore.get().log.slice(-1)[0]?.text).toContain("old wire firmware");
+  });
+});

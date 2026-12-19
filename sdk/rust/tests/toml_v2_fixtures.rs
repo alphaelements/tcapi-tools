@@ -1,6 +1,7 @@
 //! Consistency check between `docs/config-files.md`, the reference evaluator
-//! below and `docs/fixtures/*.toml` (the TOML v2 canonical fixtures shared with
-//! the other repos via `scripts/sync-protocol-golden.sh`).
+//! below and `docs/fixtures/*.toml` (the TOML canonical fixtures shared with the
+//! other repos via `scripts/sync-protocol-golden.sh`: `map.toml` is schema v3,
+//! `pattern.toml` and `safety.toml` are schema v2).
 //!
 //! Three-way lock:
 //! * the evaluator result must equal each fixture's `# expected*` comments;
@@ -49,6 +50,11 @@ enum Loc<'a> {
     Group(usize),
     /// Key `name` inside exclusive group `n`; the group header if the key is absent.
     GroupKey(usize, &'a str),
+    /// The `[table.name]` section of a map file (`[fn.pwm0]`); the line of the key that
+    /// holds it for the inline spellings.
+    Named(&'a str, &'a str),
+    /// Key `key` inside the `[table.name]` section; the section header if the key is absent.
+    NamedKey(&'a str, &'a str, &'a str),
 }
 
 #[derive(Debug, PartialEq)]
@@ -110,6 +116,21 @@ impl<'a> Src<'a> {
             .map(|(i, _)| i)
     }
 
+    /// 0-based index of the header of `[table.name]` (the name bare or quoted).
+    fn named_header(&self, table: &str, name: &str) -> Option<usize> {
+        let (bare, quoted) = (format!("[{table}.{name}]"), format!("[{table}.\"{name}\"]"));
+        self.lines
+            .iter()
+            .position(|l| Self::is_code(l) && (l.trim() == bare || l.trim() == quoted))
+    }
+
+    /// The header of `[table.name]`, else the key that holds it, else the `table` key.
+    fn named_line(&self, table: &str, name: &str) -> Option<usize> {
+        self.named_header(table, name)
+            .or_else(|| self.key_line(name))
+            .or_else(|| self.key_line(table))
+    }
+
     /// Line of key `k` in the section whose header is at index `h`; `h` if absent.
     fn key_in_section(&self, h: usize, k: &str) -> usize {
         self.lines[h + 1..]
@@ -141,6 +162,11 @@ impl<'a> Src<'a> {
                 .nth_header("[[exclusive]]", n)
                 .map(|h| self.key_in_section(h, k))
                 .or_else(|| self.key_line("exclusive")),
+            Loc::Named(t, n) => self.named_line(t, n),
+            Loc::NamedKey(t, n, k) => self
+                .named_header(t, n)
+                .map(|h| self.key_in_section(h, k))
+                .or_else(|| self.named_line(t, n)),
         };
         idx.map_or(1, |i| i + 1)
     }
@@ -196,13 +222,14 @@ fn check_keys(
     Ok(())
 }
 
-fn check_version(s: &Src, t: &Table) -> Result<(), Fail> {
+/// `expected` is the one version the file kind accepts: 3 for `map.toml`, 2 for the others.
+fn check_version(s: &Src, t: &Table, expected: i64) -> Result<(), Fail> {
     match t.get("version") {
         None => s.fail(Loc::File, "missing key \"version\""),
-        Some(Value::Integer(2)) => Ok(()),
+        Some(Value::Integer(v)) if *v == expected => Ok(()),
         Some(Value::Integer(v)) => s.fail(
             Loc::Key("version"),
-            format!("unsupported version: expected 2, got {v}"),
+            format!("unsupported version: expected {expected}, got {v}"),
         ),
         Some(_) => s.fail(Loc::Key("version"), "version must be an integer"),
     }
@@ -210,12 +237,164 @@ fn check_version(s: &Src, t: &Table) -> Result<(), Fail> {
 
 // --------------------------------------------------------------------- map
 
-/// Returns the `# expected:` style summary of a map file.
-fn eval_map(src: &str) -> Result<String, Fail> {
+/// The evaluated map file in the form of the `# expected*:` comments.
+#[derive(Debug, PartialEq)]
+struct MapEval {
+    /// The `# expected:` mask summary.
+    masks: String,
+    /// One `# expected_fn:` line per `[fn.*]`, in file order.
+    fns: Vec<String>,
+    /// One `# expected_target:` line per `[target.*]`, in file order.
+    targets: Vec<String>,
+}
+
+/// The kinds of `caps fn`; the other kinds are errors.
+const FN_KINDS: [&str; 10] = [
+    "spi",
+    "i2c",
+    "pwm",
+    "servo",
+    "clk",
+    "clk_count",
+    "shift_in",
+    "shift_in_per",
+    "shift_out",
+    "uart",
+];
+
+/// Kinds with a continuous output: the only ones that have `autostart` and `safety`.
+const CONTINUOUS_KINDS: [&str; 4] = ["clk", "clk_count", "pwm", "servo"];
+
+/// A parameter value as an inline TOML value; `None` for a datetime, `nan` or `inf`.
+fn render(v: &Value) -> Option<String> {
+    Some(match v {
+        Value::String(x) => format!("{x:?}"),
+        Value::Integer(i) => i.to_string(),
+        Value::Float(x) if x.is_finite() => format!("{x:?}"),
+        Value::Boolean(b) => b.to_string(),
+        Value::Array(a) => {
+            let items: Option<Vec<_>> = a.iter().map(render).collect();
+            format!("[{}]", items?.join(", "))
+        }
+        Value::Table(t) if t.is_empty() => "{}".to_string(),
+        Value::Table(t) => {
+            let items: Option<Vec<_>> = t
+                .iter()
+                .map(|(k, v)| render(v).map(|r| format!("{k} = {r}")))
+                .collect();
+            format!("{{ {} }}", items?.join(", "))
+        }
+        Value::Float(_) | Value::Datetime(_) => return None,
+    })
+}
+
+fn eval_fn(s: &Src, name: &str, v: &Value) -> Result<String, Fail> {
+    let at = Loc::Named("fn", name);
+    if name.is_empty() {
+        return s.fail(at, "fn: a name must not be empty");
+    }
+    let Some(t) = v.as_table() else {
+        return s.fail(at, format!("fn.{name}: must be a table"));
+    };
+    let kind_at = Loc::NamedKey("fn", name, "kind");
+    let kind = match t.get("kind") {
+        None => return s.fail(at, format!("fn.{name}: missing key \"kind\"")),
+        Some(Value::String(k)) if FN_KINDS.contains(&k.as_str()) => k.as_str(),
+        Some(Value::String(k)) => {
+            return s.fail(kind_at, format!("fn.{name}: unknown kind \"{k}\""))
+        }
+        Some(_) => return s.fail(kind_at, format!("fn.{name}: kind must be a string")),
+    };
+    let continuous = CONTINUOUS_KINDS.contains(&kind);
+    let not_for_kind = |key: &str| {
+        s.fail::<()>(
+            Loc::NamedKey("fn", name, key),
+            format!("unknown key \"{key}\" for kind \"{kind}\" in fn.{name}"),
+        )
+    };
+    let (mut autostart, mut safety, mut params) = (None, None, Vec::new());
+    for (k, v) in t {
+        let at = Loc::NamedKey("fn", name, k);
+        match k.as_str() {
+            "kind" => {}
+            "autostart" => {
+                let Value::Boolean(b) = v else {
+                    return s.fail(at, format!("fn.{name}: autostart must be a boolean"));
+                };
+                if !continuous {
+                    return not_for_kind(k).map(|()| String::new());
+                }
+                autostart = Some(*b);
+            }
+            "safety" => {
+                let Some(w) = v.as_str().filter(|w| ["stop_low", "hold"].contains(w)) else {
+                    return s.fail(
+                        at,
+                        format!("fn.{name}: safety must be \"stop_low\" or \"hold\", got {v}"),
+                    );
+                };
+                if !continuous {
+                    return not_for_kind(k).map(|()| String::new());
+                }
+                safety = Some(w.to_string());
+            }
+            _ => match render(v) {
+                Some(r) => params.push(format!("{k}={r}")),
+                None => {
+                    return s.fail(
+                        at,
+                        format!("fn.{name}: {k} must not be a datetime, nan or inf"),
+                    )
+                }
+            },
+        }
+    }
+    let mut out = vec![format!("{name} kind={kind}")];
+    out.extend(autostart.map(|a| format!("autostart={a}")));
+    out.extend(safety.map(|w| format!("safety={w}")));
+    out.extend(params);
+    Ok(out.join(" "))
+}
+
+fn eval_target(s: &Src, name: &str, v: &Value) -> Result<String, Fail> {
+    let at = Loc::Named("target", name);
+    if name.is_empty() {
+        return s.fail(at, "target: a name must not be empty");
+    }
+    let Some(t) = v.as_table() else {
+        return s.fail(at, format!("target.{name}: must be a table"));
+    };
+    let text = |key: &str| match t.get(key) {
+        None => s.fail(at, format!("target.{name}: missing key \"{key}\"")),
+        Some(Value::String(x)) => Ok(format!("{x:?}")),
+        Some(_) => s.fail(
+            Loc::NamedKey("target", name, key),
+            format!("target.{name}: {key} must be a string"),
+        ),
+    };
+    let (profile, function) = (text("profile")?, text("fn")?);
+    let mut out = format!("{name} profile={profile} fn={function}");
+    for (k, v) in t
+        .iter()
+        .filter(|(k, _)| !["profile", "fn"].contains(&k.as_str()))
+    {
+        let Some(r) = render(v) else {
+            return s.fail(
+                Loc::NamedKey("target", name, k),
+                format!("target.{name}: {k} must not be a datetime, nan or inf"),
+            );
+        };
+        out.push_str(&format!(" {k}={r}"));
+    }
+    Ok(out)
+}
+
+/// Evaluates a `map.toml` (schema v3).
+fn eval_map(src: &str) -> Result<MapEval, Fail> {
     let s = Src::new(src);
     let t = s.parse(src)?;
-    check_version(&s, &t)?;
-    check_keys(&s, &t, &["version", "pins"], None, "")?;
+    check_version(&s, &t, 3)?;
+    check_keys(&s, &t, &["version", "pins", "fn", "target"], None, "")?;
     let empty = Table::new();
     let pins = match t.get("pins") {
         None => &empty,
@@ -313,10 +492,34 @@ fn eval_map(src: &str) -> Result<String, Fail> {
             edge |= bit;
         }
     }
-    Ok(format!(
+    let masks = format!(
         "dir=0x{dir:08x} pull_up=0x{up:08x} pull_down=0x{down:08x} out_default=0x{def:08x} \
          out_polarity=0x{opol:08x} in_polarity=0x{ipol:08x} edge=0x{edge:08x}"
-    ))
+    );
+    let section = |key: &str| match t.get(key) {
+        None => Ok(None),
+        Some(Value::Table(x)) => Ok(Some(x)),
+        Some(_) => s.fail(Loc::Key(key), format!("{key} must be a table")),
+    };
+    let fns = match section("fn")? {
+        Some(x) => x
+            .iter()
+            .map(|(n, v)| eval_fn(&s, n, v))
+            .collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let targets = match section("target")? {
+        Some(x) => x
+            .iter()
+            .map(|(n, v)| eval_target(&s, n, v))
+            .collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    Ok(MapEval {
+        masks,
+        fns,
+        targets,
+    })
 }
 
 // ----------------------------------------------------------------- pattern
@@ -354,7 +557,7 @@ fn ticks(s: &Src, step: usize, unit: &str, hold: &Value) -> Result<u32, Fail> {
 fn eval_pattern(src: &str) -> Result<Vec<String>, Fail> {
     let s = Src::new(src);
     let t = s.parse(src)?;
-    check_version(&s, &t)?;
+    check_version(&s, &t, 2)?;
     check_keys(&s, &t, &["version", "unit", "step"], None, "")?;
     let unit = match t.get("unit") {
         None => "tick",
@@ -605,7 +808,7 @@ fn eval_group(s: &Src, n: usize, g: &Value) -> Result<u32, Fail> {
 fn eval_safety(src: &str) -> Result<Safety, Fail> {
     let s = Src::new(src);
     let t = s.parse(src)?;
-    check_version(&s, &t)?;
+    check_version(&s, &t, 2)?;
     check_keys(
         &s,
         &t,
@@ -716,7 +919,14 @@ fn every_fixture_matches_its_expectation() {
         } else if is_map {
             let expected = annotations(&src, "expected");
             assert_eq!(expected.len(), 1, "{name}: needs exactly one `# expected:`");
-            assert_eq!(eval_map(&src).as_ref(), Ok(&expected[0]), "{name}");
+            let got = eval_map(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(got.masks, expected[0], "{name}");
+            assert_eq!(got.fns, annotations(&src, "expected_fn"), "{name}: fns");
+            assert_eq!(
+                got.targets,
+                annotations(&src, "expected_target"),
+                "{name}: targets"
+            );
         } else if is_safety {
             let expected = annotations(&src, "expected");
             assert_eq!(expected.len(), 1, "{name}: needs exactly one `# expected:`");
@@ -749,6 +959,10 @@ fn fixture_set_covers_required_cases() {
         "pattern-ns.toml",
         "pattern-us-max.toml",
         "map-invalid-version.toml",
+        "map-version-2.toml",
+        "map-fn-pwm.toml",
+        "map-fn-all-kinds.toml",
+        "map-fn-value-types.toml",
         "map-pull-conflict.toml",
         "map-out-with-pull.toml",
         "pattern-bad-unit.toml",

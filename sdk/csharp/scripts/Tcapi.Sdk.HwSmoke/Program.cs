@@ -33,15 +33,15 @@ using (var conn = Connection.Open(device.Port))
     var caps = conn.Caps();
     Console.WriteLine($"caps: {WireJson.Serialize(caps)} has_sync: {caps.HasSync}");
     Check(caps.Dio == Pins.DioChannels, "unexpected dio count");
-    Check(caps.TickNs == Pins.PatternTickNs, "unexpected pattern tick");
+    Check(caps.TickHz == 150_000_000, "unexpected tick_hz");
     Check(conn.Info().Uid == device.Uid, "info uid mismatch");
     Check(conn.Ping(0xC0FFEE) == 0xC0FFEE, "ping did not echo");
 
-    var originalMap = conn.MapGet();
+    var originalMap = conn.MapGet().Pins;
     Console.WriteLine("original map: " + WireJson.Serialize(originalMap));
 
-    conn.MapSet(testMap);
-    Check(conn.MapGet() == testMap, "map set not applied");
+    ApplyPins(conn, testMap);
+    Check(conn.MapGet().Pins == testMap, "map not applied");
     var applied = conn.Caps();
     Check(applied.Out == 12 && applied.In == 13, "caps do not follow the map");
 
@@ -86,19 +86,18 @@ using (var conn = Connection.Open(device.Port))
 
     conn.SyncMaster();
     conn.SyncStart();
-    var c1 = conn.SyncCount();
     Thread.Sleep(10);
-    var c2 = conn.SyncCount();
-    Console.WriteLine($"sync counts: {c1} -> {c2}");
-    Check(c2 > c1, "sync clock not advancing");
+    var syncStatus = conn.SyncStatus();
+    Console.WriteLine("sync status: " + WireJson.Serialize(syncStatus));
+    Check(syncStatus.PeriodTick == conn.SyncPeriod(), "sync period");
     conn.SyncStop();
     conn.SyncDisarm();
 
     var raw = conn.Raw("version");
     Check(raw.Count == 1 && raw[0].StartsWith("OK ", StringComparison.Ordinal), $"raw response: {string.Join(" | ", raw)}");
 
-    conn.MapSet(originalMap);
-    Check(conn.MapGet() == originalMap, "map restore failed");
+    ApplyPins(conn, originalMap);
+    Check(conn.MapGet().Pins == originalMap, "map restore failed");
 
     Console.WriteLine("hw_smoke: all steps passed");
 }
@@ -107,6 +106,14 @@ return 0;
 
 // Serial ports belonging to a Raspberry Pi Debugprobe (VID 2e8a / PID 000c),
 // resolved through /sys/class/tty the same way Discovery enumerates.
+// Replace the map with `map` (no function instance): stage, check, commit.
+static void ApplyPins(Connection conn, PinMap map)
+{
+    conn.MapStage(map.ToDraft());
+    conn.MapCheck();
+    _ = conn.MapCommit();
+}
+
 static List<string> DebugprobePorts()
 {
     var ports = new List<string>();

@@ -1,16 +1,15 @@
 //! High-level typed connection to one Tcapi-DIO device.
 
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use crate::discovery;
 use crate::error::{Result, SdkError};
 use crate::heartbeat::{self, Heartbeat};
 use crate::protocol;
-use crate::transport::{SharedTransport, TrafficHook, Transport};
+use crate::transport::{EventReceiver, SharedTransport, TrafficHook, Transport};
 use crate::types::{
-    Capabilities, DeviceInfo, EdgeMode, IoState, Pads, PatternMode, PatternStatus, PatternStep,
-    PinMap, PushEvent, ResetInfo, SafetyConfig, SafetyState, TimestampResult, TsStatus,
+    Capabilities, DeviceInfo, EdgeMode, IoState, MapView, Pads, PatternMode, PatternStatus,
+    PatternStep, ResetInfo, SafetyConfig, SafetyState, SyncStatus, TimestampResult, TsStatus,
     VersionInfo, PROTO_VERSION,
 };
 
@@ -22,7 +21,7 @@ use crate::types::{
 /// eager shutdown. Closing or dropping never sends a command and never
 /// changes the outputs (protocol-reference.md section 2).
 pub struct Connection {
-    transport: SharedTransport,
+    pub(crate) transport: SharedTransport,
     port_path: String,
     firmware: String,
 }
@@ -114,7 +113,8 @@ impl Connection {
         self.transport.ping(value)
     }
 
-    /// `caps` — device capabilities. Pre-v2 firmware fails to parse.
+    /// `caps` — device capabilities. A reply without `tick_hz` is the old wire
+    /// and fails with [`SdkError::OldWire`].
     pub fn caps(&mut self) -> Result<Capabilities> {
         let data = self.transport.command("caps")?;
         protocol::parse_caps(&data)
@@ -161,16 +161,12 @@ impl Connection {
 
     // --- pin map ---
 
-    /// `map get` — current pin map.
-    pub fn map_get(&mut self) -> Result<PinMap> {
+    /// `map get` — the digital I/O part of the current map and the number of
+    /// function instances. A `v=2` reply is the old wire and fails with
+    /// [`SdkError::OldWire`].
+    pub fn map_get(&mut self) -> Result<MapView> {
         let data = self.transport.command("map get")?;
         protocol::parse_map(&data)
-    }
-
-    /// `map set` from a typed [`PinMap`]; validated (R-M1) before sending.
-    pub fn map_set(&mut self, map: &PinMap) -> Result<()> {
-        self.transport.command(&protocol::map_set_command(map)?)?;
-        Ok(())
     }
 
     /// `map save` — persist the current map to flash.
@@ -288,18 +284,20 @@ impl Connection {
     }
 
     /// `ts get <max>` — retrieve captured events (counted multi-line read);
-    /// `max_events` must be 1-85, anything else is rejected locally.
-    /// Use [`crate::TimestampEvent::ns`] for the nanosecond value and
-    /// [`crate::reconcile`] for straddle correction across events.
+    /// `max_events` must be 1-63, anything else is rejected locally. Times
+    /// are device ticks ([`Capabilities::tick_hz`] per second) on the time
+    /// base each event's [`crate::TimeKind`] names; nothing is corrected on
+    /// the host.
     ///
     /// The returned [`TimestampResult::overflow`] is `true` if the FW
-    /// reported a ring overflow since the last `ts get` (FW v0.1.2+).
-    /// A single response carries at most 85 events, so draining a full
-    /// 256-event ring takes several calls.
+    /// reported a ring overflow since the last `ts get`. A single response
+    /// carries at most 63 events, so draining the ring takes several calls.
+    /// While `subscribe on` is in effect the device answers `ERR BUSY`.
     pub fn ts_get(&mut self, max_events: u16) -> Result<TimestampResult> {
-        let (data, lines) = self
-            .transport
-            .command_counted(&protocol::ts_get_command(max_events)?)?;
+        let (data, lines) = self.transport.command_counted_max(
+            &protocol::ts_get_command(max_events)?,
+            u64::from(max_events),
+        )?;
         let (count, overflow) = protocol::parse_ts_get_header(&data)?;
         if count as usize != lines.len() {
             return Err(SdkError::Parse(format!(
@@ -311,11 +309,7 @@ impl Connection {
             .iter()
             .map(|line| protocol::parse_ts_event_line(line))
             .collect::<Result<Vec<_>>>()?;
-        Ok(TimestampResult {
-            events,
-            reconciled: false,
-            overflow,
-        })
+        Ok(TimestampResult { events, overflow })
     }
 
     /// `ts disarm` — disarm capture and discard buffered events.
@@ -326,15 +320,22 @@ impl Connection {
 
     // --- events ---
 
-    /// Attach a push event subscriber. Events (`! INPUT` etc.) arrive on
-    /// the returned channel as they are received, including while other
-    /// commands are in flight.
+    /// Attach a push event subscriber. Events (`! TS` blocks, `! PATTERN_DONE`
+    /// etc.) arrive on the returned channel as they are received, including
+    /// while other commands are in flight. Input changes arrive as
+    /// [`PushEvent::Events`] blocks; losses the host finds (a gap in the block
+    /// numbers, an undecodable block, a full queue) arrive in order as
+    /// [`PushEvent::Loss`].
+    ///
+    /// The queue holds [`crate::transport::EVENT_QUEUE_CAPACITY`] pushes; a
+    /// receiver that falls further behind loses pushes, which is reported
+    /// ahead of the next push that fits.
     ///
     /// The SDK owns the device `subscribe` state: it is switched on when the
     /// first subscriber attaches and off once the last receiver has been
     /// dropped (noticed lazily, before the next command). Every subscriber
     /// gets every event.
-    pub fn subscribe_events(&mut self) -> Result<Receiver<PushEvent>> {
+    pub fn subscribe_events(&mut self) -> Result<EventReceiver> {
         self.transport.subscribe_events()
     }
 
@@ -346,31 +347,61 @@ impl Connection {
         Ok(())
     }
 
-    /// `sync master` — prepare as master.
-    pub fn sync_master(&mut self) -> Result<()> {
-        self.transport.command("sync master")?;
+    /// `sync master [<period_tick>]` — prepare as master. `None` uses the
+    /// device's default period; the accepted range is `caps`
+    /// `sync_period_min..=sync_period_max` (the device answers `BAD_PARAM`
+    /// outside it).
+    pub fn sync_master(&mut self, period_tick: Option<u32>) -> Result<()> {
+        self.transport
+            .command(&protocol::sync_master_command(period_tick))?;
         Ok(())
     }
 
-    /// `sync start` — start sync pulse + 1 MHz clock (master only).
+    /// `sync start` — start the sync pulses (master only).
     pub fn sync_start(&mut self) -> Result<()> {
         self.transport.command("sync start")?;
         Ok(())
     }
 
-    /// `sync stop` — stop clock output (master only).
+    /// `sync stop` — stop the sync pulses (master only).
     pub fn sync_stop(&mut self) -> Result<()> {
         self.transport.command("sync stop")?;
         Ok(())
     }
 
-    /// `sync count` — current sync clock count.
-    ///
-    /// Single-line response (`OK clocks=N`, no data lines follow) — uses the
-    /// plain read path, never the counted one.
-    pub fn sync_count(&mut self) -> Result<u64> {
-        let data = self.transport.command("sync count")?;
-        protocol::parse_sync_count(&data)
+    /// `sync status` — servo state, frequency estimate, periods and the fate
+    /// of the last `sync start_at`.
+    pub fn sync_status(&mut self) -> Result<SyncStatus> {
+        let data = self.transport.command("sync status")?;
+        protocol::parse_sync_status(&data)
+    }
+
+    /// `sync period` — the pulse period the device expects, in ticks.
+    pub fn sync_period(&mut self) -> Result<u32> {
+        let data = self
+            .transport
+            .command(&protocol::sync_period_command(None))?;
+        protocol::parse_sync_period(&data)
+    }
+
+    /// `sync period <ticks>` — set the expected pulse period (only while
+    /// unsynced, else `SYNC_STATE`). Returns the period now in effect.
+    pub fn sync_set_period(&mut self, period_tick: u32) -> Result<u32> {
+        let data = self
+            .transport
+            .command(&protocol::sync_period_command(Some(period_tick)))?;
+        protocol::parse_sync_period(&data)
+    }
+
+    /// `sync start_at <time> [loop <repeat>]` — run the loaded pattern when
+    /// the global time reaches `time` (ticks). Needs [`crate::Feature::StartAt`]
+    /// and a locked servo; a time that has passed is
+    /// [`SdkError::SyncStartPast`]. A dropped start shows in
+    /// [`Connection::sync_status`].
+    pub fn sync_start_at(&mut self, time: u64, mode: PatternMode, repeat: u16) -> Result<()> {
+        self.transport
+            .command(&protocol::sync_start_at_command(time, mode, repeat)?)?;
+        Ok(())
     }
 
     /// `sync disarm` — release sync state (safe in any state).
@@ -578,8 +609,11 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MapDocument;
     use crate::testutil::{pong_for, FakeDevice};
-    use crate::types::SafetyConfig;
+    use crate::types::{
+        PinMap, SafetyConfig, StartDropReason, SyncServo, SyncStart, TimeKind, TimestampEvent,
+    };
     use assert_matches::assert_matches;
 
     fn connect(
@@ -728,16 +762,36 @@ mod tests {
     }
 
     #[test]
-    fn ts_get_rejects_a_max_outside_1_to_85_without_sending() {
+    fn ts_get_rejects_a_max_outside_1_to_63_without_sending() {
         let (conn, dev) = connect(FW, |cmd| {
-            (cmd == "ts get 85").then(|| vec!["OK count=0 overflow=0".to_string()])
+            (cmd == "ts get 63").then(|| vec!["OK count=0 overflow=0".to_string()])
         });
         let mut conn = conn.unwrap();
-        for bad in [0, 86, 256] {
+        for bad in [0, 64, 85, 256] {
             assert_matches!(conn.ts_get(bad), Err(SdkError::InvalidArgument(_)), "{bad}");
         }
-        assert!(conn.ts_get(85).unwrap().events.is_empty());
-        assert_eq!(dev.commands(), ["version", "ts get 85"]);
+        assert!(conn.ts_get(63).unwrap().events.is_empty());
+        assert_eq!(dev.commands(), ["version", "ts get 63"]);
+    }
+
+    #[test]
+    fn ts_get_refuses_a_count_above_the_requested_max_or_63() {
+        for (max, header) in [
+            (5u16, "OK count=6 overflow=0"),
+            (5, "OK count=500 overflow=0"),
+            (63, "OK count=64 overflow=0"),
+        ] {
+            let reply = header.to_string();
+            let (conn, _dev) = connect(FW, move |cmd| {
+                (cmd == format!("ts get {max}")).then(|| vec![reply.clone()])
+            });
+            let mut conn = conn.unwrap();
+            assert_matches!(
+                conn.ts_get(max),
+                Err(SdkError::Parse(_)),
+                "{max} {header:?}"
+            );
+        }
     }
 
     #[test]
@@ -746,27 +800,193 @@ mod tests {
             (cmd == "ts get 5").then(|| {
                 vec![
                     "OK count=2 overflow=1".to_string(),
-                    "  in=0x00000005 c=1000 p=7 s=1".to_string(),
-                    "  in=0x0000000a c=2000 p=0 s=0".to_string(),
+                    "  in=0x00000005 t=1000000 k=1".to_string(),
+                    "  in=0x0000000a t=2000000 k=2".to_string(),
                 ]
             })
         });
         let result = conn.unwrap().ts_get(5).unwrap();
         assert!(result.overflow);
         assert_eq!(result.events.len(), 2);
-        assert_eq!(result.events[0].ns(40), 1_000_280);
-        assert_eq!(result.events[1].ns(40), 2_000_000);
+        assert_eq!(
+            result.events[0],
+            TimestampEvent {
+                inputs: 5,
+                ticks: 1_000_000,
+                kind: TimeKind::Global
+            }
+        );
+        assert_eq!(result.events[1].ticks, 2_000_000);
+        assert_eq!(result.events[1].kind, TimeKind::Holdover);
     }
 
     #[test]
     fn ts_status_reports_armed_pending_and_overflow() {
         let (conn, _dev) = connect(FW, |cmd| {
-            (cmd == "ts status").then(|| vec!["OK armed=1 pending=3 overflow=1".to_string()])
+            (cmd == "ts status")
+                .then(|| vec!["OK armed=1 pending=3 overflow=1 maxused=9".to_string()])
         });
         let status = conn.unwrap().ts_status().unwrap();
         assert_eq!(
-            (status.armed, status.pending, status.overflow),
-            (true, 3, true)
+            (
+                status.armed,
+                status.pending,
+                status.overflow,
+                status.maxused
+            ),
+            (true, 3, true, 9)
+        );
+    }
+
+    #[test]
+    fn caps_and_map_get_speak_the_new_wire() {
+        let (conn, _dev) = connect(FW, |cmd| match cmd {
+            "caps" => Some(vec![
+                "OK dio=25 out=0 in=25 tick_hz=150000000 pattern_tick_hz=5000000 \
+                pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 \
+                feat=0x000001ff evbuf=16384 warp_max=1500000000"
+                    .to_string(),
+            ]),
+            "map get" => Some(vec![
+                "OK v=3 fn_count=4 flags=0x00 dir=0x00000000 pu=0x00000000 \
+                pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff"
+                    .to_string(),
+            ]),
+            _ => None,
+        });
+        let mut conn = conn.unwrap();
+        let caps = conn.caps().unwrap();
+        assert_eq!(
+            (caps.tick_hz, caps.ring, caps.evbuf),
+            (150_000_000, 16384, 16384)
+        );
+        assert!(caps.has(crate::types::Feature::StartAt));
+        let view = conn.map_get().unwrap();
+        assert_eq!(view.fn_count, 4);
+        assert_eq!(view.pins, PinMap::default());
+    }
+
+    #[test]
+    fn apply_map_refuses_an_invalid_map_before_sending() {
+        let (conn, dev) = connect(FW, |_| None);
+        let mut conn = conn.unwrap();
+        let bad = MapDocument {
+            pins: PinMap {
+                flags: 1,
+                ..PinMap::default()
+            },
+            ..MapDocument::default()
+        };
+        assert_matches!(
+            conn.apply_map(&bad, false),
+            Err(SdkError::InvalidArgument(_))
+        );
+        assert_eq!(dev.commands(), ["version"]);
+    }
+
+    #[test]
+    fn apply_map_reports_a_rejected_commit_with_its_pin_list() {
+        let (conn, dev) = connect(FW, |cmd| {
+            if cmd.starts_with("map stage") {
+                Some(vec!["OK".to_string()])
+            } else if cmd == "map check" {
+                Some(vec!["OK count=0".to_string()])
+            } else {
+                (cmd == "map commit").then(|| {
+                    vec![
+                        "ERR BAD_MAP count=1".to_string(),
+                        "  pin=7 owner=fn.pwm0".to_string(),
+                    ]
+                })
+            }
+        });
+        let doc = MapDocument::default();
+        match conn.unwrap().apply_map(&doc, false).unwrap_err() {
+            SdkError::BadMap { details, .. } => {
+                assert_eq!(details[0].get("owner"), Some("fn.pwm0"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let sent = dev.commands();
+        assert!(sent.iter().any(|l| l == "map check"));
+        assert_eq!(sent.last().unwrap(), "map commit");
+        assert!(!sent.iter().any(|l| l.starts_with("map set")));
+    }
+
+    #[test]
+    fn sync_commands_send_the_documented_text() {
+        let status = "OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 \
+            period_tick=150000 seen_tick=150000 start=dropped start_reason=past";
+        let (conn, dev) = connect(FW, move |cmd| match cmd {
+            "sync status" => Some(vec![status.to_string()]),
+            "sync period" => Some(vec!["OK period_tick=150000".to_string()]),
+            "sync period 15000" => Some(vec!["OK period_tick=15000".to_string()]),
+            "sync master"
+            | "sync master 15000"
+            | "sync start"
+            | "sync stop"
+            | "sync arm"
+            | "sync disarm"
+            | "sync start_at 900"
+            | "sync start_at 900 loop 3" => Some(vec!["OK".to_string()]),
+            _ => None,
+        });
+        let mut conn = conn.unwrap();
+        conn.sync_master(None).unwrap();
+        conn.sync_master(Some(15_000)).unwrap();
+        conn.sync_start().unwrap();
+        conn.sync_stop().unwrap();
+        conn.sync_arm().unwrap();
+        conn.sync_disarm().unwrap();
+        assert_eq!(conn.sync_period().unwrap(), 150_000);
+        assert_eq!(conn.sync_set_period(15_000).unwrap(), 15_000);
+        conn.sync_start_at(900, PatternMode::Once, 0).unwrap();
+        conn.sync_start_at(900, PatternMode::Loop, 3).unwrap();
+        let st = conn.sync_status().unwrap();
+        assert_eq!(st.state, SyncServo::Locked);
+        assert_eq!(st.start, SyncStart::Dropped(StartDropReason::Past));
+        assert_eq!(
+            dev.commands()[1..],
+            [
+                "sync master",
+                "sync master 15000",
+                "sync start",
+                "sync stop",
+                "sync arm",
+                "sync disarm",
+                "sync period",
+                "sync period 15000",
+                "sync start_at 900",
+                "sync start_at 900 loop 3",
+                "sync status",
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_start_at_past_is_typed_and_a_zero_loop_is_refused_locally() {
+        let (conn, dev) = connect(FW, |cmd| {
+            (cmd == "sync start_at 1").then(|| vec!["ERR SYNC_START_PAST".to_string()])
+        });
+        let mut conn = conn.unwrap();
+        assert_matches!(
+            conn.sync_start_at(1, PatternMode::Once, 0),
+            Err(SdkError::SyncStartPast)
+        );
+        assert_matches!(
+            conn.sync_start_at(1, PatternMode::Loop, 0),
+            Err(SdkError::InvalidArgument(_))
+        );
+        assert_eq!(dev.commands(), ["version", "sync start_at 1"]);
+    }
+
+    #[test]
+    fn there_is_no_sync_count_on_the_wire() {
+        // The v2 `sync count` is gone: a device that still answers it is the
+        // old wire, and `sync status` of such a reply fails loudly.
+        assert_matches!(
+            protocol::parse_sync_status("clocks=1000000"),
+            Err(SdkError::Parse(_))
         );
     }
 
@@ -1092,7 +1312,7 @@ mod tests {
             });
             assert_matches!(
                 c.apply_safety(&full_cfg()),
-                Err(SdkError::BadParam),
+                Err(SdkError::BadParam { .. }),
                 "{fail_on}"
             );
             let mut want = vec!["version"];

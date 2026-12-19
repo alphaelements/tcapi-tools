@@ -1,14 +1,17 @@
 //! Push event and traffic-log forwarding: SDK channels → Tauri events.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
-use tcapi_sdk::{Heartbeat, PushEvent, TrafficDirection, TrafficHook};
+#[cfg(test)]
+use tcapi_sdk::{BlockStream, EventBlock, InputEvent, StreamLoss, TimeKind};
+use tcapi_sdk::{EventReceiver, Heartbeat, PushEvent, TrafficDirection, TrafficHook};
 
 /// One line of device traffic for the frontend command log.
 #[derive(Debug, Clone, Serialize)]
@@ -42,15 +45,54 @@ pub fn traffic_hook(app: AppHandle) -> TrafficHook {
 /// Map one push event to its Tauri event name and JSON payload.
 pub fn route(event: &PushEvent) -> (&'static str, Value) {
     match event {
-        PushEvent::InputChange { inputs, t_us } => (
-            "tcapi://input",
-            json!({ "inputs": inputs, "timestampUs": t_us }),
+        // One block of input changes (`subscribe on`): times are device ticks
+        // on the block's time base, inputs the logical word after each edge.
+        PushEvent::Events(block) => (
+            "tcapi://input-events",
+            json!({
+                "seq": block.seq,
+                "lost": block.lost,
+                "stall": block.stall,
+                "end": block.end,
+                "timeKind": block.kind,
+                "events": block
+                    .events
+                    .iter()
+                    .map(|e| json!({ "ticks": e.ticks, "inputs": e.inputs }))
+                    .collect::<Vec<_>>(),
+            }),
+        ),
+        // Events the host found missing (a gap in the block numbers, a block
+        // that did not decode, a full queue).
+        PushEvent::Loss(loss) => (
+            "tcapi://stream-loss",
+            // `StreamLoss` serializes to a plain JSON object; a serializer
+            // failure cannot happen for it, and `null` would show as such.
+            serde_json::to_value(loss).unwrap_or(Value::Null),
         ),
         PushEvent::PatternDone { loops } => ("tcapi://pattern-done", json!({ "loops": loops })),
         PushEvent::PatternTimeout { loops } => {
             ("tcapi://pattern-timeout", json!({ "loops": loops }))
         }
         PushEvent::Failsafe { cause } => ("tcapi://failsafe", json!({ "cause": cause.as_str() })),
+        // Events of function instances (shift samples, sequences, bursts,
+        // UART, clock and servo notices). The GUI has no screen for them
+        // yet; they go to the webview in the SDK's own tagged JSON form, so
+        // none is dropped on the way.
+        other @ (PushEvent::ShiftSamples(_)
+        | PushEvent::ShiftChange(_)
+        | PushEvent::ClkDone { .. }
+        | PushEvent::ServoDone { .. }
+        | PushEvent::SeqDone(_)
+        | PushEvent::UartRx(_)
+        | PushEvent::UartTxDone { .. }
+        | PushEvent::BurstData(_)
+        | PushEvent::BurstDone(_)) => (
+            "tcapi://function-event",
+            // The event types serialize to plain JSON objects; a serializer
+            // failure cannot happen, and `null` would show as such.
+            serde_json::to_value(other).unwrap_or(Value::Null),
+        ),
         PushEvent::Unknown { raw } => ("tcapi://unknown-event", json!({ "raw": raw })),
     }
 }
@@ -61,10 +103,10 @@ const FORWARDER_POLL: Duration = Duration::from_millis(100);
 /// Forward push events to the webview until the connection (and with it the
 /// sending side of the channel) is dropped or the returned flag is set.
 /// Ending the forwarder drops `rx`, which tells the SDK this subscriber is
-/// gone.
-pub fn spawn_forwarder(app: AppHandle, rx: Receiver<PushEvent>) -> Arc<AtomicBool> {
+/// gone; join the returned handle to know that has happened.
+pub fn spawn_forwarder(app: AppHandle, rx: EventReceiver) -> (Arc<AtomicBool>, JoinHandle<()>) {
     let stop = Arc::new(AtomicBool::new(false));
-    std::thread::spawn({
+    let thread = std::thread::spawn({
         let stop = Arc::clone(&stop);
         move || {
             while !stop.load(Ordering::Relaxed) {
@@ -79,7 +121,7 @@ pub fn spawn_forwarder(app: AppHandle, rx: Receiver<PushEvent>) -> Arc<AtomicBoo
             }
         }
     });
-    stop
+    (stop, thread)
 }
 
 /// How often the heartbeat monitor checks its stop flag and the heartbeat.
@@ -161,14 +203,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_change_routes_to_input_event() {
-        let (name, payload) = route(&PushEvent::InputChange {
-            inputs: 0x1F00,
-            t_us: 1_234_567,
-        });
-        assert_eq!(name, "tcapi://input");
-        assert_eq!(payload["inputs"], 0x1F00);
-        assert_eq!(payload["timestampUs"], 1_234_567);
+    fn event_block_routes_with_ticks_and_loss_counters() {
+        let (name, payload) = route(&PushEvent::Events(EventBlock {
+            seq: 4,
+            stall: true,
+            end: false,
+            lost: 5,
+            kind: TimeKind::Global,
+            events: vec![InputEvent {
+                ticks: 123_457,
+                inputs: 0x1F00,
+            }],
+        }));
+        assert_eq!(name, "tcapi://input-events");
+        assert_eq!(payload["seq"], 4);
+        assert_eq!(payload["lost"], 5);
+        assert_eq!(payload["stall"], true);
+        assert_eq!(payload["timeKind"], "global");
+        assert_eq!(payload["events"][0]["ticks"], 123_457);
+        assert_eq!(payload["events"][0]["inputs"], 0x1F00);
+    }
+
+    #[test]
+    fn stream_loss_routes_with_its_kind() {
+        let (name, payload) = route(&PushEvent::Loss(StreamLoss::SeqGap {
+            stream: BlockStream::Shift,
+            expected: 1,
+            got: 3,
+            missing: 2,
+        }));
+        assert_eq!(name, "tcapi://stream-loss");
+        assert_eq!(payload["kind"], "seq_gap");
+        assert_eq!(payload["stream"], "shift");
+        assert_eq!(payload["missing"], 2);
     }
 
     #[test]
@@ -201,6 +268,23 @@ mod tests {
         });
         assert_eq!(name, "tcapi://unknown-event");
         assert_eq!(payload["raw"], "WEIRD 1");
+    }
+
+    #[test]
+    fn function_events_route_in_the_sdks_tagged_form() {
+        let (name, payload) = route(&PushEvent::ClkDone {
+            function: "cnt0".to_string(),
+        });
+        assert_eq!(name, "tcapi://function-event");
+        assert_eq!(payload["type"], "clk_done");
+        assert_eq!(payload["function"], "cnt0");
+        let (name, payload) = route(&PushEvent::SeqDone(tcapi_sdk::SeqDone {
+            function: "i0".to_string(),
+            state: tcapi_sdk::JobState::Aborted,
+        }));
+        assert_eq!(name, "tcapi://function-event");
+        assert_eq!(payload["type"], "seq_done");
+        assert_eq!(payload["state"], "aborted");
     }
 
     // --- heartbeat monitor ---

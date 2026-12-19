@@ -91,7 +91,7 @@ public class PinMapTests
 {
     // The map of docs/sdk-api-design.md section 6 (a `map get` response).
     internal const string DocMapArgs =
-        "v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 "
+        "v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 "
         + "opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0";
 
     internal static readonly PinMap DocMap = new(
@@ -110,24 +110,68 @@ public class PinMapTests
     }
 
     [Fact]
-    public void ParseGetAndToSetArgsRoundTrip()
+    public void ParseMapReadsThePinsAndTheFunctionInstanceCount()
     {
-        var map = PinMap.ParseGet(DocMapArgs);
-        Assert.Equal(DocMap, map);
-        Assert.Equal(DocMapArgs, map.ToSetArgs());
+        var view = Protocol.ParseMap(DocMapArgs);
+        Assert.Equal(DocMap, view.Pins);
+        Assert.Equal(0, view.FnCount);
     }
 
     [Fact]
-    public void DefaultMapEncodesLikeMapDefaultResponse()
+    public void DefaultMapReadsLikeMapDefaultResponse()
     {
         // The `map get` response after `map default`, as recorded in the golden files.
         const string data =
-            "v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 "
+            "v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 "
             + "opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff";
-        Assert.Equal(data, PinMap.Default.ToSetArgs());
+        Assert.Equal(PinMap.Default, Protocol.ParseMap(data).Pins);
         Assert.Contains(
             "OK " + data,
             GoldenCorpus.Cases.SelectMany(c => c.Steps).SelectMany(s => s.Response));
+    }
+
+    [Fact]
+    public void StageCommandsOfTheDefaultMapAreRowsOfAtMost200Bytes()
+    {
+        var lines = PinMap.Default.ToStageCommands();
+        var rows = lines.Count - 1;
+        Assert.Equal($"map stage count={rows}", lines[0]);
+        for (var i = 0; i < rows; i++)
+        {
+            var prefix = $"map stage row={i} of={rows} data=";
+            Assert.StartsWith(prefix, lines[i + 1], StringComparison.Ordinal);
+            Assert.True(lines[i + 1].Length - prefix.Length <= Pins.StageRowDataBytes);
+            Assert.True(lines[i + 1].Length <= Protocol.MaxLineBytes);
+        }
+
+        var data = string.Join(';', lines.Skip(1).Select(l => l[(l.IndexOf("data=", StringComparison.Ordinal) + 5)..]));
+        Assert.StartsWith(
+            "version=3;[pins];GP0=dir=in,pull=down,invert=false,edge=true;GP1=", data,
+            StringComparison.Ordinal);
+        Assert.EndsWith("GP27=dir=in,pull=down,invert=false,edge=true", data, StringComparison.Ordinal);
+        Assert.Equal(2 + 25, data.Split(';').Length);
+    }
+
+    [Fact]
+    public void ADraftStatesEveryPinAndNoFunctionInstanceAndStagesToTheSameRows()
+    {
+        var draft = DocMap.ToDraft();
+        Assert.StartsWith("version=3;[pins];GP0=", draft, StringComparison.Ordinal);
+        Assert.DoesNotContain("[fn.", draft, StringComparison.Ordinal);
+        Assert.Equal(DocMap.ToStageCommands(), InstanceProtocol.MapStageLines(draft));
+        TestHelpers.AssertSdkThrows(
+            ErrorCode.InvalidArgument, () => (DocMap with { Flags = 1 }).ToDraft());
+    }
+
+    [Fact]
+    public void StageCommandsStateOutputsWithTheirDefaultAndPolarity()
+    {
+        var data = string.Join(';', DocMap.ToStageCommands().Skip(1)
+            .Select(l => l[(l.IndexOf("data=", StringComparison.Ordinal) + 5)..]));
+        Assert.Contains("GP0=dir=out,def=true,invert=false", data, StringComparison.Ordinal);
+        Assert.Contains("GP3=dir=out,def=false,invert=true", data, StringComparison.Ordinal);
+        Assert.Contains("GP4=dir=in,pull=up,invert=false,edge=true", data, StringComparison.Ordinal);
+        Assert.Contains("GP8=dir=in,pull=down,invert=true,edge=true", data, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -162,15 +206,15 @@ public class PinMapTests
     }
 
     [Fact]
-    public void ToSetArgsRefusesAnInvalidMap() =>
+    public void ToStageCommandsRefusesAnInvalidMap() =>
         TestHelpers.AssertSdkThrows(
-            ErrorCode.InvalidArgument, () => (DocMap with { Flags = 1 }).ToSetArgs());
+            ErrorCode.InvalidArgument, () => (DocMap with { Flags = 1 }).ToStageCommands());
 
     [Fact]
-    public void ParseGetRejectsAMapTheFirmwareWouldRefuse() =>
+    public void ParseMapRejectsAMapTheFirmwareWouldRefuse() =>
         TestHelpers.AssertSdkThrows(
             ErrorCode.Parse,
-            () => PinMap.ParseGet(DocMapArgs.Replace("dir=0x0000000f", "dir=0x0080000f")));
+            () => Protocol.ParseMap(DocMapArgs.Replace("dir=0x0000000f", "dir=0x0080000f")));
 }
 
 public class PatternStepTests
@@ -223,8 +267,9 @@ public class PatternStepTests
 public class CapabilitiesTests
 {
     private static Capabilities WithFeatures(uint features) =>
-        new(Dio: 25, Out: 2, In: 23, TsResNs: 40, TickNs: 200, PatternMax: 256, Ring: 256,
-            Features: features);
+        new(Dio: 25, Out: 2, In: 23, TickHz: 150_000_000, PatternTickHz: 5_000_000,
+            PatternMax: 256, Ring: 16384, SyncPeriodMin: 1000, SyncPeriodMax: 1_500_000_000,
+            Features: features, Evbuf: 16384, WarpMax: 1_500_000_000);
 
     [Fact]
     public void SyncAndResetFeatureBits()
@@ -236,31 +281,28 @@ public class CapabilitiesTests
         Assert.True(WithFeatures(0x3).HasSync && WithFeatures(0x3).HasReset);
         Assert.False(WithFeatures(0).HasSync || WithFeatures(0).HasReset);
     }
+
+    [Fact]
+    public void Bit8IsStartAtAndTheMaskCoversBits0To8()
+    {
+        Assert.Equal(0x100U, (uint)Feature.StartAt);
+        Assert.Equal(0x1ffU, FeatureBits.Mask);
+        Assert.Equal(9, FeatureBits.All.Count);
+        Assert.Equal(Feature.StartAt, FeatureBits.All[^1]);
+        Assert.True(WithFeatures(0x100).Has(Feature.StartAt));
+        Assert.False(WithFeatures(0xff).Has(Feature.StartAt));
+        Assert.Equal([Feature.Sync, Feature.StartAt], WithFeatures(0x101).FeatureList());
+        Assert.Equal([Feature.Excl], WithFeatures(0x200 | 0x08).FeatureList());
+    }
 }
 
-public class TimestampEventTests
+public class TimeKindTests
 {
     [Fact]
-    public void NsUsesTheResolutionFromCaps()
+    public void TheNumericValueIsTheWireCode()
     {
-        // The first event of the golden sync timestamp transcript: c=2 p=12 s=1.
-        var ev = new TimestampEvent(Inputs: 1, RawCount: 2, RawPhase: 12, SyncActive: true);
-        Assert.Equal(2 * 1000 + 12 * 40, ev.Ns(40));
-        Assert.Equal(2 * 1000 + 12 * 50, ev.Ns(50));
-    }
-
-    [Fact]
-    public void FreeRunningCountIsMicroseconds()
-    {
-        // A non-zero phase must be ignored when the sync clock is not running.
-        var ev = new TimestampEvent(Inputs: 0, RawCount: 107, RawPhase: 5, SyncActive: false);
-        Assert.Equal(107_000, ev.Ns(40));
-    }
-
-    [Fact]
-    public void LargestCountDoesNotOverflow()
-    {
-        var ev = new TimestampEvent(0, uint.MaxValue, 24, true);
-        Assert.Equal(uint.MaxValue * 1000L + 24 * 40, ev.Ns(40));
+        Assert.Equal(0, (int)TimeKind.Local);
+        Assert.Equal(1, (int)TimeKind.Global);
+        Assert.Equal(2, (int)TimeKind.Holdover);
     }
 }

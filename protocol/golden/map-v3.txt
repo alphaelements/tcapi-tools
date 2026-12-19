@@ -1,0 +1,382 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+
+# Unified pin map v3 (docs/20-pin-map.md): [pins] + [fn.*] + [target.*],
+# `caps fn`, `map usage`, `map fn`, and the stage/check/commit sequence that replaces
+# the v2 single-shot `map set`. Written ahead of the firmware (revision 6),
+# replayed against it since `vbus-fw-map` (revision 9: the numbers the
+# allocator and the device table decide, and four wire-format slips, were
+# corrected to what the firmware answers; see README "Revision log").
+# `map.txt` holds the digital-I/O-only cases (the text `map set` is gone, every
+# map there is applied with stage/commit); this file does not repeat those cases.
+
+# --- map get: v3 default map has v=3 and fn_count=0 ---
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+
+# --- caps fn: the advertised kinds, each one row ---
+# The clock output rows (`clk`, `clk_count`, pfn-fw-clock) state the range the driver enforces:
+# 0.5 Hz up to clk_sys / 5 (30 MHz at the default 150 MHz) and, for the counted kind, the
+# largest pulse count. SPEC-P3-CLK-001. The bus rows (`spi`, `i2c`, vbus-fw-burst) end with the
+# capacity of the on-board burst buffer in bytes, `burst_buf=`. SPEC-P3-BURST-001 AC2.
+> caps fn
+< OK count=6 next=6
+<   kind=spi ver=1 signals=sck,mosi,miso,cs pins=0x0c7fffff cs_max=4 freq_hz_min=1000 freq_hz_max=18750000 safety=n/a time=none burst_buf=8192
+<   kind=i2c ver=1 signals=sda,scl pins=0x0c7fffff freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 xfer_max=128 safety=n/a time=none burst_buf=8192
+<   kind=pwm ver=1 signals=out pins=0x007fffff share_group=pwm_slice freq_hz_min=9 freq_hz_max=25000000 duty_steps_min=10000 safety=stop_low time=pio tick_ns=6
+<   kind=servo ver=1 signals=out pins=0x007fffff share_group=pwm_slice period_ns_default=20000000 pulse_us_min=500 pulse_us_max=2500 step_ns=500 safety=stop_low time=none
+<   kind=clk ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 safety=stop_low time=none
+<   kind=clk_count ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 pulses_max=4294967295 safety=stop_low time=none
+
+# --- caps fn <from>: the page that starts at kind <from> (the next= of the page before) ---
+# A page holds the rows that fit one response payload (1024 bytes); the host asks again from next=
+# until an answer has none. SPEC-VBUS-CAPS-001, SPEC-P3-SHIFT-002 AC2 (the time= field of shift_in_per).
+> caps fn 6
+< OK count=4
+<   kind=shift_in ver=1 signals=clk,data,load pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 safety=n/a time=none
+<   kind=shift_in_per ver=1 signals=clk,data,load pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 period_us_min=100 period_us_max=20000000 safety=n/a time=pio tick_ns=6
+<   kind=shift_out ver=1 signals=clk,data,latch,oe,clear pins=0x0c7fffff bits_max=512 freq_hz_min=100 freq_hz_max=10000000 safety=stop_low time=none
+<   kind=uart ver=1 signals=tx,rx pins=0x0c7fffff baud_min=300 baud_max=1000000 format=8n1 safety=stop_high time=none
+
+# --- caps fn <from>: a start that is not an announced kind is refused ---
+> caps fn 10
+< ERR BAD_PARAM
+
+# --- caps fn: response never carries a single "max buses" count ---
+# SPEC-VBUS-CAPS-001 AC2
+> caps fn
+< OK count=6 next=6
+<   kind=spi ver=1 signals=sck,mosi,miso,cs pins=0x0c7fffff cs_max=4 freq_hz_min=1000 freq_hz_max=18750000 safety=n/a time=none burst_buf=8192
+<   kind=i2c ver=1 signals=sda,scl pins=0x0c7fffff freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 xfer_max=128 safety=n/a time=none burst_buf=8192
+<   kind=pwm ver=1 signals=out pins=0x007fffff share_group=pwm_slice freq_hz_min=9 freq_hz_max=25000000 duty_steps_min=10000 safety=stop_low time=pio tick_ns=6
+<   kind=servo ver=1 signals=out pins=0x007fffff share_group=pwm_slice period_ns_default=20000000 pulse_us_min=500 pulse_us_max=2500 step_ns=500 safety=stop_low time=none
+<   kind=clk ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 safety=stop_low time=none
+<   kind=clk_count ver=1 signals=out pins=0x0c7fffff freq_hz_min=0.5 freq_hz_max=30000000 pulses_max=4294967295 safety=stop_low time=none
+
+# --- map usage: left_<kind> on the empty map ---
+# left is what the allocator accepts next to the current map, the device's
+# instance capacity (8) included: three SPI buses (3 free state machines share
+# one 11-word program copy, 9 DMA channels / 2, 192 KB / 4 KB), one I2C bus
+# (each bus has its own 14-word copy: the second does not fit the 24 words of
+# PIO2's slot), eight hard PWM channels, three clock outputs (7 words each in the 24 words of
+# PIO2's slot), one UART (4 + 9 words, two state machines; the first one's 13 words leave 11, so a
+# second does not fit). buf_* are KB (the allocator's unit).
+# SPEC-VBUS-CAPS-001 AC3, SPEC-VBUS-RES-002 AC1
+> map usage
+< OK count=10
+<   kind=spi left=3 buf_used=0 buf_total=192
+<   kind=i2c left=1 buf_used=0 buf_total=192
+<   kind=pwm left=8 buf_used=0 buf_total=192
+<   kind=servo left=8 buf_used=0 buf_total=192
+<   kind=clk left=3 buf_used=0 buf_total=192
+<   kind=clk_count left=3 buf_used=0 buf_total=192
+<   kind=shift_in left=2 buf_used=0 buf_total=192
+<   kind=shift_in_per left=1 buf_used=0 buf_total=192
+<   kind=shift_out left=2 buf_used=0 buf_total=192
+<   kind=uart left=1 buf_used=0 buf_total=192
+
+# --- map stage: single-row map, then check reports no issues ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map check
+< OK count=0
+
+# --- map stage: row count mismatch is rejected before check/commit ---
+# SPEC-PFN-MAP-001 AC4/AC5
+> map stage count=2
+< OK
+> map stage row=0 of=2 data=version=3;[pins]
+< OK
+> map check
+< ERR BAD_PARAM
+> map commit
+< ERR BAD_PARAM
+
+# --- map stage then commit: a new function instance is reported added ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+
+# --- map commit of an unchanged instance after a second identical stage/check ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=unchanged
+
+# --- map check rejects a pin owned by two function instances (ERR BAD_MAP) ---
+# SPEC-VBUS-ALLOC-001 AC1/AC2, PFN-001 AC2
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   pin=7 owner=fn.pwm0
+> map commit
+< ERR BAD_MAP count=1
+<   pin=7 owner=fn.pwm0
+
+# --- map check reports every conflicting pin in one response, not one at a time ---
+# SPEC-VBUS-ALLOC-001 AC3 (resolved: all conflicts in a single ERR BAD_MAP, 20-pin-map.md section 10)
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7,GP8;;[fn.pwm2];kind=pwm;pin=GP8
+< OK
+> map check
+< ERR BAD_MAP count=2
+<   pin=7 owner=fn.pwm0
+<   pin=8 owner=fn.pwm1
+
+# --- a DIO pin already owned by a function instance cannot be re-declared in [pins] ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP7=dir=in;;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   pin=7 owner=fn.pwm0
+
+# --- write to a pin owned by a function instance is rejected and leaves the pin unchanged ---
+# `write` takes <val> <mask> (docs/30-usb-protocol.md 11.4); `state` answers in= and out=.
+# SPEC-VBUS-OWN-001 AC3
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+> write 0x00000080 0x00000080
+< ERR OWNED_BY_FN owner=fn.pwm0
+> state
+< OK in=0x00000000 out=0x00000000
+
+# --- outputs reset does not move a pin owned by a function instance ---
+# SPEC-VBUS-OWN-001 AC4
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+> outputs reset
+< OK
+> state
+< OK in=0x00000000 out=0x00000000
+
+# --- removing a function instance returns its pin to digital input with defaults ---
+# PFN-001 AC5
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=added
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins]
+< OK
+> map commit
+< OK count=1
+<   fn=pwm0 state=removed
+> map get
+< OK v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff
+
+# --- map fn: the list of the function instances (PFN-004 AC4, docs/30 section 11.4a) ---
+# No instance: an empty counted answer. A start given on the command line has to name an instance,
+# so `map fn 0` is refused when there is none.
+> map fn
+< OK count=0
+> map fn 0
+< ERR BAD_PARAM
+
+# --- map fn: one row per instance, in the order of the map: name, kind, the pin of each signal, running ---
+# `servo0` has autostart, so it runs; the others are stopped. The three rows are one page (no
+# next=). The rows add up to the fn_count of `map get`, which stays one line.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10;;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit
+< OK count=3
+<   fn=pwm0 state=added
+<   fn=uart0 state=added
+<   fn=servo0 state=added
+> map fn
+< OK count=3
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+<   fn=servo0 kind=servo out=GP8 running=1
+> map get
+< OK v=3 fn_count=3 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7ff87f def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ff87f
+
+# --- map fn <from>: the page that starts at instance <from>; <from> past the last instance is refused ---
+# (Every case starts on a fresh device: the three instances of the case above are committed again.)
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10;;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit
+< OK count=3
+<   fn=pwm0 state=added
+<   fn=uart0 state=added
+<   fn=servo0 state=added
+> map fn 0
+< OK count=3
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+<   fn=servo0 kind=servo out=GP8 running=1
+> map fn 2
+< OK count=1
+<   fn=servo0 kind=servo out=GP8 running=1
+> map fn 3
+< ERR BAD_PARAM
+> map fn 255
+< ERR BAD_PARAM
+> map fn 256
+< ERR BAD_PARAM
+> map fn 1 2
+< ERR BAD_PARAM
+
+# --- map fn follows the commit: a removed instance has no row, a started one runs ---
+# `servo0` runs, so removing it needs force. The refused commit changes nothing.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10;;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit
+< OK count=3
+<   fn=pwm0 state=added
+<   fn=uart0 state=added
+<   fn=servo0 state=added
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.uart0];kind=uart;tx=GP9;rx=GP10
+< OK
+> map commit
+< ERR BUSY fn=servo0
+> map fn
+< OK count=3
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+<   fn=servo0 kind=servo out=GP8 running=1
+> map commit force
+< OK count=3
+<   fn=pwm0 state=unchanged
+<   fn=uart0 state=unchanged
+<   fn=servo0 state=removed
+> map fn
+< OK count=2
+<   fn=pwm0 kind=pwm out=GP7 running=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins]
+< OK
+> map commit
+< OK count=2
+<   fn=pwm0 state=removed
+<   fn=uart0 state=removed
+> map fn
+< OK count=0
+
+# --- map commit of a running function instance without force is refused and leaves it running ---
+# `map get` reports the masks DIO really uses: GP7 belongs to servo0, so it is in
+# no mask (20-pin-map.md sections 5 and 6.2).
+# PFN-002 AC4
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.servo0];kind=servo;pin=GP7;autostart=true
+< OK
+> map commit
+< OK count=1
+<   fn=servo0 state=added
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit
+< ERR BUSY fn=servo0
+> map get
+< OK v=3 fn_count=1 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fff7f def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fff7f
+
+# --- map commit force applies the change to a running function instance ---
+# PFN-002 AC4
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.servo0];kind=servo;pin=GP7;autostart=true
+< OK
+> map commit
+< OK count=1
+<   fn=servo0 state=added
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.servo0];kind=servo;pin=GP8;autostart=true
+< OK
+> map commit force
+< OK count=1
+<   fn=servo0 state=changed
+
+# --- map check reports NO_RESOURCE with a user-facing resource name, not an internal one ---
+# A UART takes two state machines (TX, RX), PIO2 has three for functions: the
+# second UART is the first that does not fit. `need` = instances that want an
+# engine, `have` = instances placed before the one that failed (20-pin-map.md
+# section 7.3); reason is the fixed table word (`no_engine`), never an internal
+# name.
+# SPEC-VBUS-RES-001 AC1/AC2/AC3
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.uart0];kind=uart;tx=GP9;rx=GP10;;[fn.uart1];kind=uart;tx=GP11;rx=GP12;;[fn.uart2];kind=uart;tx=GP13;rx=GP14;;[fn.uart3];kind=uart;tx=GP15;rx=GP16
+< OK
+> map check
+< ERR NO_RESOURCE count=1
+<   fn=uart1 resource=engine need=4 have=1 reason=no_engine
+
+# --- an unchanged function instance's pattern/timestamp state is still reset by a successful commit ---
+# 20-pin-map.md section 8.4 (v2 map set behaviour retained)
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out
+< OK
+> map commit
+< OK count=0
+> pattern add 0x1:5 0x0:10
+< OK total=2
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];GP0=dir=out
+< OK
+> map commit
+< OK count=0
+> pattern status
+< OK state=idle step=0 loops=0 total=0
+
+# --- a v2-format map file is rejected outright, not silently reset to default ---
+# 20-pin-map.md section 10 decision: no v2-to-v3 conversion
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=2;[pins];GP0=dir=out
+< OK
+> map check
+< ERR BAD_MAP version
+> map commit
+< ERR BAD_MAP version

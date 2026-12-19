@@ -1,0 +1,835 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+
+# Shift register function instances of kind `shift_in`, `shift_in_per` and `shift_out` (PFN-011,
+# PFN-012, docs/30-usb-protocol.md sections 16.4 and 16.5): `shift cfg/get/set/update/start/stop/
+# read` and the event `! SHIFT_CHANGE`. Written together with the firmware (pfn-fw-shift) and
+# replayed against it (README "Revision log", revision 13); the periodic output kind
+# `shift_out_per` has no driver in the firmware and answers ERR NO_RESOURCE.
+#
+# The instances come from the map (`map stage` / `map commit`): `clk`, `data` and `load` (input) or
+# `latch` (output), the `load` / `latch` pin optional, and for an output the auxiliary pins `oe`
+# and `clear`. Everything else is set at run time with `shift cfg <id> key=value ...` (a key left
+# out keeps its value; a refused request changes nothing) and answers what the programs make of
+# it: the actual clock frequency and the latch times in clk_sys cycles (whole state machine
+# ticks, rounded up). `shift get <id>` captures an input (`bits=<n> value=0x<hex>`, exactly
+# ceil(n / 4) upper-case digits) and answers the shadow of an output (`... source=shadow`: what
+# was sent last, not a read back from the part). `shift set <id> [bits=<n>] value=0x<hex>` sends
+# an output and enables its outputs (the `oe` pin); `shift update <id> bit=<n> value=<0|1>`
+# changes one bit of the shadow and sends all of it again; `shift stop` disables the outputs
+# (`oe` to its disabled level) and keeps the shadow. `shift start <id> [period_us=<n>]
+# [notify_on_change=<bool>] [stable_reads=<n>]` starts the periodic capture of a `shift_in_per`
+# instance, `shift read <id> [max=<n>]` hands out its samples (`k` is the number of the period,
+# `t` the time in ticks of 150 MHz: the start plus k periods) and the number of periods lost since
+# the last read in `overflow=`.
+#
+# The harness hangs a model of a 74HC165 or a 74HC595 on the wires of a clock pin with
+# `~ shift_part` and reads what the wires and the part show with `~ expect_shift`
+# (protocol/golden/README.md). The part is real about the first bit: a 74HC165 shows it before the
+# first clock edge, so a controller that waits for the first edge reads everything shifted by one
+# bit. Time moves with `~ advance`; a command takes no time.
+
+# --- shift_get_reads_a_165_of_any_width ---
+# SPEC-P3-SHIFT-001 AC1: exactly the bit count is clocked and returned, from 1 to 512 bits; the
+# value has every digit (ceil(n / 4) of them).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11;load=GP12
+< OK
+> map commit
+< OK count=1
+<   fn=keys0 state=added
+~ shift_part clk=10 kind=in bits=16 value=0xABCD
+> shift cfg keys0 bits=16 clk_freq_hz=5000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift get keys0
+< OK bits=16 value=0xABCD
+~ expect_shift clk=10 clocks=16 transfers=1 latch_events=1
+~ shift_part clk=10 kind=in bits=1 value=0x1
+> shift cfg keys0 bits=1
+< OK bits=1 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift get keys0
+< OK bits=1 value=0x1
+~ expect_shift clk=10 clocks=1 transfers=2
+~ shift_part clk=10 kind=in bits=33 value=0x1ABCD0001
+> shift cfg keys0 bits=33
+< OK bits=33 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift get keys0
+< OK bits=33 value=0x1ABCD0001
+~ expect_shift clk=10 clocks=33 transfers=3
+
+# --- shift_get_at_the_largest_width_and_beyond ---
+# SPEC-P3-SHIFT-001 AC1, pfn-gate D3: 512 bits (64 bytes, 128 hex digits) is the largest transfer;
+# one more is ERR BAD_PARAM and changes nothing.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keys1];kind=shift_in;clk=GP10;data=GP11;load=GP12
+< OK
+> map commit
+< OK count=1
+<   fn=keys1 state=added
+~ shift_part clk=10 kind=in bits=512 value=0xABCD00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000FF
+> shift cfg keys1 bits=512 clk_freq_hz=5000000
+< OK bits=512 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift get keys1
+< OK bits=512 value=0xABCD00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000FF
+~ expect_shift clk=10 clocks=512
+> shift cfg keys1 bits=513
+< ERR BAD_PARAM
+> shift cfg keys1 bits=0
+< ERR BAD_PARAM
+> shift cfg keys1
+< OK bits=512 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+
+# --- shift_get_bit_order_and_clock_settings ---
+# SPEC-P3-SHIFT-001 AC4: the bit order, the clock idle level, the edge the part shifts at and the
+# frequency are the ones configured. LSB first reads the first bit on the wire (the part's highest
+# input) as bit 0. An idle-high clock with a falling shifting edge is the native program on an
+# inverted pad; a part that shifts at the falling edge of an idle-low clock is read at the end of
+# the pulse.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11;load=GP12
+< OK
+> map commit
+< OK count=1
+<   fn=keys0 state=added
+~ shift_part clk=10 kind=in bits=16 value=0xABCD
+> shift cfg keys0 bits=16 bit_order=lsb_first clk_freq_hz=5000000
+< OK bits=16 bit_order=lsb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift get keys0
+< OK bits=16 value=0xB3D5
+~ shift_part clk=10 edge=falling
+> shift cfg keys0 bit_order=msb_first clk_idle=high sample_edge=falling
+< OK bits=16 bit_order=msb_first clk_idle=high sample_edge=falling clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift get keys0
+< OK bits=16 value=0xABCD
+~ expect_shift clk=10 idle=high freq_hz=5000000
+> shift cfg keys0 clk_idle=low
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=falling clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=4
+> shift get keys0
+< OK bits=16 value=0xABCD
+~ expect_shift clk=10 idle=low
+> shift cfg keys0 clk_freq_hz=1000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=falling clk_freq_hz=1000000 actual_hz=1000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=20
+> shift get keys0
+< OK bits=16 value=0xABCD
+~ expect_shift clk=10 freq_hz=1000000
+
+# --- shift_get_first_bit_before_the_first_clock ---
+# SPEC-P3-SHIFT-001 AC3: a 74HC165 shows its first bit before the first clock edge (`preload=true`,
+# the default). Read after the first edge, the same part comes out shifted by exactly one bit
+# (0xABCD << 1, a 0 in at the end); a part that shows the first bit only after the first clock
+# needs `preload=false`. A part that shifts at the trailing edge cannot be read after it. A read at
+# the end of the pulse needs 4 cycles between the latch and the first clock, one before the
+# leading edge needs the idle phase and 4.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11;load=GP12
+< OK
+> map commit
+< OK count=1
+<   fn=keys0 state=added
+~ shift_part clk=10 kind=in bits=16 value=0xABCD
+> shift cfg keys0 bits=16 clk_freq_hz=5000000 preload=false
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=false latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=4
+> shift get keys0
+< OK bits=16 value=0x579A
+~ shift_part clk=10 first_visible=0
+> shift get keys0
+< OK bits=16 value=0xABCD
+> shift cfg keys0 sample_edge=falling
+< ERR BAD_PARAM
+> shift cfg keys0 preload=true
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+
+# --- shift_cfg_latch_timing_is_kept_to_the_cycle ---
+# SPEC-P3-SHIFT-001 AC2: the latch polarity, the pulse width and the time from the end of the
+# latch to the first clock edge are kept to one clk_sys cycle while the state machine runs at
+# divider 1 (a clock of 4.7 MHz or more). Below that a tick is `div` cycles and a time is
+# rounded up to a whole tick: the answer says what the program makes. A time the program cannot
+# make is ERR BAD_PARAM, a gap shorter than the program's minimum is raised to it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11;load=GP12
+< OK
+> map commit
+< OK count=1
+<   fn=keys0 state=added
+~ shift_part clk=10 kind=in bits=8 value=0xA5
+> shift cfg keys0 bits=8 clk_freq_hz=5000000 latch_width_cycles=7 latch_to_clock_cycles=60
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=7 latch_to_clock_cycles=60
+> shift get keys0
+< OK bits=8 value=0xA5
+~ expect_shift clk=10 latch_events=1 latch_width_cycles=7 latch_to_clock_cycles=60 latch=low
+> shift cfg keys0 latch_width_cycles=16 latch_to_clock_cycles=1 latch_polarity=active_high
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_high latch_width_cycles=16 latch_to_clock_cycles=19
+> shift get keys0
+< OK bits=8 value=0xA5
+~ expect_shift clk=10 latch_width_cycles=16 latch_to_clock_cycles=19 latch=high
+> shift cfg keys0 latch_width_cycles=17
+< ERR BAD_PARAM
+> shift cfg keys0 clk_freq_hz=1000000 latch_width_cycles=7
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=1000000 actual_hz=1000000 preload=true latch_polarity=active_high latch_width_cycles=10 latch_to_clock_cycles=95
+> shift cfg keys0 latch_width_cycles=81
+< ERR BAD_PARAM
+
+# --- shift_get_without_a_load_pin_makes_no_latch_pulse ---
+# SPEC-P3-SHIFT-003 AC3: an instance without a `load` pin reads without a latch pulse (a part
+# whose outputs are always shown, or a latch the host controls); the clock starts after the same
+# time.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11
+< OK
+> map commit
+< OK count=1
+<   fn=keys0 state=added
+~ shift_part clk=10 kind=in bits=8 value=0x3C
+> shift cfg keys0 bits=8 clk_freq_hz=5000000
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift get keys0
+< OK bits=8 value=0x3C
+~ expect_shift clk=10 clocks=8 latch_events=0
+
+# --- shift_start_samples_every_period_with_the_time_of_the_period ---
+# SPEC-P3-SHIFT-002 AC1: every period the machine reads all bits; the sample carries the number of
+# the period (`k`) and the time (`t`, ticks of 150 MHz: the start plus k periods of 150000 ticks).
+# 3.5 ms after the start at 1 ms the periods 0..3 have been sampled. The machine belongs to the
+# ticker while it runs: a one-shot `shift get` is ERR BUSY.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=16 value=0xABCD
+> shift cfg keyp bits=16 clk_freq_hz=5000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+~ advance us=1000
+> shift start keyp period_us=1000
+< OK
+~ expect_shift clk=14 running=1
+~ advance us=3500
+> shift read keyp max=10
+< OK count=4 overflow=0
+<   bits=16 value=0xABCD t=150000 k=0
+<   bits=16 value=0xABCD t=300000 k=1
+<   bits=16 value=0xABCD t=450000 k=2
+<   bits=16 value=0xABCD t=600000 k=3
+> shift read keyp
+< OK count=0 overflow=0
+> shift get keyp
+< ERR BUSY
+> shift stop keyp
+< OK
+~ expect_shift clk=14 running=0
+> shift get keyp
+< OK bits=16 value=0xABCD
+
+# --- shift_read_tells_the_periods_that_were_lost ---
+# SPEC-P3-SHIFT-002 AC2: a sample the ring had no room for (32 samples) and a period whose
+# capture could not start (the state machine was still busy with the one before) are both counted,
+# and the count is told once, with the next read. `max=` limits the lines; the rest stays.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=8 value=0x5A
+> shift start keyp period_us=1000
+< OK
+~ advance us=39500
+> shift read keyp max=1
+< OK count=1 overflow=8
+<   bits=8 value=0x5A t=1200000 k=8
+> shift read keyp max=2
+< OK count=2 overflow=0
+<   bits=8 value=0x5A t=1350000 k=9
+<   bits=8 value=0x5A t=1500000 k=10
+> shift stop keyp
+< OK
+> shift cfg keyp bits=512 clk_freq_hz=100000
+< OK bits=512 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=100000 actual_hz=100000 preload=true latch_polarity=active_low latch_width_cycles=50 latch_to_clock_cycles=950
+~ shift_part clk=14 kind=in bits=512 value=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+> shift start keyp period_us=1000
+< OK
+~ advance us=20500
+> shift read keyp max=1
+< OK count=1 overflow=15
+<   bits=512 value=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF t=5925000 k=0
+
+# --- shift_start_refuses_what_is_not_a_request ---
+# A period outside 100 us .. 20 s, a bad `stable_reads` and an option that does not exist are
+# ERR BAD_PARAM; a second start is ERR BUSY, and so is a new configuration while it runs.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+> shift start keyp period_us=99
+< ERR BAD_PARAM
+> shift start keyp period_us=20000001
+< ERR BAD_PARAM
+> shift start keyp stable_reads=0
+< ERR BAD_PARAM
+> shift start keyp stable_reads=256
+< ERR BAD_PARAM
+> shift start keyp notify_on_change=1
+< ERR BAD_PARAM
+> shift start keyp bogus=1
+< ERR BAD_PARAM
+~ expect_shift clk=14 running=0
+> shift start keyp period_us=100
+< OK
+> shift start keyp
+< ERR BUSY
+> shift cfg keyp bits=16
+< ERR BUSY
+
+# --- shift_start_notify_on_change_tells_a_change_after_stable_reads_equal_reads ---
+# SPEC-P3-SHIFT-003 AC1/AC2: with `notify_on_change=true` the samples are not kept; a change is
+# told once the value was read `stable_reads` (here 2) times in a row, with the bits that differ
+# from the state told before. The first stable state is told with every bit marked (the host
+# learns where it starts). One read of another value (a glitch) is no change. The time is that
+# of the read that completed the change.
+# NOT MEASURED ON THE BENCH: pfn-s3 did not exercise the stable-read detector (docs/30 16.4 AC6);
+# this transcript pins the simulator's model of it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=16 value=0xABCD
+> shift cfg keyp bits=16 clk_freq_hz=5000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> shift start keyp period_us=1000 notify_on_change=true stable_reads=2
+< OK
+~ advance us=1500
+< ! SHIFT_CHANGE fn=keyp value=0xABCD changed=0xFFFF t=150000
+~ advance us=3000
+~ shift_part clk=14 value=0xABC9
+~ advance us=2000
+< ! SHIFT_CHANGE fn=keyp value=0xABC9 changed=0x0004 t=900000
+> shift read keyp
+< OK count=0 overflow=0
+~ shift_part clk=14 value=0xABCD
+~ advance us=1000
+~ shift_part clk=14 value=0xABC9
+~ advance us=3000
+> shift stop keyp
+< OK
+
+# --- shift_samples_ride_the_event_stream ---
+# SPEC-P3-SHIFT-002 AC3: while `subscribe on` runs, the samples of a periodic input leave as shift
+# blocks (docs/30 section 14.12): `! TS <base64>` lines whose first byte is 0x20 (version 2). The
+# stream owns the samples then: `shift read` is ERR BUSY and takes nothing.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=16 value=0xABCD
+> shift cfg keyp bits=16 clk_freq_hz=5000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> subscribe on
+< OK
+~ advance us=1000
+> shift start keyp period_us=1000
+< OK
+~ advance us=3500
+< ! TS IAAABGtleXAQAAQAAPCTCQCrzQHwkwmrzQHwkwmrzQHwkwmrzQ==
+> shift read keyp
+< ERR BUSY
+> shift stop keyp
+< OK
+> subscribe off
+< ! TS EgAAAAAAAAAA
+< OK
+> shift read keyp
+< OK count=0 overflow=0
+
+# --- shift_stream_tells_the_lost_periods_and_cuts_a_block_where_it_is_full ---
+# SPEC-P3-SHIFT-002 AC2 and AC3: the periods lost (here 8: the ring of 32 samples was full) are
+# told in `lost` of the block that carries the samples after them. A block holds the samples that
+# fit 384 bytes (22 of 8 bits); the 10 that are left wait for the timer (2 ms after the last
+# send) like the pin blocks do, and leave with the 2 that came meanwhile.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=8 value=0x5A
+> subscribe on
+< OK
+> shift start keyp period_us=1000
+< OK
+~ advance us=39500
+< ! TS IAAABGtleXAIABYIAICfSQhaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwla
+~ advance us=1999
+~ advance us=1
+< ! TS IAEABGtleXAIAAwAAKDUkgIeWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVo=
+> shift stop keyp
+< OK
+> subscribe off
+< ! TS EgAAAAAAAAAA
+< OK
+
+# --- shift_stream_waits_while_the_host_does_not_read ---
+# The host stops reading: the stream sends nothing and the samples wait in the ring of the instance
+# (it holds 32). The periods that did not fit are told in `lost` once the host reads again, with
+# the samples that are left. Nothing is dropped on the way. `subscribe off` sends what is still in
+# the ring (10 samples) ahead of the `END` block of the pins, which stays the last block.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=8 value=0x5A
+> subscribe on
+< OK
+> shift start keyp period_us=1000
+< OK
+~ host_read 0
+~ advance us=39500
+~ host_read 1
+< ! TS IAAABGtleXAIABYIAICfSQhaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwla
+> shift stop keyp
+< OK
+> subscribe off
+< ! TS IAEABGtleXAIAAoAAKDUkgIeWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWgHwkwlaAfCTCVoB8JMJWg==
+< ! TS EgAAAAAAAAAA
+< OK
+
+# --- shift_stream_stops_with_subscribe_off ---
+# After `subscribe off` the stream no longer owns the samples: nothing is pushed and `shift read`
+# answers them again (3 periods at 1 ms are in the ring after 3.5 ms).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=8 value=0x5A
+> subscribe on
+< OK
+> shift start keyp period_us=1000
+< OK
+~ advance us=2500
+< ! TS IAAABGtleXAIAAMAAAAAWgHwkwlaAfCTCVo=
+> subscribe off
+< ! TS EgAAAAAAAAAA
+< OK
+~ advance us=3000
+> shift read keyp
+< OK count=3 overflow=0
+<   bits=8 value=0x5A t=450000 k=3
+<   bits=8 value=0x5A t=600000 k=4
+<   bits=8 value=0x5A t=750000 k=5
+> shift stop keyp
+< OK
+
+# --- shift_stream_does_not_carry_a_notify_mode_capture ---
+# A capture started with `notify_on_change=true` keeps no samples: its changes are told as
+# `! SHIFT_CHANGE` also while the stream runs, and `shift read` is not refused.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=16 value=0xABCD
+> shift cfg keyp bits=16 clk_freq_hz=5000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=19
+> subscribe on
+< OK
+> shift start keyp period_us=1000 notify_on_change=true stable_reads=2
+< OK
+~ advance us=3500
+< ! SHIFT_CHANGE fn=keyp value=0xABCD changed=0xFFFF t=150000
+> shift read keyp
+< OK count=0 overflow=0
+> shift stop keyp
+< OK
+> subscribe off
+< ! TS EgAAAAAAAAAA
+< OK
+
+# --- shift_set_sends_an_output_and_enables_its_outputs ---
+# SPEC-P3-SHIFT-004 AC1/AC3: exactly the bit count is clocked out and the latch pulses after it;
+# the instance owns the `oe` and `clear` pins: bound, the outputs are disabled (oe High, clear
+# inactive High); `shift set` sends the data and then enables the outputs (oe Low).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20;clear=GP21
+< OK
+> map commit
+< OK count=1
+<   fn=leds0 state=added
+~ shift_part clk=17 kind=out bits=16
+> shift cfg leds0 bits=16 clk_freq_hz=5000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_high latch_mode=pulse_after oe_polarity=active_low clear_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=3
+~ expect_shift clk=17 enabled=0 clear=high running=0
+> shift set leds0 bits=16 value=0xABCD
+< OK
+~ expect_shift clk=17 out=0xABCD enabled=1 clear=high clocks=16 transfers=1 latch_events=1 latch=high
+> shift get leds0
+< OK bits=16 value=0xABCD source=shadow
+> shift set leds0 value=0x0001
+< OK
+~ expect_shift clk=17 out=0x0001 transfers=2
+
+# --- shift_set_the_widest_value_and_beyond ---
+# SPEC-P3-SHIFT-004 AC1: 512 bits go out in one transfer; 513 is ERR BAD_PARAM and sends nothing.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds1];kind=shift_out;clk=GP17;data=GP18;latch=GP19
+< OK
+> map commit
+< OK count=1
+<   fn=leds1 state=added
+~ shift_part clk=17 kind=out bits=512
+> shift set leds1 bits=512 value=0xABCD00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000FF
+< OK
+~ expect_shift clk=17 out=0xABCD00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000FF clocks=512 transfers=1
+> shift set leds1 bits=513 value=0x0
+< ERR BAD_PARAM
+> shift stop leds1
+< OK
+> shift set leds1 bits=513 value=0x0
+< ERR BAD_PARAM
+> shift get leds1
+< OK bits=512 value=0xABCD00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000FF source=shadow
+~ expect_shift clk=17 transfers=1
+
+# --- shift_set_latch_modes ---
+# SPEC-P3-SHIFT-004 AC2: `pulse_after` (the default) pulses the latch once after the last bit;
+# `level_transparent` holds it active while the data shifts and releases it after the last bit (the
+# falling edge latches); `none` makes no latch edge and the outputs follow the register. An
+# active-low latch is the same program on an inverted pad.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19
+< OK
+> map commit
+< OK count=1
+<   fn=leds0 state=added
+~ shift_part clk=17 kind=out bits=8
+> shift cfg leds0 bits=8 clk_freq_hz=5000000 latch_mode=level_transparent latch_polarity=active_low
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_mode=level_transparent oe_polarity=active_low clear_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=3
+> shift set leds0 value=0xA5
+< OK
+~ expect_shift clk=17 out=0xA5 latch_events=1 latch=low
+> shift stop leds0
+< OK
+> shift cfg leds0 latch_mode=none
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_low latch_mode=none oe_polarity=active_low clear_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=3
+> shift set leds0 value=0x3C
+< OK
+~ expect_shift clk=17 out=0x3C latch_events=0
+
+# --- shift_output_bit_order_and_the_edge_the_part_takes_the_data_at ---
+# SPEC-P3-SHIFT-004 AC1 / SPEC-P3-SHIFT-001 AC4: LSB first sends bit 0 first, which ends at the far
+# end of the part. The controller changes the data at the start of the idle phase: only the
+# leading edge of the clock has a setup time, so an output configured to be read at the trailing
+# edge is ERR BAD_PARAM.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19
+< OK
+> map commit
+< OK count=1
+<   fn=leds0 state=added
+~ shift_part clk=17 kind=out bits=16
+> shift cfg leds0 bits=16 bit_order=lsb_first clk_freq_hz=5000000
+< OK bits=16 bit_order=lsb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_high latch_mode=pulse_after oe_polarity=active_low clear_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=3
+> shift set leds0 value=0xABCD
+< OK
+~ expect_shift clk=17 out=0xB3D5
+> shift cfg leds0 sample_edge=falling
+< ERR BAD_PARAM
+> shift stop leds0
+< OK
+> shift cfg leds0 sample_edge=falling clk_idle=high
+< OK bits=16 bit_order=lsb_first clk_idle=high sample_edge=falling clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_high latch_mode=pulse_after oe_polarity=active_low clear_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=3
+
+# --- shift_update_changes_one_bit_and_sends_everything_again ---
+# SPEC-P3-SHIFT-005 AC1/AC2: the content last sent is kept on the device; `shift update` changes
+# the bit named and sends all of it again; `shift get` of an output answers that shadow and says
+# so (`source=shadow`: it was not read back from the part). The shadow outlives a stop; an update
+# of a stopped output only changes the shadow, and the next start sends it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20
+< OK
+> map commit
+< OK count=1
+<   fn=leds0 state=added
+~ shift_part clk=17 kind=out bits=16
+> shift cfg leds0 bits=16 clk_freq_hz=5000000
+< OK bits=16 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=5000000 actual_hz=5000000 preload=true latch_polarity=active_high latch_mode=pulse_after oe_polarity=active_low clear_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=3
+> shift set leds0 value=0xABCD
+< OK
+> shift update leds0 bit=3 value=0
+< OK
+~ expect_shift clk=17 out=0xABC5 transfers=2 clocks=16
+> shift get leds0
+< OK bits=16 value=0xABC5 source=shadow
+> shift update leds0 bit=3 value=1
+< OK
+~ expect_shift clk=17 out=0xABCD transfers=3
+> shift update leds0 bit=16 value=1
+< ERR BAD_PARAM
+> shift update leds0 bit=3 value=2
+< ERR BAD_PARAM
+> shift update leds0 bit=3
+< ERR BAD_PARAM
+> shift stop leds0
+< OK
+~ expect_shift clk=17 enabled=0 out=0xABCD
+> shift get leds0
+< OK bits=16 value=0xABCD source=shadow
+> shift update leds0 bit=0 value=0
+< OK
+~ expect_shift clk=17 enabled=1 out=0xABCC transfers=4
+
+# --- shift_start_of_an_output_sends_the_shadow_and_enables ---
+# SPEC-P3-SHIFT-004 AC3: an output that was stopped is started again with the content it holds;
+# `shift stop` drives the enable to its disabled level and the clear stays inactive. The polarity
+# of the enable and the clear are configurable (the clear then rests at its inactive level, here
+# Low).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20;clear=GP21
+< OK
+> map commit
+< OK count=1
+<   fn=leds0 state=added
+~ shift_part clk=17 kind=out bits=8
+> shift set leds0 value=0x5A
+< OK
+> shift stop leds0
+< OK
+~ expect_shift clk=17 enabled=0 clear=high out=0x5A transfers=1
+> shift start leds0
+< OK
+~ expect_shift clk=17 enabled=1 clear=high out=0x5A transfers=2
+> shift cfg leds0 oe_polarity=active_high
+< ERR BUSY
+> shift stop leds0
+< OK
+> shift cfg leds0 oe_polarity=active_high clear_polarity=active_high
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=1000000 actual_hz=1000000 preload=true latch_polarity=active_high latch_mode=pulse_after oe_polarity=active_high clear_polarity=active_high latch_width_cycles=15 latch_to_clock_cycles=15
+~ shift_part clk=17 oe=high
+> shift start leds0
+< OK
+~ expect_shift clk=17 enabled=1 clear=low
+
+# --- shift_failsafe_disables_the_outputs_and_refuses_new_ones ---
+# SPEC-P3-SHIFT-007 AC1: when the watchdog trips, the enable of an output goes to its disabled
+# level and the clear stays inactive (before the event is sent); while the latch is set a command
+# that would drive the part is ERR FAILSAFE (get, cfg and stop stay).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20;clear=GP21
+< OK
+> map commit
+< OK count=1
+<   fn=leds0 state=added
+~ shift_part clk=17 kind=out bits=8
+> shift set leds0 value=0xFF
+< OK
+~ expect_shift clk=17 enabled=1
+> wdog 100
+< OK
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+~ expect_shift clk=17 enabled=0 clear=high
+> shift set leds0 value=0x00
+< ERR FAILSAFE
+> shift update leds0 bit=0 value=0
+< ERR FAILSAFE
+> shift start leds0
+< ERR FAILSAFE
+> shift get leds0
+< OK bits=8 value=0xFF source=shadow
+> shift cfg leds0
+< OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=1000000 actual_hz=1000000 preload=true latch_polarity=active_high latch_mode=pulse_after oe_polarity=active_low clear_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=15
+> shift stop leds0
+< OK
+> failsafe clear
+< OK
+> shift start leds0
+< OK
+~ expect_shift clk=17 enabled=1
+
+# --- shift_failsafe_stops_the_periodic_capture ---
+# SPEC-P3-SHIFT-007 AC1: a periodic capture that runs when the watchdog trips stops: no sample is
+# made after it, and a new start is refused while the latch is set. What was sampled before stays
+# readable (here every 20 ms from the start: 0 .. 80 ms; the capture of 100 ms was cut).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=8 value=0x5A
+> shift start keyp period_us=20000
+< OK
+> wdog 100
+< OK
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+~ expect_shift clk=14 running=0
+> shift start keyp
+< ERR FAILSAFE
+~ advance us=50000
+> shift read keyp max=10
+< OK count=5 overflow=0
+<   bits=8 value=0x5A t=0 k=0
+<   bits=8 value=0x5A t=3000000 k=1
+<   bits=8 value=0x5A t=6000000 k=2
+<   bits=8 value=0x5A t=9000000 k=3
+<   bits=8 value=0x5A t=12000000 k=4
+> shift stop keyp
+< OK
+
+# --- shift_outputs_reset_disables_the_outputs ---
+# SPEC-P3-SHIFT-007 AC2: `outputs reset` (the safe state of the device) drives the enable of an
+# output to its disabled level; the part keeps what it holds and the shadow stays.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20;clear=GP21
+< OK
+> map commit
+< OK count=1
+<   fn=leds0 state=added
+~ shift_part clk=17 kind=out bits=8
+> shift set leds0 value=0xFF
+< OK
+~ expect_shift clk=17 enabled=1
+> outputs reset
+< OK
+~ expect_shift clk=17 enabled=0 clear=high out=0xFF
+> shift get leds0
+< OK bits=8 value=0xFF source=shadow
+
+# --- shift_outputs_reset_stops_a_periodic_capture ---
+# SPEC-P3-SHIFT-007 AC2: `outputs reset` stops the periodic capture.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16
+< OK
+> map commit
+< OK count=1
+<   fn=keyp state=added
+~ shift_part clk=14 kind=in bits=8 value=0x5A
+> shift start keyp period_us=1000
+< OK
+~ expect_shift clk=14 running=1
+> outputs reset
+< OK
+~ expect_shift clk=14 running=0
+> shift stop keyp
+< OK
+
+# --- shift_nothing_runs_after_a_restart_unless_the_map_says_autostart ---
+# SPEC-P3-SHIFT-007 / docs/20-pin-map.md section 11.1: a saved map restores the instance, not what
+# it was doing. An output with `autostart=true` starts at the boot with all bits 0 and its outputs
+# enabled; one without stays disabled.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20;;[fn.leds1];kind=shift_out;clk=GP0;data=GP1;latch=GP2;oe=GP3;autostart=true
+< OK
+> map commit
+< OK count=2
+<   fn=leds0 state=added
+<   fn=leds1 state=added
+~ shift_part clk=17 kind=out bits=8
+~ shift_part clk=0 kind=out bits=8
+> shift set leds0 value=0xFF
+< OK
+> map save
+< OK
+~ reboot cause=por
+~ expect_shift clk=17 enabled=0
+~ expect_shift clk=0 enabled=1 out=0x00 transfers=1
+> shift get leds0
+< OK bits=8 value=0x00 source=shadow
+
+# --- shift_requests_that_are_not_requests_and_instances_that_are_not_shift_registers ---
+# The ids of other kinds and of instances that do not exist are named in the error; a verb or a
+# key that does not exist is not. A command that does not belong to the kind of the instance is
+# ERR BAD_PARAM.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11;load=GP12;;[fn.pwm0];kind=pwm;pin=GP22
+< OK
+> map commit
+< OK count=2
+<   fn=keys0 state=added
+<   fn=pwm0 state=added
+> shift get ghost
+< ERR BAD_PARAM fn=ghost
+> shift get pwm0
+< ERR BAD_PARAM fn=pwm0
+> shift cfg pwm0 bits=8
+< ERR BAD_PARAM fn=pwm0
+> shift get
+< ERR BAD_PARAM
+> shift get keys0 bits=8
+< ERR BAD_PARAM
+> shift cfg keys0 bits
+< ERR BAD_PARAM
+> shift cfg keys0 bits=8 bits=9
+< ERR BAD_PARAM
+> shift cfg keys0 bogus=1
+< ERR BAD_PARAM
+> shift cfg keys0 latch_mode=none
+< ERR BAD_PARAM
+> shift set keys0 value=0x1
+< ERR BAD_PARAM
+> shift update keys0 bit=0 value=1
+< ERR BAD_PARAM
+> shift start keys0
+< ERR BAD_PARAM
+> shift read keys0
+< ERR BAD_PARAM
+> shift stop keys0
+< OK
+> shift dim keys0
+< ERR UNKNOWN_CMD
+> shift
+< ERR UNKNOWN_CMD
+> shift set
+< ERR BAD_PARAM
+
+# --- shift_out_per_is_a_kind_without_a_driver ---
+# A periodic output has no requirement yet: the kind is valid in the map, the firmware has no
+# driver for it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.opx];kind=shift_out_per;clk=GP0;data=GP1;latch=GP2
+< OK
+> map commit
+< OK count=1
+<   fn=opx state=added
+> shift cfg opx
+< ERR NO_RESOURCE

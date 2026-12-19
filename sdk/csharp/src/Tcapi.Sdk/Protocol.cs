@@ -40,10 +40,10 @@ public static class Protocol
 
     /// <summary>Largest <c>max</c> argument of <c>ts get</c>: one response is
     /// limited by the device line buffer.</summary>
-    public const int MaxTsGetEvents = 85;
+    public const int MaxTsGetEvents = 63;
 
-    /// <summary>Highest valid <c>p=</c> (raw phase) value of a timestamp event.</summary>
-    private const byte MaxRawPhase = 24;
+    /// <summary>The map version <c>map get</c> reports and <c>map stage</c> speaks.</summary>
+    public const byte MapVersion = 3;
 
     /// <summary>Classify one response line. Trailing CR/LF is tolerated.</summary>
     public static Response ParseResponse(string line)
@@ -334,21 +334,52 @@ public static class Protocol
 
     // --- caps ---
 
-    /// <summary>Parse <c>dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200
-    /// pattern=256 ring=256 feat=0x00000003</c>.</summary>
+    /// <summary>The value of the first <c>key=value</c> token of
+    /// <paramref name="data"/> named <paramref name="key"/>, or null.</summary>
+    private static string? TokenValue(string data, string key)
+    {
+        foreach (var token in SplitWhitespace(data))
+        {
+            var eq = token.IndexOf('=', StringComparison.Ordinal);
+            if (eq > 0 && token.AsSpan(0, eq).SequenceEqual(key))
+            {
+                return token[(eq + 1)..];
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Parse <c>dio=25 out=0 in=25 tick_hz=150000000
+    /// pattern_tick_hz=5000000 pattern=256 ring=16384 sync_period_min=1000
+    /// sync_period_max=1500000000 feat=0x000001ff evbuf=16384
+    /// warp_max=1500000000</c>. A reply without <c>tick_hz</c> is the old wire
+    /// and fails with <see cref="ErrorCode.OldWire"/>, checked before the strict
+    /// key set so the old keys are not reported as a malformed line.</summary>
     public static Capabilities ParseCaps(string data)
     {
+        if (TokenValue(data, "tick_hz") is null)
+        {
+            throw SdkException.OldWire(
+                $"`caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): {data}");
+        }
+
         var f = new FieldSet(
-            "caps", data, "dio", "out", "in", "ts_res_ns", "tick_ns", "pattern", "ring", "feat");
+            "caps", data, "dio", "out", "in", "tick_hz", "pattern_tick_hz", "pattern", "ring",
+            "sync_period_min", "sync_period_max", "feat", "evbuf", "warp_max");
         return new Capabilities(
             Dio: f.Dec8("dio"),
             Out: f.Dec8("out"),
             In: f.Dec8("in"),
-            TsResNs: f.Dec32("ts_res_ns"),
-            TickNs: f.Dec32("tick_ns"),
+            TickHz: f.Dec32("tick_hz"),
+            PatternTickHz: f.Dec32("pattern_tick_hz"),
             PatternMax: f.Dec16("pattern"),
-            Ring: f.Dec16("ring"),
-            Features: f.Mask("feat"));
+            Ring: f.Dec32("ring"),
+            SyncPeriodMin: f.Dec32("sync_period_min"),
+            SyncPeriodMax: f.Dec32("sync_period_max"),
+            Features: f.Mask("feat"),
+            Evbuf: f.Dec32("evbuf"),
+            WarpMax: f.Dec32("warp_max"));
     }
 
     // --- info / devnum / ping ---
@@ -381,21 +412,28 @@ public static class Protocol
 
     // --- map ---
 
-    /// <summary>Parse the <c>map get</c> response <c>v=2 flags=0x00 dir=...
-    /// edge=...</c> and validate it: a device reporting an invalid or non-v2
-    /// map is an error, not a value.</summary>
-    public static PinMap ParseMap(string data)
+    /// <summary>Parse the <c>map get</c> response <c>v=3 fn_count=0 flags=0x00
+    /// dir=... edge=...</c> and validate it: a device reporting an invalid or
+    /// non-v3 map is an error, not a value. <c>v=2</c> is the old wire and fails
+    /// with <see cref="ErrorCode.OldWire"/>, whatever else the line carries.</summary>
+    public static MapView ParseMap(string data)
     {
+        if (TokenValue(data, "v") == "2")
+        {
+            throw SdkException.OldWire(
+                $"`map get` answers v=2 (this SDK speaks v={MapVersion}): {data}");
+        }
+
         var f = new FieldSet(
-            "map", data, "v", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge");
+            "map", data, "v", "fn_count", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge");
         var version = f.Dec8("v");
-        if (version != Pins.ProtoVersion)
+        if (version != MapVersion)
         {
             throw new SdkException(
                 ErrorCode.Parse, $"unsupported map version v={version} in map: {data}");
         }
 
-        var map = new PinMap(
+        var pins = new PinMap(
             Flags: f.Mask8("flags"),
             Direction: f.Mask("dir"),
             PullUp: f.Mask("pu"),
@@ -406,7 +444,7 @@ public static class Protocol
             Edge: f.Mask("edge"));
         try
         {
-            map.Validate();
+            pins.Validate();
         }
         catch (SdkException ex)
         {
@@ -416,12 +454,8 @@ public static class Protocol
                 ex);
         }
 
-        return map;
+        return new MapView(pins, f.Dec16("fn_count"));
     }
-
-    /// <summary>Build the <c>map set</c> command for <paramref name="map"/>
-    /// (validated first).</summary>
-    public static string MapSetCommand(PinMap map) => $"map set {map.ToSetArgs()}";
 
     // --- read / write / state ---
 
@@ -540,7 +574,7 @@ public static class Protocol
         return $"ts arm 0x{mask:x} {modeStr}";
     }
 
-    /// <summary>Build the <c>ts get &lt;max&gt;</c> command (max 1-85).</summary>
+    /// <summary>Build the <c>ts get &lt;max&gt;</c> command (max 1-63).</summary>
     public static string TsGetCommand(ushort max)
     {
         if (max is < 1 or > MaxTsGetEvents)
@@ -554,50 +588,198 @@ public static class Protocol
     }
 
     /// <summary>Parse the <c>ts status</c> response
-    /// <c>armed=1 pending=2 overflow=0</c>.</summary>
+    /// <c>armed=1 pending=2 overflow=0 maxused=2</c>.</summary>
     public static TsStatus ParseTsStatus(string data)
     {
-        var f = new FieldSet("ts status", data, "armed", "pending", "overflow");
+        var f = new FieldSet("ts status", data, "armed", "pending", "overflow", "maxused");
         return new TsStatus(
-            Armed: f.Flag("armed"), Pending: f.Dec32("pending"), Overflow: f.Flag("overflow"));
+            Armed: f.Flag("armed"),
+            Pending: f.Dec32("pending"),
+            Overflow: f.Flag("overflow"),
+            Maxused: f.Dec32("maxused"));
     }
 
     /// <summary>Parse the header of a <c>ts get</c> response,
     /// <c>count=3 overflow=0</c>: the number of event lines that follow and
-    /// the ring-overflow flag.</summary>
+    /// the ring-overflow flag. A count above <see cref="MaxTsGetEvents"/> cannot
+    /// be a legal response and is a parse error (the caller also checks it
+    /// against the <c>max</c> it asked for).</summary>
     public static (uint Count, bool Overflow) ParseTsGetHeader(string data)
     {
         var f = new FieldSet("ts get", data, "count", "overflow");
-        return (f.Dec32("count"), f.Flag("overflow"));
+        var count = f.Dec32("count");
+        return count <= MaxTsGetEvents
+            ? (count, f.Flag("overflow"))
+            : throw f.InvalidValue("count");
     }
 
     /// <summary>Parse one <c>ts get</c> event line
-    /// <c>in=0x00000001 c=1000 p=7 s=1</c> (surrounding whitespace, including
+    /// <c>in=0x00000001 t=150000 k=1</c> (surrounding whitespace, including
     /// the two leading spaces of a continuation line, is ignored).</summary>
     public static TimestampEvent ParseTsEventLine(string line)
     {
         var trimmed = line.Trim();
-        var f = new FieldSet("ts event", trimmed, "in", "c", "p", "s");
-        var phase = f.Dec8("p");
-        if (phase > MaxRawPhase)
-        {
-            throw new SdkException(
-                ErrorCode.Parse, $"invalid p= value in ts event: {trimmed}");
-        }
-
-        return new TimestampEvent(
-            Inputs: f.Mask("in"),
-            RawCount: f.Dec32("c"),
-            RawPhase: phase,
-            SyncActive: f.Flag("s"));
+        var f = new FieldSet("ts event", trimmed, "in", "t", "k");
+        var kind = f.Dec8("k");
+        return kind <= (byte)TimeKind.Holdover
+            ? new TimestampEvent(Inputs: f.Mask("in"), Ticks: f.Dec64("t"), Kind: (TimeKind)kind)
+            : throw f.InvalidValue("k");
     }
 
     // --- sync ---
 
-    /// <summary>Parse the <c>sync count</c> response <c>clocks=1000000</c>
-    /// (a single line, not a counted response).</summary>
-    public static ulong ParseSyncCount(string data) =>
-        new FieldSet("sync count", data, "clocks").Dec64("clocks");
+    private static void CheckU32(string what, long value)
+    {
+        if (value is < 0 or > uint.MaxValue)
+        {
+            throw new SdkException(ErrorCode.InvalidArgument, $"{what} {value} is not a u32");
+        }
+    }
+
+    /// <summary>Build <c>sync master [&lt;period_tick&gt;]</c>. The range is the
+    /// device's (<c>caps</c> <c>sync_period_min</c>..<c>sync_period_max</c>); the
+    /// SDK leaves the check to the device, which answers <c>ERR BAD_PARAM</c>.</summary>
+    public static string SyncMasterCommand(long? periodTick = null)
+    {
+        if (periodTick is not { } period)
+        {
+            return "sync master";
+        }
+
+        CheckU32("sync master period", period);
+        return string.Create(CultureInfo.InvariantCulture, $"sync master {period}");
+    }
+
+    /// <summary>Build <c>sync period [&lt;ticks&gt;]</c>: a read without an
+    /// argument, a set with one.</summary>
+    public static string SyncPeriodCommand(long? periodTick = null)
+    {
+        if (periodTick is not { } period)
+        {
+            return "sync period";
+        }
+
+        CheckU32("sync period", period);
+        return string.Create(CultureInfo.InvariantCulture, $"sync period {period}");
+    }
+
+    /// <summary>Parse the <c>sync period</c> response <c>period_tick=150000</c>.</summary>
+    public static uint ParseSyncPeriod(string data) =>
+        new FieldSet("sync period", data, "period_tick").Dec32("period_tick");
+
+    /// <summary>Build <c>sync start_at &lt;time&gt; [loop &lt;repeat&gt;]</c>: start
+    /// the loaded pattern when the global time reaches <paramref name="time"/>
+    /// (ticks). <c>once</c> is sent without a repeat count (the device ignores
+    /// one); <c>loop</c> needs 1-65535.</summary>
+    public static string SyncStartAtCommand(ulong time, PatternMode mode, int repeat = 0) => mode switch
+    {
+        PatternMode.Once => string.Create(CultureInfo.InvariantCulture, $"sync start_at {time}"),
+        PatternMode.Loop when repeat is >= 1 and <= ushort.MaxValue => string.Create(
+            CultureInfo.InvariantCulture, $"sync start_at {time} loop {repeat}"),
+        PatternMode.Loop => throw new SdkException(
+            ErrorCode.InvalidArgument,
+            $"sync start_at loop needs a repeat of 1-{ushort.MaxValue}"),
+        _ => throw new SdkException(ErrorCode.InvalidArgument, $"invalid pattern mode: {mode}"),
+    };
+
+    /// <summary>Parse the <c>sync status</c> response <c>state=locked gen=1
+    /// freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000
+    /// seen_tick=150000 start=idle</c>; a dropped start adds
+    /// <c>start_reason=&lt;reason&gt;</c>.</summary>
+    public static SyncStatus ParseSyncStatus(string data)
+    {
+        var hasReason = SplitWhitespace(data).Any(
+            t => t.StartsWith("start_reason=", StringComparison.Ordinal));
+        string[] keys =
+        [
+            "state",
+            "gen",
+            "freq_ppm",
+            "residual_tick",
+            "holdover_ms",
+            "period_tick",
+            "seen_tick",
+            "start",
+        ];
+        var f = new FieldSet(
+            "sync status", data, hasReason ? [.. keys, "start_reason"] : keys);
+        var state = f.Raw("state") switch
+        {
+            "unsynced" => SyncServo.Unsynced,
+            "acquiring" => SyncServo.Acquiring,
+            "locked" => SyncServo.Locked,
+            "holdover" => SyncServo.Holdover,
+            _ => throw f.InvalidValue("state"),
+        };
+        var startState = f.Raw("start") switch
+        {
+            "idle" => SyncStartState.Idle,
+            "scheduled" => SyncStartState.Scheduled,
+            "armed" => SyncStartState.Armed,
+            "started" => SyncStartState.Started,
+            "dropped" => SyncStartState.Dropped,
+            _ => throw f.InvalidValue("start"),
+        };
+        if ((startState == SyncStartState.Dropped) != hasReason)
+        {
+            throw f.InvalidValue("start");
+        }
+
+        StartDropReason? reason = hasReason
+            ? f.Raw("start_reason") switch
+            {
+                "not_locked" => StartDropReason.NotLocked,
+                "past" => StartDropReason.Past,
+                "too_far" => StartDropReason.TooFar,
+                "pattern_refused" => StartDropReason.PatternRefused,
+                "engine_refused" => StartDropReason.EngineRefused,
+                "lock_lost" => StartDropReason.LockLost,
+                "early_fire" => StartDropReason.EarlyFire,
+                _ => throw f.InvalidValue("start_reason"),
+            }
+            : null;
+        var ppm = f.Raw("freq_ppm");
+        var residual = f.Raw("residual_tick");
+        if (!IsSignedDecimal(ppm, fraction: true)
+            || !double.TryParse(
+                ppm, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture, out var freqPpm))
+        {
+            throw f.InvalidValue("freq_ppm");
+        }
+
+        if (!IsSignedDecimal(residual, fraction: false)
+            || !int.TryParse(
+                residual, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture,
+                out var residualTick))
+        {
+            throw f.InvalidValue("residual_tick");
+        }
+
+        return new SyncStatus(
+            State: state,
+            Generation: f.Dec8("gen"),
+            FreqPpm: freqPpm,
+            ResidualTick: residualTick,
+            HoldoverMs: f.Dec32("holdover_ms"),
+            PeriodTick: f.Dec32("period_tick"),
+            SeenTick: f.Dec32("seen_tick"),
+            Start: new SyncStart(startState, reason));
+    }
+
+    /// <summary>An optionally signed decimal: digits, and with
+    /// <paramref name="fraction"/> exactly one <c>.</c> with digits on both sides.</summary>
+    private static bool IsSignedDecimal(string s, bool fraction)
+    {
+        var body = s.Length > 0 && s[0] is '+' or '-' ? s[1..] : s;
+        if (!fraction)
+        {
+            return IsAsciiDigits(body);
+        }
+
+        var dot = body.IndexOf('.');
+        return dot > 0 && IsAsciiDigits(body[..dot]) && IsAsciiDigits(body[(dot + 1)..]);
+    }
 
     // --- safety functions ---
 
@@ -736,10 +918,12 @@ public static class Protocol
 
     // --- push events ---
 
-    /// <summary>Parse the payload of a push line (after <c>! </c>). A
-    /// recognised event with malformed fields, and an unknown event name, are
-    /// both <see cref="ErrorCode.Parse"/> errors: the device sends exactly
-    /// four events, anything else is logged and dropped by the transport.</summary>
+    /// <summary>Parse the payload of a push line (after <c>! </c>). A recognised event
+    /// with malformed fields is an <see cref="ErrorCode.Parse"/> error; an event name
+    /// this SDK does not know, and a <c>! TS</c> block of a version it does not know, are
+    /// an <see cref="UnknownEvent"/> that keeps the whole text (the transport logs and
+    /// drops it). The block version of a <c>! TS</c> line tells the kind: 1 input events,
+    /// 2 shift register samples.</summary>
     public static PushEvent ParsePushEvent(string payload)
     {
         var trimmed = payload.Trim();
@@ -749,11 +933,33 @@ public static class Protocol
 
         switch (kind)
         {
-            case "INPUT":
-                {
-                    var f = new FieldSet("INPUT event", rest, "in", "t");
-                    return new InputChangeEvent(f.Mask("in"), f.Dec64("t"));
-                }
+            case "TS":
+                return StreamCodec.DecodeTsLine(rest) ?? new UnknownEvent(trimmed);
+
+            case "BD":
+                return BusProtocol.DecodeBurstPayload(rest);
+
+            case "SEQ_DONE":
+                return BusProtocol.ParseSeqDone(rest);
+
+            case "BURST_DONE":
+                return BusProtocol.ParseBurstDone(rest);
+
+            case "UART_RX":
+                return BusProtocol.ParseUartRx(rest);
+
+            case "UART_TX_DONE":
+                return new UartTxDoneEvent(BusProtocol.ParseUartTxDone(rest));
+
+            case "SHIFT_CHANGE":
+                return InstanceProtocol.ParseShiftChange(rest);
+
+            case "CLK_DONE":
+                return new ClkDoneEvent(InstanceProtocol.ParseFnOnlyEvent("CLK_DONE event", rest));
+
+            case "SERVO_DONE":
+                return new ServoDoneEvent(
+                    InstanceProtocol.ParseFnOnlyEvent("SERVO_DONE event", rest));
 
             case "PATTERN_DONE":
                 return new PatternDoneEvent(
@@ -777,7 +983,7 @@ public static class Protocol
                 }
 
             default:
-                throw new SdkException(ErrorCode.Parse, $"unknown event: {trimmed}");
+                return new UnknownEvent(trimmed);
         }
     }
 }

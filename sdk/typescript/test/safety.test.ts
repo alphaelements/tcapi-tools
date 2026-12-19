@@ -36,7 +36,20 @@ import {
 } from "../src/types.js";
 
 function caps(features: number): Capabilities {
-  return { dio: 25, out: 4, in: 21, tsResNs: 40, tickNs: 200, patternMax: 256, ring: 256, features };
+  return {
+    dio: 25,
+    out: 4,
+    in: 21,
+    tickHz: 150_000_000,
+    patternTickHz: 5_000_000,
+    patternMax: 256,
+    ring: 16384,
+    syncPeriodMin: 1000,
+    syncPeriodMax: 1_500_000_000,
+    features,
+    evbuf: 16384,
+    warpMax: 1_500_000_000,
+  };
 }
 
 function codeOf(fn: () => unknown): ErrorCode {
@@ -131,8 +144,9 @@ describe("feature bits", () => {
       [Feature.RstInfo, 0x20],
       [Feature.UsbSafe, 0x40],
       [Feature.Pads, 0x80],
+      [Feature.StartAt, 0x100],
     ]);
-    expect(FEATURE_MASK).toBe(0xff);
+    expect(FEATURE_MASK).toBe(0x1ff);
     expect([FEAT_SYNC, FEAT_RESET, FEAT_WDOG, FEAT_EXCL]).toEqual([1, 2, 4, 8]);
     expect([FEAT_OUTRESET, FEAT_RSTINFO, FEAT_USBSAFE, FEAT_PADS]).toEqual([0x10, 0x20, 0x40, 0x80]);
   });
@@ -144,7 +158,7 @@ describe("feature bits", () => {
       expect(hasFeature(c, f), f).toBe(false);
     }
     expect(featureList(c)).toEqual([Feature.Wdog, Feature.Pads]);
-    expect(featureList(caps(0xff))).toEqual([...FEATURE_ALL]);
+    expect(featureList(caps(0x1ff))).toEqual([...FEATURE_ALL]);
     expect(featureList(caps(0))).toEqual([]);
   });
 
@@ -155,7 +169,7 @@ describe("feature bits", () => {
   });
 
   it("an undefined high bit is not listed", () => {
-    expect(featureList(caps(0x100 | FEAT_EXCL))).toEqual([Feature.Excl]);
+    expect(featureList(caps(0x200 | FEAT_EXCL))).toEqual([Feature.Excl]);
   });
 });
 

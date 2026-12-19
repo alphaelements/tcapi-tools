@@ -1,0 +1,313 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+
+# The bus commands against the simulator's virtual targets with the faults injected (SPEC-P3-SIM-001
+# .. SPEC-P3-SIM-005, VBUS-007/VBUS-008/VBUS-017). `spi.txt`, `i2c.txt` and `seq.txt` cover the
+# commands and the plain faults (NAK, clock stretch past the limit, a stuck bus); this file adds what
+# they leave out:
+#   * a target that answers with a CRC byte after every group of data bytes, and a wrong CRC
+#     injected into it (`crc=<group>`, `crc_error=1` of `~ spi_target` and `~ i2c_target`): the
+#     firmware moves the bytes without checking them, so the wrong CRC reaches the host as it is;
+#   * an SPI target that answers late (`delay_bits=<n>` of `~ spi_target`);
+#   * faults injected into a sequence that is running (a directive between two `~ advance`);
+#   * the failsafe and `outputs reset` while a sequence holds the bus (`~ expect_spi safe_states=<n>`
+#     counts the times the controller was put in its safe state, the point where CS is released).
+#     The simulator has no CS line level: releasing CS is the contract of `SpiHw::safe_state` (the
+#     register-level layer, unit-tested in src/vbus/spi.rs and checked on the bench), so the golden
+#     proves the controller reaches that point, not that a given hardware layer releases the pin.
+# A transfer takes no simulated time (see seq.txt), so a single `i2c`/`spi` command cannot be cut by
+# the failsafe; the work "in progress" when it comes is a sequence between two of its steps (the
+# failsafe of an I2C sequence is also in seq.txt).
+# The CRC is CRC-8 (polynomial 0x31, init 0xFF): 0xbeef gives 0x92, 0x1234 gives 0x37. A wrong CRC
+# is the complement of the right one (0x6d, 0xc8). Burst transfers are not in this file: the burst golden is
+# `burst.txt` (written with the burst firmware, replayed against the same simulator targets;
+# SPEC-P3-SIM-004).
+
+# --- bus_sim_i2c_target_answers_with_a_crc_after_each_group ---
+# SPEC-P3-SIM-003: a target of two data bytes and a CRC byte. The register pointer moves over the
+# data bytes only, so the read goes on at register 2 after the first group.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:beef1234 crc=2
+> i2c write_read i0 addr=0x50 tx=00 rx=6
+< OK wrote=1 len=6 data=beef92123437
+> i2c write_read i0 addr=0x50 tx=00 rx=2
+< OK wrote=1 len=2 data=beef
+> i2c write_read i0 addr=0x50 tx=02 rx=3
+< OK wrote=1 len=3 data=123437
+~ expect_i2c log=S,A50w+,W00+,S,A50r+,Rbea,Refa,R92a,R12a,R34a,R37n,P,S,A50w+,W00+,S,A50r+,Rbea,Refn,P,S,A50w+,W02+,S,A50r+,R12a,R34a,R37n,P
+
+# --- bus_sim_i2c_wrong_crc_reaches_the_host_unchanged ---
+# SPEC-P3-SIM-003: `crc_error=1` makes every CRC byte wrong; the firmware does not look at it, the
+# read is a success and the check is the host's. `crc_error=0` takes the injection away again.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:beef1234 crc=2 crc_error=1
+> i2c write_read i0 addr=0x50 tx=00 rx=6
+< OK wrote=1 len=6 data=beef6d1234c8
+~ i2c_target addr=0x50 crc_error=0
+> i2c write_read i0 addr=0x50 tx=00 rx=6
+< OK wrote=1 len=6 data=beef92123437
+~ i2c_target addr=0x50 crc=0
+> i2c write_read i0 addr=0x50 tx=00 rx=4
+< OK wrote=1 len=4 data=beef1234
+
+# --- bus_sim_spi_target_answers_with_a_crc_after_each_group ---
+# SPEC-P3-SIM-003: the same for SPI: the reply `beef1234` becomes `beef92 123437`, from the first
+# clock on. A wrong CRC (`crc_error=1`) is the complement. The chip select that is not set up
+# answers as before.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=beef1234 crc=2
+~ spi_target cs=1 reply=aabb
+> bus xfer s0 cs=0 tx=9f rx=6
+< OK len=6 data=beef92123437
+> bus xfer s0 cs=1 rx=2
+< OK len=2 data=aabb
+~ spi_target cs=0 crc_error=1
+> bus xfer s0 cs=0 tx=9f rx=6
+< OK len=6 data=beef6d1234c8
+~ expect_spi cs=0 rx=9f0000000000 transfers=2
+~ expect_spi cs=1 transfers=1
+
+# --- bus_sim_spi_reply_delay_shifts_the_data_by_the_clocks ---
+# SPEC-P3-SIM-003 AC3: a target that needs 8 clocks before it answers shows the reply one byte
+# later; 3 clocks give the reply shifted by three bits (0xa5 = 1010 0101 after 000 is 0001 0100,
+# 1010 0000); a delay past the end of the frame shows none of it. The CRC is that of the reply and
+# is delayed with it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=a5 delay_bits=8
+> spi xfer s0 tx=9f rx=3
+< OK len=3 data=00a500
+~ spi_target cs=0 delay_bits=3
+> spi xfer s0 tx=9f rx=2
+< OK len=2 data=14a0
+~ spi_target cs=0 delay_bits=16
+> spi xfer s0 tx=9f rx=2
+< OK len=2 data=0000
+~ spi_target cs=0 reply=beef crc=2 delay_bits=8
+> spi xfer s0 tx=9f rx=4
+< OK len=4 data=00beef92
+~ spi_target cs=0 delay_bits=0
+> spi xfer s0 tx=9f rx=3
+< OK len=3 data=beef92
+
+# --- bus_sim_a_delayed_reply_is_read_by_the_second_transfer_of_one_frame ---
+# SPEC-P3-SIM-003 AC3, SPEC-P3-SEQ-013: the command byte and the reading are two transfers of one
+# frame (`keep=1`); the target answers one byte late, so the byte after the command is the first
+# one of the reply and the reply reads right when the sequence skips the late byte.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=beef crc=2 delay_bits=8
+> bus seq run s0 xfer cs=0 tx=9f rx=1 keep=1 xfer cs=0 rx=3
+< OK ops=2 est_us=700 data=5
+~ advance us=1
+< ! SEQ_DONE fn=s0 state=done
+> bus seq result s0
+< OK state=done step=2 ops=2 bytes=4 t0=0 t1=0 k=0 offset=0 len=4 data=00beef92
+~ expect_spi cs=0 rx=9f000000 transfers=1
+
+# --- bus_sim_spi_chip_selects_in_a_sequence_select_only_their_target ---
+# SPEC-P3-SIM-001 AC3: a sequence over two chip selects reaches each target on its own CS and no
+# other; every transfer without `keep` is a frame of its own.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6,GP7
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=a0
+~ spi_target cs=1 reply=b1
+~ spi_target cs=2 reply=c2
+> bus seq run s0 xfer cs=2 tx=02 rx=1 xfer cs=0 tx=00 rx=1 xfer cs=2 tx=22 rx=1
+< OK ops=3 est_us=1200 data=6
+~ advance us=1
+< ! SEQ_DONE fn=s0 state=done
+> bus seq result s0
+< OK state=done step=3 ops=3 bytes=3 t0=0 t1=0 k=0 offset=0 len=3 data=c2a0c2
+~ expect_spi cs=0 rx=00 transfers=1
+~ expect_spi cs=1 transfers=0
+~ expect_spi cs=2 rx=22 transfers=2
+
+# --- bus_sim_clock_stretch_timeout_stops_a_sequence_and_lets_go_of_the_bus ---
+# SPEC-P3-SIM-002 AC3, SPEC-P3-SIM-003 AC1/AC4: the second transfer meets a target that holds SCL
+# low for 30 ms, past the limit of 25 ms: the sequence stops at that step with `err=TIMEOUT`, the
+# bytes read by the step before it stay, the lines are let go without a STOP (`T`, `X`) and the
+# step after it does not run.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+~ i2c_target addr=0x51 regs=0:ddeeff stretch_us=30000
+> bus seq run i0 xfer addr=0x50 rx=2 xfer addr=0x51 rx=1 xfer addr=0x50 rx=1
+< OK ops=3 est_us=1000 data=4
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=1 ops=3 bytes=2 err=TIMEOUT t0=0 t1=0 k=0 offset=0 len=2 data=aabb
+~ expect_i2c log=S,A50r+,Raaa,Rbbn,P,S,T,X released=1
+> bus xfer i0 addr=0x50 tx=00 rx=1
+< OK wrote=1 len=1 data=aa
+
+# --- bus_sim_faults_injected_while_a_sequence_runs_stop_it_where_it_is ---
+# SPEC-P3-SIM-003 AC4: a read, a wait of 10 ms and a second read. While it waits the target gets
+# a wrong CRC (the second read carries it) and then stops answering its address (a third step would
+# be refused): the result keeps what was read, and the step that failed is named. The same
+# sequence without the injection ends at step 3.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:beef crc=2
+> bus seq run i0 xfer addr=0x50 tx=00 rx=3 wait ms=10 xfer addr=0x50 tx=00 rx=3 wait ms=10 xfer addr=0x50 tx=00 rx=3
+< OK ops=5 est_us=21800 data=12
+~ advance us=5000
+~ i2c_target addr=0x50 crc_error=1
+~ advance us=10000
+~ i2c_target addr=0x50 nak_addr=both
+~ advance us=10000
+< ! SEQ_DONE fn=i0 state=error
+> bus seq result i0
+< OK state=error step=4 ops=5 bytes=6 err=NAK at=addr t0=0 t1=3000000 k=0 offset=0 len=6 data=beef92beef6d
+~ expect_i2c log=S,A50w+,W00+,S,A50r+,Rbea,Refa,R92n,P,S,A50w+,W00+,S,A50r+,Rbea,Refa,R6dn,P,S,A50w-,P released=1
+
+# --- bus_sim_failsafe_stops_an_spi_sequence_and_releases_the_chip_select ---
+# SPEC-P3-SIM-005 AC1/AC3, VBUS-017: the watchdog trips while a sequence waits between two frames.
+# The run ends `aborted` with `cause=safe`, the controller was put in its safe state once (the
+# chip select is released there), the frame after the wait never ran (the target on CS 1 saw
+# nothing) and the bus commands are refused until the latch is cleared.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=a0
+~ spi_target cs=1 reply=b1
+> wdog 100
+< OK
+> bus seq run s0 xfer cs=0 tx=9f rx=1 wait ms=1000 xfer cs=1 tx=9f rx=1
+< OK ops=3 est_us=1000800 data=4
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+< ! SEQ_DONE fn=s0 state=aborted
+~ expect_spi cs=0 rx=9f transfers=1 safe_states=1
+~ expect_spi cs=1 transfers=0
+> bus seq result s0
+< OK state=aborted step=1 ops=3 bytes=1 cause=safe t0=0 t1=15000000 k=0 offset=0 len=1 data=a0
+> bus xfer s0 cs=1 rx=1
+< ERR FAILSAFE
+~ expect_spi cs=1 transfers=0
+
+# --- bus_sim_outputs_reset_stops_an_i2c_sequence_and_lets_go_of_the_bus ---
+# SPEC-P3-SIM-005 AC2/AC3, VBUS-017: `outputs reset` while a sequence waits. The sequence ends
+# `aborted`, the lines are let go (`Z`), the step after the wait never runs, and the instance has
+# to be configured again.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.i0];kind=i2c;sda=GP11;scl=GP4
+< OK
+> map commit
+< OK count=1
+<   fn=i0 state=added
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+~ i2c_target addr=0x50 regs=0:aabbcc
+> bus seq run i0 xfer addr=0x50 tx=00 rx=1 wait ms=1000 xfer addr=0x50 tx=01 rx=1
+< OK ops=3 est_us=1000800 data=4
+~ advance us=1000
+> outputs reset
+< OK
+~ advance us=1
+< ! SEQ_DONE fn=i0 state=aborted
+~ expect_i2c log=S,A50w+,W00+,S,A50r+,Raan,P,Z released=1
+> bus seq result i0
+< OK state=aborted step=1 ops=3 bytes=1 cause=safe t0=0 t1=150000 k=0 offset=0 len=1 data=aa
+> bus xfer i0 addr=0x50 tx=01 rx=1
+< ERR NOT_RUNNING
+~ expect_i2c log= released=1
+> i2c cfg i0
+< OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25
+> bus xfer i0 addr=0x50 tx=01 rx=1
+< OK wrote=1 len=1 data=bb
+
+# --- bus_sim_outputs_reset_stops_an_spi_sequence_and_releases_the_chip_select ---
+# SPEC-P3-SIM-005 AC2/AC3: the same on an SPI bus: the controller is put in its safe state (CS
+# released) and the frame after the wait does not run.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+~ spi_target cs=0 reply=a0
+> bus seq run s0 xfer cs=0 tx=9f rx=1 wait ms=1000 xfer cs=0 tx=9f rx=1
+< OK ops=3 est_us=1000800 data=4
+~ advance us=1000
+> outputs reset
+< OK
+~ advance us=1
+< ! SEQ_DONE fn=s0 state=aborted
+~ expect_spi cs=0 rx=9f transfers=1 safe_states=1
+> bus seq result s0
+< OK state=aborted step=1 ops=3 bytes=1 cause=safe t0=0 t1=150000 k=0 offset=0 len=1 data=a0
+> bus xfer s0 cs=0 rx=1
+< ERR NOT_RUNNING
+~ expect_spi cs=0 transfers=1

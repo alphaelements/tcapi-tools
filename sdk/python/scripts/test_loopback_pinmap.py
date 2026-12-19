@@ -52,6 +52,14 @@ class TestPattern:
     clear_mask: int
 
 
+def apply_pinmap(conn: tcapi.Connection, pin_map: PinMap) -> None:
+    """Replace the map with ``pin_map``: ``map stage``, ``map check``, ``map
+    commit`` (no function instance is kept)."""
+    conn.map_stage(pin_map.to_draft())
+    conn.map_check()
+    conn.map_commit()
+
+
 def make_pinmap(direction_mask: int) -> PinMap:
     """v2 map with the given outputs; every other DIO pin is an input with
     pull-down and edge events (R-M1 compliant)."""
@@ -222,7 +230,7 @@ def run_ts_cross_test(
     """Cross-wire timestamp test: Dev1 GP0=OUT toggles, Dev2 GP0=IN
     captures edges via timestamp engine. Verifies ts_arm on Dev2 detects
     edges from Dev1's output across the physical wire."""
-    dev1.map_set(make_pinmap(0x00000001))  # GP0=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001))  # GP0=OUT
     dev2.raw("map default")
     time.sleep(0.1)
 
@@ -236,7 +244,7 @@ def run_ts_cross_test(
         time.sleep(0.02)
 
     time.sleep(0.2)
-    ts = dev2.ts_get(85)
+    ts = dev2.ts_get(63)
     dev2.ts_disarm()
 
     count = len(ts.events)
@@ -245,7 +253,7 @@ def run_ts_cross_test(
     if verbose:
         print(f"  TS cross test: {count} events")
         for i, e in enumerate(ts.events[:5]):
-            print(f"    [{i}] inputs=0x{e.inputs:08x} c={e.raw_count} p={e.raw_phase}")
+            print(f"    [{i}] inputs=0x{e.inputs:08x} t={e.ticks} k={e.kind.name}")
     return ok, msg
 
 
@@ -255,7 +263,7 @@ def run_ts_self_test(
 ) -> tuple[bool, str]:
     """Self-loopback timestamp test: Dev1 GP0=OUT, GP4=IN.
     Toggles GP0 and captures rising edges on GP4."""
-    dev1.map_set(make_pinmap(0x00000001))  # GP0=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001))  # GP0=OUT
     time.sleep(0.1)
 
     dev1.ts_arm(0x10, EdgeMode.RISING)  # GP4=IN, mask=bit4
@@ -268,7 +276,7 @@ def run_ts_self_test(
         time.sleep(0.02)
 
     time.sleep(0.2)
-    ts = dev1.ts_get(85)
+    ts = dev1.ts_get(63)
     dev1.ts_disarm()
 
     count = len(ts.events)
@@ -277,7 +285,7 @@ def run_ts_self_test(
     if verbose:
         print(f"  TS self test: {count} events")
         for i, e in enumerate(ts.events[:5]):
-            print(f"    [{i}] inputs=0x{e.inputs:08x} c={e.raw_count} p={e.raw_phase}")
+            print(f"    [{i}] inputs=0x{e.inputs:08x} t={e.ticks} k={e.kind.name}")
     return ok, msg
 
 
@@ -287,7 +295,7 @@ def run_ts_scattered_test(
 ) -> tuple[bool, str]:
     """Timestamp on GP4 with scattered map: GP0=OUT, GP5=OUT, GP1=IN, GP4=IN.
     Verifies ts_arm works with non-default pin map."""
-    dev1.map_set(make_pinmap(0x00000001 | 0x00000020))  # GP0+GP5=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001 | 0x00000020))  # GP0+GP5=OUT
     time.sleep(0.1)
 
     dev1.ts_arm(0x10, EdgeMode.RISING)  # GP4=IN, mask=bit4
@@ -300,7 +308,7 @@ def run_ts_scattered_test(
         time.sleep(0.02)
 
     time.sleep(0.2)
-    ts = dev1.ts_get(85)
+    ts = dev1.ts_get(63)
     dev1.ts_disarm()
 
     count = len(ts.events)
@@ -317,7 +325,7 @@ def run_pattern_basic_test(
 ) -> tuple[bool, str]:
     """Pattern engine basic test: load a 2-step pattern on GP0=OUT,
     run once, verify GP4=IN sees the output change."""
-    dev1.map_set(make_pinmap(0x00000001))  # GP0=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001))  # GP0=OUT
     time.sleep(0.1)
 
     steps = [
@@ -360,7 +368,7 @@ def run_pattern_loop_test(
 ) -> tuple[bool, str]:
     """Pattern engine loop test: run a pattern in loop mode, verify it
     keeps running, then stop it."""
-    dev1.map_set(make_pinmap(0x00000001))  # GP0=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001))  # GP0=OUT
     time.sleep(0.1)
 
     steps = [
@@ -397,7 +405,7 @@ def run_pattern_write_busy_test(
     verbose: bool,
 ) -> tuple[bool, str]:
     """While a pattern is running, SET_OUTPUTS should return ERR_BUSY."""
-    dev1.map_set(make_pinmap(0x00000001))  # GP0=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001))  # GP0=OUT
     time.sleep(0.1)
 
     steps = [
@@ -428,7 +436,7 @@ def run_pattern_scattered_map_test(
 ) -> tuple[bool, str]:
     """Pattern with scattered pin map: GP0+GP5=OUT, verify pattern runs
     and GP4=IN reads GP0 toggle."""
-    dev1.map_set(make_pinmap(0x00000001 | 0x00000020))  # GP0+GP5=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001 | 0x00000020))  # GP0+GP5=OUT
     time.sleep(0.1)
 
     steps = [
@@ -462,7 +470,7 @@ def run_pattern_crosswire_test(
     verbose: bool,
 ) -> tuple[bool, str]:
     """Cross-wire pattern test: Dev1 GP0=OUT pattern, Dev2 GP0=IN reads."""
-    dev1.map_set(make_pinmap(0x00000001))  # GP0=OUT
+    apply_pinmap(dev1, make_pinmap(0x00000001))  # GP0=OUT
     dev2.raw("map default")
     time.sleep(0.1)
 
@@ -527,7 +535,7 @@ def main() -> None:
                 print(f"--- {pat.name}: {pat.description}")
 
             try:
-                dev1.map_set(make_pinmap(pat.dev1_direction_mask))
+                apply_pinmap(dev1, make_pinmap(pat.dev1_direction_mask))
                 m1 = dev1.map_get()
                 if verbose:
                     print(
@@ -536,7 +544,7 @@ def main() -> None:
                     )
 
                 if pat.dev2_direction_mask is not None:
-                    dev2.map_set(make_pinmap(pat.dev2_direction_mask))
+                    apply_pinmap(dev2, make_pinmap(pat.dev2_direction_mask))
                     m2 = dev2.map_get()
                     if verbose:
                         print(
@@ -590,7 +598,7 @@ def main() -> None:
         if verbose:
             print(f"--- {test_name}: all-IN map rejects write with NO_RESOURCE")
         try:
-            dev1.map_set(make_pinmap(0x00000000))
+            apply_pinmap(dev1, make_pinmap(0x00000000))
             try:
                 dev1.write(0x01, 0x01)
                 failed += 1

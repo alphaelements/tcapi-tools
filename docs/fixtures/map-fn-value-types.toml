@@ -1,0 +1,43 @@
+# Parameter values keep their TOML type: 1 is an integer, 1.0 a real number, 0x48 the
+# number 72, an array and a nested table stay what they are. [target.*] keeps its
+# parameters the same way.
+# expected: dir=0x00000000 pull_up=0x00000000 pull_down=0x0c7fffff out_default=0x00000000 out_polarity=0x00000000 in_polarity=0x00000000 edge=0x0c7fffff
+# expected_fn: clk0 kind=clk pin="GP4" freq_hz=0.5 duty_pct=12.5
+# expected_fn: clk1 kind=clk pin="GP5" freq_hz=1
+# expected_fn: clk2 kind=clk pin="GP6" freq_hz=1.0
+# expected_fn: spi0 kind=spi sck="GP2" cs=["GP7", "GP8"]
+# expected_target: sensor0 profile="tmp117" fn="i2c0" address=72
+# expected_target: lcd0 profile="st7735" fn="spi0" cs_index=0 pin={ reset = "GP9" }
+version = 3
+
+[fn.clk0]
+kind = "clk"
+pin = "GP4"
+freq_hz = 0.5
+duty_pct = 12.5
+
+[fn.clk1]
+kind = "clk"
+pin = "GP5"
+freq_hz = 1
+
+[fn.clk2]
+kind = "clk"
+pin = "GP6"
+freq_hz = 1.0
+
+[fn.spi0]
+kind = "spi"
+sck = "GP2"
+cs = ["GP7", "GP8"]
+
+[target.sensor0]
+profile = "tmp117"
+fn = "i2c0"
+address = 0x48
+
+[target.lcd0]
+profile = "st7735"
+fn = "spi0"
+cs_index = 0
+pin.reset = "GP9"

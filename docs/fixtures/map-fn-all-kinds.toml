@@ -1,0 +1,54 @@
+# Every kind the device announces in `caps fn` is accepted: spi, i2c, pwm, servo,
+# clk, clk_count, shift_in, shift_in_per, shift_out and uart.
+# expected: dir=0x00000000 pull_up=0x00000000 pull_down=0x0c7fffff out_default=0x00000000 out_polarity=0x00000000 in_polarity=0x00000000 edge=0x0c7fffff
+# expected_fn: spi0 kind=spi sck="GP2"
+# expected_fn: i2c0 kind=i2c sda="GP3"
+# expected_fn: pwm0 kind=pwm pin="GP4"
+# expected_fn: servo0 kind=servo pin="GP5"
+# expected_fn: clk0 kind=clk pin="GP6"
+# expected_fn: clk1 kind=clk_count pin="GP7"
+# expected_fn: si0 kind=shift_in clk="GP8"
+# expected_fn: sp0 kind=shift_in_per clk="GP9"
+# expected_fn: so0 kind=shift_out clk="GP10"
+# expected_fn: u0 kind=uart tx="GP11"
+version = 3
+
+[fn.spi0]
+kind = "spi"
+sck = "GP2"
+
+[fn.i2c0]
+kind = "i2c"
+sda = "GP3"
+
+[fn.pwm0]
+kind = "pwm"
+pin = "GP4"
+
+[fn.servo0]
+kind = "servo"
+pin = "GP5"
+
+[fn.clk0]
+kind = "clk"
+pin = "GP6"
+
+[fn.clk1]
+kind = "clk_count"
+pin = "GP7"
+
+[fn.si0]
+kind = "shift_in"
+clk = "GP8"
+
+[fn.sp0]
+kind = "shift_in_per"
+clk = "GP9"
+
+[fn.so0]
+kind = "shift_out"
+clk = "GP10"
+
+[fn.u0]
+kind = "uart"
+tx = "GP11"

@@ -7,17 +7,22 @@ from pathlib import Path
 import pytest
 
 import tcapi
-from tcapi.errors import InvalidArgumentError, ParseError
+from tcapi.errors import InvalidArgumentError, OldWireError, ParseError
+from tcapi.protocol import parse_map
 from tcapi.types import (
     DIO_CHANNELS,
     FEAT_RESET,
+    FEAT_START_AT,
     FEAT_SYNC,
+    FEATURE_MASK,
     PATTERN_TICK_NS,
     PROTO_VERSION,
     VALID_DIO_MASK,
     Capabilities,
+    Feature,
     PatternStep,
     PinMap,
+    TimeKind,
     TimestampEvent,
     TimestampResult,
     VersionInfo,
@@ -215,28 +220,29 @@ def test_validate_rejects_edge_on_outputs_or_outside_valid():
 
 
 MAP_GET = (
-    "v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 "
+    "v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 "
     "opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0"
 )
 
 
-def test_to_set_args_is_map_get_payload_and_round_trips():
-    pin_map = base_map()
-    assert pin_map.to_set_args() == MAP_GET
-    assert PinMap.parse_get(MAP_GET) == pin_map
-    assert PinMap.parse_get(MAP_GET).to_set_args() == MAP_GET
+def test_map_get_parses_to_the_map_and_a_function_count():
+    view = parse_map(MAP_GET)
+    assert view.pins == base_map()
+    assert view.fn_count == 0
 
 
-def test_to_set_args_refuses_invalid_map():
+def test_parse_map_rejects_invalid_device_map_and_wrong_version():
+    with pytest.raises(ParseError):
+        parse_map(MAP_GET.replace("flags=0x00", "flags=0x01"))
+    with pytest.raises(ParseError):
+        parse_map(MAP_GET.replace("v=3", "v=1"))
+    with pytest.raises(OldWireError, match="v=2"):
+        parse_map(MAP_GET.replace("v=3", "v=2"))
+
+
+def test_stage_commands_refuse_an_invalid_map():
     with pytest.raises(InvalidArgumentError):
-        base_map(flags=1).to_set_args()
-
-
-def test_parse_get_rejects_invalid_device_map_and_wrong_version():
-    with pytest.raises(ParseError):
-        PinMap.parse_get(MAP_GET.replace("flags=0x00", "flags=0x01"))
-    with pytest.raises(ParseError):
-        PinMap.parse_get(MAP_GET.replace("v=2", "v=1"))
+        base_map(flags=1).to_stage_commands()
 
 
 def test_pinmap_json_matches_documented_example():
@@ -305,11 +311,15 @@ def caps(features: int) -> Capabilities:
         dio=25,
         out=12,
         in_=13,
-        ts_res_ns=40,
-        tick_ns=200,
+        tick_hz=150_000_000,
+        pattern_tick_hz=5_000_000,
         pattern_max=256,
-        ring=256,
+        ring=16384,
+        sync_period_min=1000,
+        sync_period_max=1_500_000_000,
         features=features,
+        evbuf=16384,
+        warp_max=1_500_000_000,
     )
 
 
@@ -319,6 +329,16 @@ def test_capabilities_feature_helpers():
     assert caps(FEAT_RESET).has_reset() and not caps(FEAT_RESET).has_sync()
     assert caps(3).has_sync() and caps(3).has_reset()
     assert not caps(0).has_sync() and not caps(0).has_reset()
+
+
+def test_feature_bit_8_is_start_at_and_the_mask_covers_nine_bits():
+    assert (FEAT_START_AT, FEATURE_MASK) == (0x100, 0x1FF)
+    assert Feature.START_AT.bit == 0x100
+    assert caps(0x100).has(Feature.START_AT) and not caps(0xFF).has(Feature.START_AT)
+    assert caps(0x1FF).feature_list() == list(Feature)
+    assert len(list(Feature)) == 9
+    # Undefined bits above bit 8 are not features.
+    assert caps(0xFFF).feature_list() == list(Feature)
 
 
 def test_capabilities_json_uses_plain_in_key():
@@ -335,42 +355,28 @@ def test_version_info_string():
 # --- TimestampEvent ---
 
 
-def test_timestamp_ns_uses_phase_only_when_sync_is_active():
-    synced = TimestampEvent(inputs=1, raw_count=2, raw_phase=12, sync_active=True)
-    assert synced.ns(40) == 2480
-    free = TimestampEvent(inputs=1, raw_count=107, raw_phase=0, sync_active=False)
-    assert free.ns(40) == 107000
-
-
-def test_timestamp_ns_ignores_nonzero_phase_when_free_running():
-    # Discriminates the sync gate: a stray phase must not leak into ns.
-    free = TimestampEvent(inputs=1, raw_count=107, raw_phase=5, sync_active=False)
-    assert free.ns(40) == 107000
-
-
-def test_timestamp_ns_takes_resolution_from_caller():
-    ev = TimestampEvent(inputs=0, raw_count=1, raw_phase=3, sync_active=True)
-    assert ev.ns(40) == 1120
-    assert ev.ns(25) == 1075
-
-
-def test_timestamp_event_has_no_precomputed_ns_field():
+def test_timestamp_event_carries_ticks_and_a_time_kind_and_no_ns():
     names = {f.name for f in dataclasses.fields(TimestampEvent)}
-    assert names == {"inputs", "raw_count", "raw_phase", "sync_active"}
+    assert names == {"inputs", "ticks", "kind"}
+    assert not hasattr(TimestampEvent, "ns")
+    assert [int(k) for k in TimeKind] == [0, 1, 2]
+    assert TimeKind(2) is TimeKind.HOLDOVER
+    with pytest.raises(ValueError):
+        TimeKind(3)
 
 
 def test_timestamp_result_json_matches_documented_example():
     result = TimestampResult(
         events=[
-            TimestampEvent(1, 2, 12, True),
-            TimestampEvent(0, 107, 0, False),
+            TimestampEvent(1, 150_000, TimeKind.GLOBAL),
+            TimestampEvent(0, 2**64 - 1, TimeKind.LOCAL),
         ],
         overflow=False,
     )
     assert json.loads(json.dumps(dataclasses.asdict(result))) == {
         "events": [
-            {"inputs": 1, "raw_count": 2, "raw_phase": 12, "sync_active": True},
-            {"inputs": 0, "raw_count": 107, "raw_phase": 0, "sync_active": False},
+            {"inputs": 1, "ticks": 150_000, "kind": 1},
+            {"inputs": 0, "ticks": 2**64 - 1, "kind": 0},
         ],
         "overflow": False,
     }

@@ -7,18 +7,46 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
-use tcapi_sdk::reconcile::{self, SourceEvent};
+use tcapi_sdk::config::MapDocument;
 use tcapi_sdk::{
-    config, Capabilities, Connection, DeviceInfo, EdgeMode, Feature, IoState, PatternMode,
-    PatternStatus, PatternStep, PinMap, SafetyConfig, SafetyState, TimestampResult, VersionInfo,
-    TS_GET_MAX,
+    config, Capabilities, ClkMode, ClkSet, ClkSetResult, Connection, DeviceInfo, EdgeMode,
+    ErrorDetail, Feature, FnCaps, IoState, KindUsage, MapChange, MapView, PatternMode,
+    PatternStatus, PatternStep, PinMap, PwmLevel, PwmSet, PwmSetResult, RunState, SafetyConfig,
+    SafetyState, SdkError, ServoSetResult, ServoTarget, SyncStatus, TimeKind, TimestampResult,
+    VersionInfo, TS_GET_MAX,
 };
 
 use crate::events::{self, LogPayload};
 use crate::state::{with_state, AppInner, SharedState};
 
-fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+/// The text of a continuation line of a counted `ERR` (`ERR BAD_MAP count=2`
+/// and its `pin=7 owner=fn.pwm0` lines): the pairs as the device wrote them,
+/// indented under the message.
+fn detail_line(detail: &ErrorDetail) -> String {
+    let pairs: Vec<String> = detail
+        .fields
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    format!("  {}", pairs.join(" "))
+}
+
+/// The message the frontend shows for a failed command. A device refusal that
+/// carries continuation lines (`ERR BAD_MAP count=N`, `ERR NO_RESOURCE
+/// count=N`) lists every one of them, in the order the device sent them, one
+/// per line under the SDK's own message.
+fn err<E: std::error::Error + 'static>(e: E) -> String {
+    let mut text = e.to_string();
+    let any: &(dyn std::error::Error + 'static) = &e;
+    let details: &[ErrorDetail] = match any.downcast_ref::<SdkError>() {
+        Some(SdkError::BadMap { details, .. } | SdkError::NoResource { details }) => details,
+        _ => &[],
+    };
+    for detail in details {
+        text.push('\n');
+        text.push_str(&detail_line(detail));
+    }
+    text
 }
 
 // --- discovery and connection ---
@@ -61,8 +89,7 @@ pub async fn connect(
         inner.release_connection();
         let mut conn = Connection::open(&port).map_err(err)?;
         conn.set_traffic_hook(Some(events::traffic_hook(app.clone())));
-        let info = conn.info().map_err(err)?;
-        let watchdog_capable = conn.caps().map_err(err)?.has(Feature::Wdog);
+        let (info, watchdog_capable) = identify(&mut conn)?;
         attach(
             inner,
             conn,
@@ -73,6 +100,16 @@ pub async fn connect(
         Ok(info)
     })
     .await
+}
+
+/// What connecting reads from a freshly opened connection: the device
+/// identification and whether it has a watchdog. The capabilities are read
+/// here, so a device of the old wire (`caps` without `tick_hz`, HOST-013)
+/// is refused on connect with the SDK's old-wire error.
+fn identify(conn: &mut Connection) -> Result<(DeviceInfo, bool), String> {
+    let info = conn.info().map_err(err)?;
+    let watchdog_capable = conn.caps().map_err(err)?.has(Feature::Wdog);
+    Ok((info, watchdog_capable))
 }
 
 /// Make `conn` the active connection. The watchdog outlives a host session:
@@ -188,7 +225,9 @@ pub async fn subscribe(
             return Ok(());
         }
         let rx = inner.conn()?.subscribe_events().map_err(err)?;
-        inner.event_stop = Some(events::spawn_forwarder(app, rx));
+        let (stop, thread) = events::spawn_forwarder(app, rx);
+        inner.event_stop = Some(stop);
+        inner.event_thread = Some(thread);
         Ok(())
     })
     .await
@@ -196,19 +235,83 @@ pub async fn subscribe(
 
 // --- pin map ---
 
+/// `map get`: the digital I/O map and the number of function instances
+/// (`v=3 fn_count=<n>`).
 #[tauri::command]
-pub async fn map_get(state: State<'_, SharedState>) -> Result<PinMap, String> {
+pub async fn map_get(state: State<'_, SharedState>) -> Result<MapView, String> {
     let shared = state.inner().clone();
     with_state(shared, |inner| inner.conn()?.map_get().map_err(err)).await
 }
 
+/// A map document that states the digital I/O part only: no function
+/// instance, no wiring. Applying it replaces the device's whole map, so the
+/// instances the device runs are removed (a running one refuses it with
+/// `ERR BUSY fn=<id>` unless forced).
+fn pins_only_document(pins: PinMap) -> MapDocument {
+    MapDocument {
+        pins,
+        functions: Vec::new(),
+        targets: Vec::new(),
+    }
+}
+
+/// Apply the edited pin map the way the SDK applies a `map.toml` (R-095):
+/// `map stage`, `map check`, then `map commit`; a draft the check refuses is
+/// never committed, and the refusal's continuation lines come back in the
+/// error text. `force` goes to `map commit` only.
+fn apply_pin_map(
+    conn: &mut Connection,
+    map: PinMap,
+    force: bool,
+) -> Result<Vec<MapChange>, String> {
+    conn.apply_map(&pins_only_document(map), force).map_err(err)
+}
+
+/// Replace the whole map with the edited pin map: `map stage`, `map check`,
+/// `map commit` of a draft that states the digital I/O pins and no function
+/// instance (see [`apply_pin_map`]). The instances the device runs are
+/// removed, or a running one refuses the commit unless `force`.
 #[tauri::command]
-pub async fn map_set(state: State<'_, SharedState>, map: PinMap) -> Result<(), String> {
+pub async fn map_replace(
+    state: State<'_, SharedState>,
+    map: PinMap,
+    force: bool,
+) -> Result<Vec<MapChange>, String> {
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        inner.conn()?.map_set(&map).map_err(err)
+        apply_pin_map(inner.conn()?, map, force)
     })
     .await
+}
+
+/// Read a `map.toml` (schema v3, function instances included) and apply it:
+/// `map stage`, `map check`, `map commit`. A `version = 2` file is refused
+/// before anything is sent.
+#[tauri::command]
+pub async fn map_apply_file(
+    state: State<'_, SharedState>,
+    path: String,
+    force: bool,
+) -> Result<Vec<MapChange>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner.conn()?.map_load(Path::new(&path), force).map_err(err)
+    })
+    .await
+}
+
+/// `map usage`: what is left of each function kind next to the current map.
+#[tauri::command]
+pub async fn map_usage(state: State<'_, SharedState>) -> Result<Vec<KindUsage>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, |inner| inner.conn()?.map_usage().map_err(err)).await
+}
+
+/// `caps fn`: the function kinds the device offers and their limits.
+#[tauri::command]
+pub async fn caps_fn(state: State<'_, SharedState>) -> Result<Vec<FnCaps>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, |inner| inner.conn()?.caps_fn().map_err(err)).await
 }
 
 #[tauri::command]
@@ -223,11 +326,21 @@ pub async fn map_default(state: State<'_, SharedState>) -> Result<(), String> {
     with_state(shared, |inner| inner.conn()?.map_default().map_err(err)).await
 }
 
-/// Evaluate a `map.toml` (schema v2, `docs/config-files.md`) into a
+/// Evaluate a `map.toml` (schema v3, `docs/config-files.md`) into a
 /// [`PinMap`] without touching the device; the frontend reviews it and
-/// applies it via `map_set`. Errors read `<path>:<line>: <message>`.
+/// applies it via `map_replace`. Errors read `<path>:<line>: <message>`.
+///
+/// The map editor edits `[pins]` only, so a file with function instances or
+/// targets is refused instead of having them dropped without a word.
 fn load_map_file(path: &str) -> Result<PinMap, String> {
-    config::load_map(Path::new(path)).map_err(err)
+    let doc = config::load_map(Path::new(path)).map_err(err)?;
+    if !doc.functions.is_empty() || !doc.targets.is_empty() {
+        return Err(format!(
+            "{path}: the file has function instances or targets ([fn.*], [target.*]); \
+             the map editor handles [pins] only"
+        ));
+    }
+    Ok(doc.pins)
 }
 
 #[tauri::command]
@@ -544,38 +657,44 @@ pub async fn ts_arm(
     .await
 }
 
-/// One timestamp row for the viewer; `timestamp_ns` is reconciled when the
-/// result-level `reconciled` flag is set and this row's flag marks an
-/// actual adjustment.
+/// One timestamp row for the viewer: the device's ticks and time base as
+/// they are, and the same time in nanoseconds on that time base.
 #[derive(Debug, Clone, Serialize)]
 pub struct TsRow {
     pub inputs: u32,
-    pub raw_count: u32,
-    pub raw_phase: u8,
-    pub sync_active: bool,
+    pub ticks: u64,
+    pub time_kind: TimeKind,
     pub timestamp_ns: i64,
-    pub reconciled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TsResultPayload {
     pub events: Vec<TsRow>,
-    pub reconciled: bool,
     /// Device-side capture buffer overflowed; events were dropped.
     pub overflow: bool,
 }
 
-fn as_is_rows(result: &TimestampResult, ts_res_ns: u32) -> Vec<TsRow> {
+/// Nanoseconds of `ticks` at `tick_hz`; an error when the time does not fit
+/// the viewer's `i64` (it would be wrong, not just large).
+fn ticks_to_ns(ticks: u64, tick_hz: u32) -> Result<i64, String> {
+    if tick_hz == 0 {
+        return Err("the device reports tick_hz=0".to_string());
+    }
+    let ns = u128::from(ticks) * 1_000_000_000 / u128::from(tick_hz);
+    i64::try_from(ns).map_err(|_| format!("timestamp of {ticks} ticks does not fit in nanoseconds"))
+}
+
+fn rows(result: &TimestampResult, tick_hz: u32) -> Result<Vec<TsRow>, String> {
     result
         .events
         .iter()
-        .map(|e| TsRow {
-            inputs: e.inputs,
-            raw_count: e.raw_count,
-            raw_phase: e.raw_phase,
-            sync_active: e.sync_active,
-            timestamp_ns: e.ns(ts_res_ns),
-            reconciled: false,
+        .map(|e| {
+            Ok(TsRow {
+                inputs: e.inputs,
+                ticks: e.ticks,
+                time_kind: e.kind,
+                timestamp_ns: ticks_to_ns(e.ticks, tick_hz)?,
+            })
         })
         .collect()
 }
@@ -605,19 +724,15 @@ where
         }
         remaining -= chunk;
     }
-    Ok(TimestampResult {
-        events,
-        reconciled: false,
-        overflow,
-    })
+    Ok(TimestampResult { events, overflow })
 }
 
 /// `ts get` for up to `max_events` events, drained across protocol-sized
-/// calls, plus the device's `ts_res_ns`.
+/// calls, plus the device's `tick_hz`.
 fn capture_ts(conn: &mut Connection, max_events: u16) -> Result<(TimestampResult, u32), String> {
-    let ts_res_ns = conn.caps().map_err(err)?.ts_res_ns;
+    let tick_hz = conn.caps().map_err(err)?.tick_hz;
     let result = drain_ts(max_events, |n| conn.ts_get(n).map_err(err))?;
-    Ok((result, ts_res_ns))
+    Ok((result, tick_hz))
 }
 
 #[tauri::command]
@@ -627,69 +742,13 @@ pub async fn ts_get(
 ) -> Result<TsResultPayload, String> {
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        let (result, ts_res_ns) = capture_ts(inner.conn()?, max_events)?;
+        let (result, tick_hz) = capture_ts(inner.conn()?, max_events)?;
         Ok(TsResultPayload {
-            events: as_is_rows(&result, ts_res_ns),
-            reconciled: false,
+            events: rows(&result, tick_hz)?,
             overflow: result.overflow,
         })
     })
     .await
-}
-
-#[tauri::command]
-pub async fn ts_get_reconciled(
-    state: State<'_, SharedState>,
-    max_events: u16,
-) -> Result<TsResultPayload, String> {
-    let shared = state.inner().clone();
-    with_state(shared, move |inner| {
-        let (result, ts_res_ns) = capture_ts(inner.conn()?, max_events)?;
-        Ok(reconcile_rows(&result, ts_res_ns))
-    })
-    .await
-}
-
-/// Apply host-side straddle reconciliation to a raw capture, preserving
-/// the device's event order.
-fn reconcile_rows(result: &TimestampResult, ts_res_ns: u32) -> TsResultPayload {
-    let mut rows = as_is_rows(result, ts_res_ns);
-
-    let source_events: Vec<SourceEvent> = result
-        .events
-        .iter()
-        .map(|e| SourceEvent {
-            device: "local".to_string(),
-            channel: String::new(),
-            inputs: format!("{:#08x}", e.inputs),
-            raw_count: e.raw_count,
-            raw_phase: e.raw_phase,
-            sync_active: e.sync_active,
-        })
-        .collect();
-
-    // group_events processes events sorted by (raw_count, raw_phase) and
-    // emits groups in that order; sorting indices with the same stable key
-    // recovers the original positions for the flattened group output.
-    let mut order: Vec<usize> = (0..result.events.len()).collect();
-    order.sort_by_key(|&i| (result.events[i].raw_count, result.events[i].raw_phase));
-
-    let groups = reconcile::group_events(&source_events, ts_res_ns);
-    let mut sorted_pos = 0usize;
-    for group in &groups {
-        for ns in &group.reconciled_ns {
-            let original = order[sorted_pos];
-            rows[original].reconciled = group.reconciled && *ns != rows[original].timestamp_ns;
-            rows[original].timestamp_ns = *ns;
-            sorted_pos += 1;
-        }
-    }
-
-    TsResultPayload {
-        events: rows,
-        reconciled: true,
-        overflow: result.overflow,
-    }
 }
 
 #[tauri::command]
@@ -706,10 +765,17 @@ pub async fn sync_arm(state: State<'_, SharedState>) -> Result<(), String> {
     with_state(shared, |inner| inner.conn()?.sync_arm().map_err(err)).await
 }
 
+/// `sync master [period_tick]`; without a period the device's default is used.
 #[tauri::command]
-pub async fn sync_master(state: State<'_, SharedState>) -> Result<(), String> {
+pub async fn sync_master(
+    state: State<'_, SharedState>,
+    period_tick: Option<u32>,
+) -> Result<(), String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.sync_master().map_err(err)).await
+    with_state(shared, move |inner| {
+        inner.conn()?.sync_master(period_tick).map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -725,15 +791,209 @@ pub async fn sync_stop(state: State<'_, SharedState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn sync_count(state: State<'_, SharedState>) -> Result<u64, String> {
+pub async fn sync_status(state: State<'_, SharedState>) -> Result<SyncStatus, String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.sync_count().map_err(err)).await
+    with_state(shared, |inner| inner.conn()?.sync_status().map_err(err)).await
+}
+
+/// `sync period` reads the pulse period the device expects, in ticks;
+/// with `period_tick` it sets it (only while unsynced).
+#[tauri::command]
+pub async fn sync_period(
+    state: State<'_, SharedState>,
+    period_tick: Option<u32>,
+) -> Result<u32, String> {
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let conn = inner.conn()?;
+        match period_tick {
+            Some(p) => conn.sync_set_period(p),
+            None => conn.sync_period(),
+        }
+        .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn sync_disarm(state: State<'_, SharedState>) -> Result<(), String> {
     let shared = state.inner().clone();
     with_state(shared, |inner| inner.conn()?.sync_disarm().map_err(err)).await
+}
+
+// --- function instances ---
+
+/// The function kinds the GUI starts, stops and reads: the ones with a
+/// `<kind> start|stop|state` command set (`clk_count` is driven by `clk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlKind {
+    Pwm,
+    Servo,
+    Clk,
+}
+
+fn parse_control_kind(kind: &str) -> Result<ControlKind, String> {
+    match kind {
+        "pwm" => Ok(ControlKind::Pwm),
+        "servo" => Ok(ControlKind::Servo),
+        "clk" | "clk_count" => Ok(ControlKind::Clk),
+        other => Err(format!(
+            "the GUI drives pwm, servo and clk instances; kind {other} has no controls"
+        )),
+    }
+}
+
+/// `pwm set` arguments: a frequency and/or one level; `duty_pct` and
+/// `pulse_us` are exclusive.
+fn pwm_args(
+    freq_hz: Option<u32>,
+    duty_pct: Option<f64>,
+    pulse_us: Option<f64>,
+) -> Result<PwmSet, String> {
+    let level = match (duty_pct, pulse_us) {
+        (Some(_), Some(_)) => {
+            return Err("duty_pct and pulse_us are exclusive: give one".to_string())
+        }
+        (Some(d), None) => Some(PwmLevel::DutyPct(d)),
+        (None, Some(p)) => Some(PwmLevel::PulseUs(p)),
+        (None, None) => None,
+    };
+    if freq_hz.is_none() && level.is_none() {
+        return Err("pwm set needs at least one of freq_hz, duty_pct and pulse_us".to_string());
+    }
+    Ok(PwmSet { freq_hz, level })
+}
+
+/// `servo set` target: a pulse width or an angle, not both.
+fn servo_target(pulse_us: Option<f64>, angle_deg: Option<f64>) -> Result<ServoTarget, String> {
+    match (pulse_us, angle_deg) {
+        (Some(p), None) => Ok(ServoTarget::PulseUs(p)),
+        (None, Some(a)) => Ok(ServoTarget::AngleDeg(a)),
+        (Some(_), Some(_)) => Err("pulse_us and angle_deg are exclusive: give one".to_string()),
+        (None, None) => Err("servo set needs pulse_us or angle_deg".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn pwm_set(
+    state: State<'_, SharedState>,
+    id: String,
+    freq_hz: Option<u32>,
+    duty_pct: Option<f64>,
+    pulse_us: Option<f64>,
+) -> Result<PwmSetResult, String> {
+    let set = pwm_args(freq_hz, duty_pct, pulse_us)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner.conn()?.pwm_set(&id, &set).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn servo_set(
+    state: State<'_, SharedState>,
+    id: String,
+    pulse_us: Option<f64>,
+    angle_deg: Option<f64>,
+) -> Result<ServoSetResult, String> {
+    let target = servo_target(pulse_us, angle_deg)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner.conn()?.servo_set(&id, target).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clk_set(
+    state: State<'_, SharedState>,
+    id: String,
+    freq_hz: Option<f64>,
+    duty_pct: Option<f64>,
+    mode: Option<ClkMode>,
+) -> Result<ClkSetResult, String> {
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner
+            .conn()?
+            .clk_set(
+                &id,
+                &ClkSet {
+                    freq_hz,
+                    duty_pct,
+                    mode,
+                },
+            )
+            .map_err(err)
+    })
+    .await
+}
+
+/// Start the instances `ids` of `kind` together (`pwm start`, `servo start`,
+/// `clk start`).
+#[tauri::command]
+pub async fn fn_start(
+    state: State<'_, SharedState>,
+    kind: String,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let kind = parse_control_kind(&kind)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let conn = inner.conn()?;
+        match kind {
+            ControlKind::Pwm => conn.pwm_start(&ids),
+            ControlKind::Servo => conn.servo_start(&ids),
+            ControlKind::Clk => conn.clk_start(&ids, &tcapi_sdk::ClkStart::default()),
+        }
+        .map_err(err)
+    })
+    .await
+}
+
+/// Stop the instances `ids` of `kind` (`pwm stop`, `servo stop`, `clk stop`).
+#[tauri::command]
+pub async fn fn_stop(
+    state: State<'_, SharedState>,
+    kind: String,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let kind = parse_control_kind(&kind)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let conn = inner.conn()?;
+        match kind {
+            ControlKind::Pwm => conn.pwm_stop(&ids),
+            ControlKind::Servo => conn.servo_stop(&ids),
+            ControlKind::Clk => conn.clk_stop(&ids),
+        }
+        .map_err(err)
+    })
+    .await
+}
+
+/// `<kind> state <id>`: running or not, and the value in effect.
+#[tauri::command]
+pub async fn fn_state(
+    state: State<'_, SharedState>,
+    kind: String,
+    id: String,
+) -> Result<RunState, String> {
+    let kind = parse_control_kind(&kind)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let conn = inner.conn()?;
+        match kind {
+            ControlKind::Pwm => conn.pwm_state(&id),
+            ControlKind::Servo => conn.servo_state(&id),
+            ControlKind::Clk => conn.clk_state(&id),
+        }
+        .map_err(err)
+    })
+    .await
 }
 
 // --- utility ---
@@ -762,8 +1022,8 @@ mod tests {
     use super::*;
     use tcapi_sdk::TimestampEvent;
 
-    /// Capabilities.ts_res_ns of the v2 firmware.
-    const TS_RES_NS: u32 = 40;
+    /// `Capabilities::tick_hz` of the firmware.
+    const TICK_HZ: u32 = 150_000_000;
 
     // --- TOML loading through the SDK config parsers ---
 
@@ -786,6 +1046,24 @@ mod tests {
         let e = load_map_file(&path).unwrap_err();
         // The fixture's syntax error is on line 6 (`# expected_line: 6`).
         assert!(e.contains(&format!("{path}:6: toml syntax")), "{e}");
+    }
+
+    #[test]
+    fn load_map_file_refuses_function_instances_instead_of_dropping_them() {
+        let path = fixture("map-fn-pwm.toml");
+        let e = load_map_file(&path).unwrap_err();
+        assert!(e.starts_with(&path), "{e}");
+        assert!(e.contains("[fn.*]"), "{e}");
+    }
+
+    #[test]
+    fn load_map_file_refuses_a_v2_file() {
+        let path = fixture("map-version-2.toml");
+        let e = load_map_file(&path).unwrap_err();
+        assert!(
+            e.contains(&format!("{path}:4: unsupported version: expected 3, got 2")),
+            "{e}"
+        );
     }
 
     #[test]
@@ -859,10 +1137,17 @@ mod tests {
 
     // --- drain_ts ---
 
+    fn ev(ticks: u64, kind: TimeKind) -> TimestampEvent {
+        TimestampEvent {
+            inputs: 0x100,
+            ticks,
+            kind,
+        }
+    }
+
     fn batch(count: usize, overflow: bool) -> TimestampResult {
         TimestampResult {
-            events: (0..count).map(|i| ev(i as u32, 0)).collect(),
-            reconciled: false,
+            events: (0..count).map(|i| ev(i as u64, TimeKind::Local)).collect(),
             overflow,
         }
     }
@@ -879,8 +1164,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.events.len(), 200);
-        // 85 + 85 + 30: the last call comes back short, which ends the drain.
-        assert_eq!(asked, vec![85, 85, 85]);
+        // Four calls of 63 bring 63 + 63 + 63 + 11 events: the fourth comes back
+        // short, which ends the drain before the remaining 512 - 252 are asked.
+        assert_eq!(asked, vec![63, 63, 63, 63]);
     }
 
     #[test]
@@ -892,13 +1178,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.events.len(), 100);
-        assert_eq!(asked, vec![85, 15]);
+        assert_eq!(asked, vec![63, 37]);
     }
 
     #[test]
     fn drain_ts_keeps_the_overflow_flag_of_any_call() {
         let mut call = 0;
-        let result = drain_ts(170, |n| {
+        let result = drain_ts(126, |n| {
             call += 1;
             Ok(batch(usize::from(n), call == 1))
         })
@@ -924,82 +1210,248 @@ mod tests {
         assert!(drain_ts(0, |_| Ok(batch(0, false))).is_err());
     }
 
-    // --- reconcile_rows ---
-
-    fn ev(raw_count: u32, raw_phase: u8) -> TimestampEvent {
-        TimestampEvent {
-            inputs: 0x100,
-            raw_count,
-            raw_phase,
-            sync_active: true,
-        }
-    }
+    // --- rows ---
 
     #[test]
-    fn reconcile_rows_marks_adjusted_events() {
-        // Straddle pair: same phase, counts 1 apart — count-1 on the second
-        // event collapses both to one instant, so exactly one row moves.
+    fn rows_carry_ticks_kind_and_nanoseconds() {
         let result = TimestampResult {
-            events: vec![ev(1000, 24), ev(1001, 24)],
-            reconciled: false,
+            events: vec![
+                ev(150, TimeKind::Local),
+                ev(9_000_000, TimeKind::Global),
+                ev(1, TimeKind::Holdover),
+            ],
             overflow: false,
         };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.reconciled);
-        assert_eq!(payload.events.len(), 2);
-        let adjusted: Vec<bool> = payload.events.iter().map(|r| r.reconciled).collect();
-        assert!(adjusted.contains(&true));
-    }
-
-    #[test]
-    fn reconcile_rows_keeps_isolated_events_as_is() {
-        let result = TimestampResult {
-            events: vec![ev(1000, 5), ev(5000, 9)],
-            reconciled: false,
-            overflow: false,
-        };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.events.iter().all(|r| !r.reconciled));
+        let rows = rows(&result, TICK_HZ).unwrap();
         assert_eq!(
-            payload.events[0].timestamp_ns,
-            reconcile::as_is_ns(1000, 5, TS_RES_NS)
+            rows.iter().map(|r| r.ticks).collect::<Vec<_>>(),
+            [150, 9_000_000, 1]
+        );
+        // 150 ticks at 150 MHz are 1 us; 9,000,000 ticks are 60 ms.
+        assert_eq!(rows[0].timestamp_ns, 1_000);
+        assert_eq!(rows[1].timestamp_ns, 60_000_000);
+        // Below one ns-tick the value is truncated, never rounded up.
+        assert_eq!(rows[2].timestamp_ns, 6);
+        assert_eq!(rows[2].time_kind, TimeKind::Holdover);
+        let json = serde_json::to_value(&rows[1]).unwrap();
+        assert_eq!(json["time_kind"], "global");
+    }
+
+    #[test]
+    fn rows_keep_the_device_order() {
+        let result = TimestampResult {
+            events: vec![ev(5000, TimeKind::Local), ev(1000, TimeKind::Local)],
+            overflow: false,
+        };
+        let rows = rows(&result, TICK_HZ).unwrap();
+        assert_eq!((rows[0].ticks, rows[1].ticks), (5000, 1000));
+    }
+
+    #[test]
+    fn rows_refuse_a_time_that_does_not_fit_and_a_zero_clock() {
+        let huge = TimestampResult {
+            events: vec![ev(u64::MAX, TimeKind::Local)],
+            overflow: false,
+        };
+        assert!(rows(&huge, TICK_HZ).is_err());
+        let one = TimestampResult {
+            events: vec![ev(1, TimeKind::Local)],
+            overflow: false,
+        };
+        assert!(rows(&one, 0).is_err());
+        // An empty capture needs no clock.
+        let none = TimestampResult {
+            events: vec![],
+            overflow: true,
+        };
+        assert!(rows(&none, TICK_HZ).unwrap().is_empty());
+    }
+
+    // --- the JSON the frontend reads ---
+
+    #[test]
+    fn a_timestamp_row_serializes_ticks_kind_and_nanoseconds_only() {
+        let row = TsRow {
+            inputs: 1,
+            ticks: 9_000_000,
+            time_kind: TimeKind::Global,
+            timestamp_ns: 60_000_000,
+        };
+        let v = serde_json::to_value(row).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["inputs", "ticks", "time_kind", "timestamp_ns"]);
+        assert_eq!(v["time_kind"], "global");
+    }
+
+    #[test]
+    fn sync_status_serializes_every_item_the_panel_shows() {
+        use tcapi_sdk::{StartDropReason, SyncServo, SyncStart};
+        let status = SyncStatus {
+            state: SyncServo::Locked,
+            generation: 2,
+            freq_ppm: 1.2,
+            residual_tick: -3,
+            holdover_ms: 0,
+            period_tick: 150_000,
+            seen_tick: 150_001,
+            start: SyncStart::Started,
+        };
+        let v = serde_json::to_value(status).unwrap();
+        assert_eq!(v["state"], "locked");
+        assert_eq!(v["generation"], 2);
+        assert_eq!(v["residual_tick"], -3);
+        assert_eq!(v["period_tick"], 150_000);
+        assert_eq!(v["seen_tick"], 150_001);
+        assert_eq!(v["start"]["state"], "started");
+        assert!(v["start"].get("reason").is_none(), "{v}");
+        let dropped = SyncStatus {
+            start: SyncStart::Dropped(StartDropReason::NotLocked),
+            ..status
+        };
+        let v = serde_json::to_value(dropped).unwrap();
+        assert_eq!(v["start"]["state"], "dropped");
+        assert_eq!(v["start"]["reason"], "not_locked");
+    }
+
+    #[test]
+    fn capabilities_and_map_view_serialize_the_new_names() {
+        let caps = Capabilities {
+            dio: 25,
+            out: 12,
+            r#in: 13,
+            tick_hz: 150_000_000,
+            pattern_tick_hz: 5_000_000,
+            pattern_max: 256,
+            ring: 16384,
+            sync_period_min: 1000,
+            sync_period_max: 1_500_000_000,
+            features: 0x1ff,
+            evbuf: 16384,
+            warp_max: 1_500_000_000,
+        };
+        let v = serde_json::to_value(caps).unwrap();
+        assert_eq!(v["tick_hz"], 150_000_000);
+        assert_eq!(v["pattern_tick_hz"], 5_000_000);
+        assert!(
+            v.get("ts_res_ns").is_none() && v.get("tick_ns").is_none(),
+            "{v}"
+        );
+        let view = MapView {
+            pins: PinMap::default(),
+            fn_count: 2,
+        };
+        let v = serde_json::to_value(view).unwrap();
+        assert_eq!(v["fn_count"], 2);
+        assert_eq!(v["pins"]["direction"], 0);
+    }
+
+    // --- device errors with continuation lines ---
+
+    fn detail(line: &str) -> ErrorDetail {
+        ErrorDetail::parse(line).unwrap()
+    }
+
+    #[test]
+    fn err_lists_the_continuation_lines_of_a_bad_map_in_order() {
+        let e = SdkError::BadMap {
+            word: None,
+            details: vec![detail("pin=7 owner=fn.pwm0"), detail("pin=8 owner=fn.pwm1")],
+        };
+        assert_eq!(
+            err(e),
+            "device error: BAD_MAP (map validation failed)\n  pin=7 owner=fn.pwm0\n  pin=8 owner=fn.pwm1"
         );
     }
 
     #[test]
-    fn reconcile_rows_preserves_device_order() {
-        // Events arrive out of count order; rows must stay in arrival order.
-        let result = TimestampResult {
-            events: vec![ev(5000, 9), ev(1000, 5)],
-            reconciled: false,
-            overflow: false,
+    fn err_lists_every_continuation_line_of_no_resource() {
+        let e = SdkError::NoResource {
+            details: vec![
+                detail("fn=uart1 resource=engine need=4 have=1 reason=no_engine"),
+                detail("fn=spi0 resource=dma need=2 have=0 reason=no_dma"),
+            ],
         };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert_eq!(payload.events[0].raw_count, 5000);
-        assert_eq!(payload.events[1].raw_count, 1000);
+        let text = err(e);
+        assert!(text.starts_with("device error: NO_RESOURCE"), "{text}");
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("\n  fn=uart1 resource=engine need=4 have=1 reason=no_engine"));
+        assert!(text.contains("\n  fn=spi0 resource=dma need=2 have=0 reason=no_dma"));
     }
 
     #[test]
-    fn reconcile_rows_empty_input() {
-        let result = TimestampResult {
-            events: vec![],
-            reconciled: false,
-            overflow: false,
+    fn err_keeps_the_reason_word_of_a_bad_map_and_other_errors_plain() {
+        let word = SdkError::BadMap {
+            word: Some("version".to_string()),
+            details: vec![],
         };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.events.is_empty());
-        assert!(payload.reconciled);
+        assert_eq!(
+            err(word),
+            "device error: BAD_MAP (map validation failed): version"
+        );
+        assert_eq!(
+            err(SdkError::NotArmed),
+            "device error: NOT_ARMED (timestamp not armed)"
+        );
+    }
+
+    // --- applying a pin map ---
+
+    #[test]
+    fn a_pin_map_applies_as_a_document_without_instances() {
+        let pins = PinMap {
+            direction: 0x3,
+            ..PinMap::default()
+        };
+        let doc = pins_only_document(pins);
+        assert_eq!(doc.pins, pins);
+        assert!(doc.functions.is_empty());
+        assert!(doc.targets.is_empty());
+    }
+
+    // --- function instance arguments ---
+
+    #[test]
+    fn pwm_arguments_take_a_duty_or_a_pulse_but_not_both() {
+        assert_eq!(
+            pwm_args(Some(1000), Some(25.5), None).unwrap(),
+            PwmSet {
+                freq_hz: Some(1000),
+                level: Some(PwmLevel::DutyPct(25.5))
+            }
+        );
+        assert_eq!(
+            pwm_args(None, None, Some(1500.0)).unwrap().level,
+            Some(PwmLevel::PulseUs(1500.0))
+        );
+        let e = pwm_args(Some(1000), Some(50.0), Some(1500.0)).unwrap_err();
+        assert!(e.contains("exclusive"), "{e}");
+        let e = pwm_args(None, None, None).unwrap_err();
+        assert!(e.contains("at least one"), "{e}");
     }
 
     #[test]
-    fn reconcile_rows_propagates_overflow() {
-        let result = TimestampResult {
-            events: vec![ev(1000, 5)],
-            reconciled: false,
-            overflow: true,
-        };
-        let payload = reconcile_rows(&result, TS_RES_NS);
-        assert!(payload.overflow);
+    fn servo_target_takes_a_pulse_or_an_angle_but_not_both() {
+        assert_eq!(
+            servo_target(Some(1500.0), None).unwrap(),
+            ServoTarget::PulseUs(1500.0)
+        );
+        assert_eq!(
+            servo_target(None, Some(90.0)).unwrap(),
+            ServoTarget::AngleDeg(90.0)
+        );
+        assert!(servo_target(Some(1500.0), Some(90.0)).is_err());
+        assert!(servo_target(None, None).is_err());
+    }
+
+    #[test]
+    fn control_kind_knows_the_driven_kinds_and_refuses_the_rest() {
+        assert_eq!(parse_control_kind("pwm").unwrap(), ControlKind::Pwm);
+        assert_eq!(parse_control_kind("servo").unwrap(), ControlKind::Servo);
+        assert_eq!(parse_control_kind("clk").unwrap(), ControlKind::Clk);
+        assert_eq!(parse_control_kind("clk_count").unwrap(), ControlKind::Clk);
+        let e = parse_control_kind("spi").unwrap_err();
+        assert!(e.contains("spi"), "{e}");
     }
 }
 
@@ -1519,5 +1971,271 @@ mod safety_flow_tests {
             port: "fake".to_string(),
             version: Some("0.1.3".to_string()),
         }
+    }
+}
+
+/// Applying a map against a scripted device on a PTY: which commands the
+/// device is sent (R-095: `map stage`, `map check`, `map commit`, never the
+/// removed single-line replacement), what happens when the check or the commit is refused, and what
+/// the error text carries.
+#[cfg(all(test, unix))]
+mod map_flow_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use serialport::{SerialPort, TTYPort};
+
+    /// The device's answer to a command line (without CR/LF): its lines.
+    type Answer = Box<dyn FnMut(&str) -> Vec<String> + Send>;
+
+    struct ScriptedDevice {
+        log: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl ScriptedDevice {
+        /// Every command the connection sent after the handshake.
+        fn commands(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for ScriptedDevice {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                drop(t.join());
+            }
+        }
+    }
+
+    fn open(mut answer: Answer) -> (Connection, ScriptedDevice) {
+        // `TTYPort::pair` goes through the thread-unsafe `ptsname`.
+        static PAIR_LOCK: Mutex<()> = Mutex::new(());
+        let (mut master, slave) = {
+            let _guard = PAIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            TTYPort::pair().expect("PTY pair")
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let log = Arc::clone(&log);
+            let stop = Arc::clone(&stop);
+            move || {
+                master
+                    .set_timeout(Duration::from_millis(20))
+                    .expect("set_timeout");
+                let mut acc: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 256];
+                while !stop.load(Ordering::Relaxed) {
+                    match master.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            acc.extend_from_slice(&chunk[..n]);
+                            while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+                                let line: Vec<u8> = acc.drain(..=pos).collect();
+                                let cmd = String::from_utf8_lossy(&line)
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_string();
+                                if cmd.is_empty() {
+                                    continue;
+                                }
+                                let lines = if cmd == "version" {
+                                    vec!["OK fw=0.1.3 proto=2".to_string()]
+                                } else {
+                                    log.lock().unwrap().push(cmd.clone());
+                                    answer(&cmd)
+                                };
+                                let wire: String =
+                                    lines.iter().map(|l| format!("{l}\r\n")).collect();
+                                master.write_all(wire.as_bytes()).expect("device write");
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        let mut conn = Connection::from_port(Box::new(slave)).expect("connect");
+        conn.set_timeout(Duration::from_millis(500));
+        (
+            conn,
+            ScriptedDevice {
+                log,
+                stop,
+                thread: Some(thread),
+            },
+        )
+    }
+
+    fn ok(_: &str) -> Vec<String> {
+        vec!["OK".to_string()]
+    }
+
+    fn apply(conn: &mut Connection, map: &PinMap, force: bool) -> Result<Vec<MapChange>, String> {
+        apply_pin_map(conn, *map, force)
+    }
+
+    fn two_outputs() -> PinMap {
+        PinMap {
+            direction: 0x3,
+            pull_down: 0x0c7f_fffc,
+            edge: 0x0c7f_fffc,
+            ..PinMap::default()
+        }
+    }
+
+    #[test]
+    fn a_pin_map_goes_out_as_stage_check_commit_and_never_as_the_removed_map_set() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd == "map check" || cmd == "map commit" {
+                vec!["OK count=0".to_string()]
+            } else {
+                ok(cmd)
+            }
+        }));
+        let changes = apply(&mut conn, &two_outputs(), false).unwrap();
+        assert!(changes.is_empty());
+        let commands = device.commands();
+        assert!(commands[0].starts_with("map stage count="), "{commands:?}");
+        let n_rows = commands
+            .iter()
+            .filter(|c| c.starts_with("map stage row="))
+            .count();
+        let count: usize = commands[0]
+            .trim_start_matches("map stage count=")
+            .parse()
+            .unwrap();
+        assert_eq!(n_rows, count);
+        assert_eq!(
+            &commands[commands.len() - 2..],
+            ["map check".to_string(), "map commit".to_string()]
+        );
+        assert!(commands.iter().all(|c| !c.starts_with("map set")));
+        // The `map stage` rows state every DIO pin, as the golden does.
+        assert!(commands.iter().any(|c| c.contains("GP0=dir=out")));
+    }
+
+    #[test]
+    fn a_refused_check_is_not_committed_and_lists_its_lines_in_order() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd == "map check" {
+                vec![
+                    "ERR BAD_MAP count=2".to_string(),
+                    "  pin=7 owner=fn.pwm0".to_string(),
+                    "  pin=8 owner=fn.pwm1".to_string(),
+                ]
+            } else {
+                ok(cmd)
+            }
+        }));
+        let text = apply(&mut conn, &two_outputs(), false).unwrap_err();
+        assert!(text.contains("BAD_MAP"), "{text}");
+        let pin7 = text.find("pin=7 owner=fn.pwm0").expect("first line");
+        let pin8 = text.find("pin=8 owner=fn.pwm1").expect("second line");
+        assert!(pin7 < pin8, "{text}");
+        let commands = device.commands();
+        assert_eq!(commands.last().map(String::as_str), Some("map check"));
+        assert!(!commands.iter().any(|c| c.starts_with("map commit")));
+    }
+
+    #[test]
+    fn a_commit_that_runs_out_of_resources_lists_every_line() {
+        let (mut conn, _device) = open(Box::new(|cmd| {
+            if cmd == "map check" {
+                vec!["OK count=0".to_string()]
+            } else if cmd == "map commit" {
+                vec![
+                    "ERR NO_RESOURCE count=2".to_string(),
+                    "  fn=uart1 resource=engine need=4 have=1 reason=no_engine".to_string(),
+                    "  fn=spi0 resource=dma need=2 have=0 reason=no_dma".to_string(),
+                ]
+            } else {
+                ok(cmd)
+            }
+        }));
+        let text = apply(&mut conn, &two_outputs(), false).unwrap_err();
+        assert!(text.contains("NO_RESOURCE"), "{text}");
+        assert!(text.contains("fn=uart1 resource=engine need=4 have=1 reason=no_engine"));
+        assert!(text.contains("fn=spi0 resource=dma need=2 have=0 reason=no_dma"));
+    }
+
+    #[test]
+    fn force_reaches_map_commit_only_when_asked_for() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd == "map check" || cmd.starts_with("map commit") {
+                vec!["OK count=0".to_string()]
+            } else {
+                ok(cmd)
+            }
+        }));
+        apply(&mut conn, &two_outputs(), false).unwrap();
+        apply(&mut conn, &two_outputs(), true).unwrap();
+        let commits: Vec<String> = device
+            .commands()
+            .into_iter()
+            .filter(|c| c.starts_with("map commit"))
+            .collect();
+        assert_eq!(commits, ["map commit", "map commit force"]);
+    }
+
+    #[test]
+    fn a_function_instance_is_started_stopped_and_read_through_the_sdk() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd.starts_with("pwm state") {
+                vec!["OK running=1 actual=25.0".to_string()]
+            } else {
+                ok(cmd)
+            }
+        }));
+        conn.pwm_start(&["pwm0"]).unwrap();
+        let state = conn.pwm_state("pwm0").unwrap();
+        assert!(state.running);
+        conn.pwm_stop(&["pwm0"]).unwrap();
+        assert_eq!(
+            device.commands(),
+            ["pwm start pwm0", "pwm state pwm0", "pwm stop pwm0"]
+        );
+    }
+
+    /// HOST-013: a device of the old wire still opens on `proto=2`; the
+    /// connect step that reads its capabilities fails with the SDK's
+    /// old-wire message, which the frontend shows as it is.
+    #[test]
+    fn connecting_to_an_old_wire_device_fails_with_an_explicit_error() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            match cmd {
+            "info" => vec!["OK uid=0123456789ABCDEF devnum=255".to_string()],
+            "caps" => vec![
+                "OK dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003"
+                    .to_string(),
+            ],
+            _ => vec!["ERR UNKNOWN_CMD".to_string()],
+        }
+        }));
+        let message = identify(&mut conn).unwrap_err();
+        assert!(message.starts_with("old wire firmware: "), "{message}");
+        assert!(message.contains("tick_hz"), "{message}");
+        assert_eq!(device.commands(), ["info", "caps"]);
+    }
+
+    #[test]
+    fn a_map_get_of_v2_is_an_old_wire_error_for_the_frontend() {
+        let (mut conn, _device) = open(Box::new(|_| {
+            vec![
+                "OK v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 def=0x00000005 \
+                 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0"
+                    .to_string(),
+            ]
+        }));
+        let message = conn.map_get().map_err(err).unwrap_err();
+        assert!(message.starts_with("old wire firmware: "), "{message}");
+        assert!(message.contains("v=2"), "{message}");
     }
 }

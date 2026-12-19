@@ -16,15 +16,37 @@ internal enum GoldenStepKind
 
     /// <summary><c>~ directive</c>.</summary>
     Directive,
+
+    /// <summary>A codec vector of <c>xfer-events.txt</c> (not a replay
+    /// transcript): <c>bytes: &lt;hex&gt;</c> then <c>line: ! TS &lt;base64&gt;</c>.</summary>
+    Vector,
 }
 
 /// <summary>One step of a golden test case. For a request, <see cref="Text"/>
 /// is the request line and <see cref="Response"/> the wire lines of the
 /// response (header, then continuation lines with their two leading spaces).
 /// For an event, <see cref="Text"/> is the payload after <c>! </c>. For a
-/// directive, <see cref="Text"/> is the text after <c>~ </c>.</summary>
+/// directive, <see cref="Text"/> is the text after <c>~ </c>. For a vector,
+/// <see cref="Text"/> is the <c>! TS</c> line and <see cref="Response"/> holds the
+/// hex of the block bytes.</summary>
 internal sealed record GoldenStep(
-    GoldenStepKind Kind, string Text, IReadOnlyList<string> Response, int Line);
+    GoldenStepKind Kind, string Text, IReadOnlyList<string> Response, int Line)
+{
+    /// <summary>The push lines (<c>! TS ...</c>, payload after <c>! </c>) the device
+    /// sends between a request and its response header: <c>subscribe off</c> ends
+    /// the stream with an <c>END</c> block ahead of its <c>OK</c>.</summary>
+    public IReadOnlyList<string> PreEvents { get; init; } = [];
+
+    /// <summary>For a directive, its name: the first word after <c>~</c>
+    /// (<c>~ in=0x00000001</c> is written without a space, so its name is the whole
+    /// <c>key=value</c>).</summary>
+    public string Name => Text.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries)
+        .FirstOrDefault() ?? "";
+
+    /// <summary>For a directive, the rest of its line after the name.</summary>
+    public string Args => Text.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries)
+        .Skip(1).FirstOrDefault()?.Trim() ?? "";
+}
 
 internal sealed record GoldenCase(
     string File, string Title, int FirstLine, IReadOnlyList<GoldenStep> Steps)
@@ -32,8 +54,7 @@ internal sealed record GoldenCase(
     /// <summary>The case sends raw bytes (<c>~ send_hex</c>), which a
     /// line-oriented host API cannot express.</summary>
     public bool HasSendHex => Steps.Any(s =>
-        s.Kind == GoldenStepKind.Directive
-        && s.Text.StartsWith("send_hex", StringComparison.Ordinal));
+        s.Kind == GoldenStepKind.Directive && s.Name == "send_hex");
 
     /// <summary>The case sets exclusive groups (<c>excl set</c>), which makes the
     /// device check later maps against them.</summary>
@@ -46,11 +67,45 @@ internal sealed record GoldenCase(
 
 internal static class GoldenCorpus
 {
+    /// <summary>The transcripts the typed and raw replays read.</summary>
     public static readonly string[] Files =
     [
         "version-info", "map", "io", "pattern", "timestamp", "sync", "reset", "errors",
-        "boundary", "events", "safety",
+        "boundary", "events", "safety", "stream",
     ];
+
+    /// <summary>Every transcript of the golden directory, by name (without
+    /// <c>.txt</c>): the files of <see cref="Files"/> and the ones of the instance
+    /// and bus commands, which only the loader reads here.</summary>
+    public static IReadOnlyList<string> AllFiles() =>
+        System.IO.Directory.GetFiles(Directory, "*.txt")
+            .Select(f => Path.GetFileNameWithoutExtension(f))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
+    /// <summary>The names of the harness directives (<c>~ &lt;name&gt; ...</c>) of
+    /// the golden files: instructions to the simulator or the test bench (advance
+    /// the clock, drive an input, arm a fault, expect a pin). A text replay against
+    /// a fake port has no device behind it, so it skips them; a name not in this
+    /// list is a directive this harness has never seen, and the replay of that case
+    /// fails with a reason instead of passing for a transcript it did not play.</summary>
+    public static readonly IReadOnlySet<string> KnownDirectives = new HashSet<string>
+    {
+        "advance", "burst_drop", "build", "dtr", "expect_burst", "expect_clk",
+        "expect_clk_aligned", "expect_i2c", "expect_pins", "expect_pwm", "expect_pwm_aligned",
+        "expect_shift", "expect_spi", "expect_uart", "fault", "host_read", "i2c_fault",
+        "i2c_target", "reboot", "send_hex", "shift_part", "spi_target", "stream_loss",
+        "sync_edge", "sync_pulse", "sync_train", "uart_peer", "uart_rx", "usb",
+    };
+
+    /// <summary>Whether the harness knows the directive <paramref name="name"/>.
+    /// <c>~ in=0x00000001</c> (set the inputs) and <c>~ clock_ppm=100</c> (offset
+    /// the clock) are written without a space, so their first word is the whole
+    /// <c>key=value</c>.</summary>
+    public static bool IsKnownDirective(string name) =>
+        KnownDirectives.Contains(name)
+        || name.StartsWith("in=", StringComparison.Ordinal)
+        || name.StartsWith("clock_ppm=", StringComparison.Ordinal);
 
     private static readonly Lazy<IReadOnlyList<GoldenCase>> AllCases = new(LoadAll);
 
@@ -184,6 +239,10 @@ internal static class GoldenCorpus
         Files.SelectMany(f => Parse(f, File.ReadAllLines(Path.Combine(Directory, f + ".txt"))))
             .ToList();
 
+    /// <summary>Every case of one golden file, any file of <see cref="AllFiles"/>.</summary>
+    public static IReadOnlyList<GoldenCase> Load(string file) =>
+        Parse(file, File.ReadAllLines(Path.Combine(Directory, file + ".txt")));
+
     /// <summary>Split a golden file into test cases (a blank line ends a case;
     /// comment-only blocks such as the header are not cases).</summary>
     internal static IReadOnlyList<GoldenCase> Parse(string file, string[] lines)
@@ -194,6 +253,7 @@ internal static class GoldenCorpus
         var first = 0;
         GoldenStep? open = null; // request or directive collecting response lines
         List<string>? openResponse = null;
+        string? vectorBytes = null;
 
         void CloseOpen()
         {
@@ -216,6 +276,7 @@ internal static class GoldenCorpus
             steps.Clear();
             title = "";
             first = 0;
+            vectorBytes = null;
         }
 
         for (var i = 0; i < lines.Length; i++)
@@ -246,7 +307,29 @@ internal static class GoldenCorpus
             if (line.StartsWith("> ", StringComparison.Ordinal))
             {
                 CloseOpen();
-                open = new GoldenStep(GoldenStepKind.Request, line[2..], [], number);
+                var request = new GoldenStep(GoldenStepKind.Request, line[2..], [], number);
+
+                // Push lines between the request and its response header belong to
+                // the request (`subscribe off`); with no header after them they stay
+                // events of the case.
+                var j = i + 1;
+                while (j < lines.Length && lines[j].StartsWith("< ! ", StringComparison.Ordinal))
+                {
+                    j++;
+                }
+
+                if (j < lines.Length
+                    && (lines[j].StartsWith("< OK", StringComparison.Ordinal)
+                        || lines[j].StartsWith("< ERR", StringComparison.Ordinal)))
+                {
+                    request = request with
+                    {
+                        PreEvents = lines[(i + 1)..j].Select(l => l[4..]).ToArray(),
+                    };
+                    i = j - 1; // the next iteration reads the header
+                }
+
+                open = request;
                 openResponse = [];
             }
             else if (line.StartsWith("~ ", StringComparison.Ordinal))
@@ -265,6 +348,22 @@ internal static class GoldenCorpus
                 // Response header (OK / ERR) or continuation line: the wire
                 // line is everything after "< ".
                 openResponse.Add(line[2..]);
+            }
+            else if (line.StartsWith("bytes: ", StringComparison.Ordinal))
+            {
+                CloseOpen();
+                vectorBytes = line["bytes: ".Length..].Trim();
+            }
+            else if (line.StartsWith("line: ", StringComparison.Ordinal))
+            {
+                CloseOpen();
+                steps.Add(new GoldenStep(
+                    GoldenStepKind.Vector,
+                    line["line: ".Length..].Trim(),
+                    [vectorBytes ?? throw new FormatException(
+                        $"{file}.txt:{number}: vector line without bytes")],
+                    number));
+                vectorBytes = null;
             }
             else
             {

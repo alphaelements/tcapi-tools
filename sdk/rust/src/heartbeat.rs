@@ -266,7 +266,7 @@ mod tests {
         let hb = conn.start_heartbeat(100).unwrap();
 
         let failure = hb.wait_failure(Duration::from_secs(2));
-        assert_matches!(failure, Some(SdkError::Busy));
+        assert_matches!(failure, Some(SdkError::Busy { .. }));
         // Reported once.
         assert!(hb.try_failure().is_none());
         // Many periods later: no third ping, and the thread has ended.

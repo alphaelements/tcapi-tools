@@ -22,6 +22,12 @@ internal sealed class ReplayStats
     public int Requests;
     public int Typed;
     public int RawFallback;
+
+    /// <summary>Raw fallbacks that are lines of a <c>map stage</c> draft or its
+    /// <c>map commit</c> / <c>map check</c>: the typed API sends a draft through
+    /// <c>PinMap.ToDraft</c>, which states every pin, while the transcripts stage only the
+    /// pins they care about (row breaks of their own).</summary>
+    public int RawMapDraft;
     public int LocalRejects;
     public int RepeatedSubscribe;
     public int Events;
@@ -118,6 +124,11 @@ internal static class GoldenReplay
             stats.Requests++;
             var written = fw.Port.Written.Count;
             IReadOnlyList<string> lines;
+            if (step.Text.Equals("subscribe on", StringComparison.OrdinalIgnoreCase))
+            {
+                transport.RestartStream(); // the SDK does this at `subscribe on`
+            }
+
             try
             {
                 lines = transport.Raw(step.Text);
@@ -139,6 +150,13 @@ internal static class GoldenReplay
                     + $"expected: {string.Join(" | ", step.Response)}\n"
                     + $"actual:   {string.Join(" | ", lines)}");
             VerifyOkParses(step, lines);
+
+            // The push lines ahead of the response (the END block of a
+            // `subscribe off`) arrive first.
+            foreach (var payload in step.PreEvents)
+            {
+                expectedEvents.Add(Protocol.ParsePushEvent(payload));
+            }
         }
 
         foreach (var payload in fw.PumpEvents())
@@ -171,6 +189,7 @@ internal static class GoldenReplay
             .Select(w => w.ToLowerInvariant())
             .ToArray();
         var form = words.Length > 1 && words[0] is "map" or "pattern" or "ts" or "sync" or "excl"
+            or "xfer"
             ? $"{words[0]} {words[1]}"
             : words.FirstOrDefault() ?? "";
         switch (form)
@@ -194,8 +213,14 @@ internal static class GoldenReplay
                 Protocol.ParseState(data);
                 break;
             case "map get":
-                Assert.Equal(data, PinMap.ParseGet(data).ToSetArgs());
+                Assert.True(Protocol.ParseMap(data).FnCount <= 64, data);
                 break;
+            case "map commit":
+                {
+                    var count = Protocol.ParseCountField(data);
+                    Assert.Equal((int)count, lines.Count - 1);
+                    break;
+                }
             case "pattern add":
                 Protocol.ParsePatternTotal(data);
                 break;
@@ -217,8 +242,17 @@ internal static class GoldenReplay
             case "ts status":
                 Protocol.ParseTsStatus(data);
                 break;
-            case "sync count":
-                Protocol.ParseSyncCount(data);
+            case "sync status":
+                {
+                    var status = Protocol.ParseSyncStatus(data);
+                    Assert.Equal(
+                        data.Contains("start_reason=", StringComparison.Ordinal),
+                        status.Start.Reason is not null);
+                    break;
+                }
+
+            case "sync period":
+                Protocol.ParseSyncPeriod(data);
                 break;
             case "safety":
                 {
@@ -293,6 +327,11 @@ internal static class GoldenReplay
             if (outcome is null)
             {
                 stats.RawFallback++;
+                if (words is ["map", "stage" or "commit" or "check", ..])
+                {
+                    stats.RawMapDraft++;
+                }
+
                 IReadOnlyList<string> lines;
                 try
                 {
@@ -331,19 +370,12 @@ internal static class GoldenReplay
 
                 case TypedKind.DeviceError:
                     Assert.True(
-                        step.Response.Count == 1
+                        step.Response.Count >= 1
                             && step.Response[0].StartsWith("ERR ", StringComparison.Ordinal),
                         $"{goldenCase} line {step.Line}: the SDK reported a device error but "
                             + $"the transcript answers {string.Join(" | ", step.Response)}");
                     Assert.Equal(
                         SdkException.FromDeviceError(step.Response[0][4..]).Code, outcome.Code);
-                    // With exclusive groups configured the device also checks the map
-                    // against them: that BAD_MAP is device state, not a validity rule.
-                    Assert.False(
-                        words is ["map", "set", ..] && step.Response[0] == "ERR BAD_MAP"
-                            && !goldenCase.ConfiguresExclusiveGroups,
-                        $"{goldenCase} line {step.Line}: the SDK sent a map the firmware "
-                            + "rejects with BAD_MAP; PinMap.Validate has a gap");
                     break;
 
                 case TypedKind.Ok:
@@ -484,7 +516,9 @@ internal static class TypedDispatch
         or ErrorCode.NoResource or ErrorCode.NotRunning or ErrorCode.UnknownCmd
         or ErrorCode.LineTooLong or ErrorCode.BadCommand
         or ErrorCode.TransportNotSupported or ErrorCode.UnknownDevice
-        or ErrorCode.Failsafe or ErrorCode.Exclusive;
+        or ErrorCode.Failsafe or ErrorCode.Exclusive or ErrorCode.SyncStartPast
+        or ErrorCode.OutOfRange or ErrorCode.OwnedByFn or ErrorCode.Nak or ErrorCode.BusTimeout
+        or ErrorCode.ArbLost or ErrorCode.BusStuck or ErrorCode.Internal;
 
     public static TypedOutcome? Execute(Connection c, string[] w)
     {
@@ -500,9 +534,11 @@ internal static class TypedDispatch
                 return Run(() =>
                 {
                     var k = c.Caps();
-                    return Ok($"dio={k.Dio} out={k.Out} in={k.In} ts_res_ns={k.TsResNs} "
-                        + $"tick_ns={k.TickNs} pattern={k.PatternMax} ring={k.Ring} "
-                        + $"feat={Hex(k.Features)}");
+                    return Ok($"dio={k.Dio} out={k.Out} in={k.In} tick_hz={k.TickHz} "
+                        + $"pattern_tick_hz={k.PatternTickHz} pattern={k.PatternMax} "
+                        + $"ring={k.Ring} sync_period_min={k.SyncPeriodMin} "
+                        + $"sync_period_max={k.SyncPeriodMax} feat={Hex(k.Features)} "
+                        + $"evbuf={k.Evbuf} warp_max={k.WarpMax}");
                 });
             case ["info"]:
                 return Run(() =>
@@ -519,9 +555,15 @@ internal static class TypedDispatch
             case ["ping", var p] when Num(p, out var ping):
                 return Run(() => Ok($"pong={c.Ping(ping)}"));
             case ["map", "get"]:
-                return Run(() => Ok(c.MapGet().ToSetArgs()));
-            case ["map", "set", .. var kv]:
-                return MapSet(c, kv);
+                return Run(() =>
+                {
+                    var m = c.MapGet();
+                    var p = m.Pins;
+                    return Ok($"v={Protocol.MapVersion} fn_count={m.FnCount} flags=0x{p.Flags:x2} "
+                        + $"dir={Hex(p.Direction)} pu={Hex(p.PullUp)} pd={Hex(p.PullDown)} "
+                        + $"def={Hex(p.OutDefault)} opol={Hex(p.OutPolarity)} "
+                        + $"ipol={Hex(p.InPolarity)} edge={Hex(p.Edge)}");
+                });
             case ["map", "save"]:
                 return Run(() =>
                 {
@@ -596,8 +638,8 @@ internal static class TypedDispatch
                     return
                     [
                         $"OK count={r.Events.Count} overflow={(r.Overflow ? 1 : 0)}",
-                        .. r.Events.Select(e => $"  in={Hex(e.Inputs)} c={e.RawCount} "
-                            + $"p={e.RawPhase} s={(e.SyncActive ? 1 : 0)}"),
+                        .. r.Events.Select(e => $"  in={Hex(e.Inputs)} t={e.Ticks} "
+                            + $"k={(byte)e.Kind}"),
                     ];
                 });
             case ["ts", "status"]:
@@ -605,7 +647,7 @@ internal static class TypedDispatch
                 {
                     var s = c.TsStatus();
                     return Ok($"armed={(s.Armed ? 1 : 0)} pending={s.Pending} "
-                        + $"overflow={(s.Overflow ? 1 : 0)}");
+                        + $"overflow={(s.Overflow ? 1 : 0)} maxused={s.Maxused}");
                 });
             case ["ts", "disarm"]:
                 return Run(() =>
@@ -623,6 +665,33 @@ internal static class TypedDispatch
                 return Run(() =>
                 {
                     c.SyncMaster();
+                    return Ok();
+                });
+            case ["sync", "master", var period] when Num(period, out var masterPeriod):
+                return Run(() =>
+                {
+                    c.SyncMaster(masterPeriod);
+                    return Ok();
+                });
+            case ["sync", "status"]:
+                return Run(() => Ok(SyncStatusText(c.SyncStatus())));
+            case ["sync", "period"]:
+                return Run(() => Ok($"period_tick={c.SyncPeriod()}"));
+            case ["sync", "period", var ticks] when Num(ticks, out var periodTick):
+                return Run(() => Ok($"period_tick={c.SyncSetPeriod(periodTick)}"));
+            case ["sync", "start_at", var time] when ulong.TryParse(
+                time, NumberStyles.None, CultureInfo.InvariantCulture, out var startAt):
+                return Run(() =>
+                {
+                    c.SyncStartAt(startAt);
+                    return Ok();
+                });
+            case ["sync", "start_at", var time, "loop", var repeat] when ulong.TryParse(
+                    time, NumberStyles.None, CultureInfo.InvariantCulture, out var loopAt)
+                && Num(repeat, out var loopRepeat) && loopRepeat <= int.MaxValue:
+                return Run(() =>
+                {
+                    c.SyncStartAt(loopAt, PatternMode.Loop, (int)loopRepeat);
                     return Ok();
                 });
             case ["sync", "start"]:
@@ -643,8 +712,6 @@ internal static class TypedDispatch
                     c.SyncDisarm();
                     return Ok();
                 });
-            case ["sync", "count"]:
-                return Run(() => Ok($"clocks={c.SyncCount()}"));
             case ["wdog", var ms] when Num(ms, out var wdogMs):
                 return Run(() =>
                 {
@@ -759,51 +826,22 @@ internal static class TypedDispatch
         _ => null,
     };
 
-    private static readonly string[] MapKeys =
-        ["flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge"];
-
-    private static TypedOutcome? MapSet(Connection c, string[] kv)
+    /// <summary>The <c>sync status</c> response text of <paramref name="s"/>.</summary>
+    private static string SyncStatusText(SyncStatus s)
     {
-        var values = new Dictionary<string, uint>();
-        foreach (var token in kv)
-        {
-            var eq = token.IndexOf('=');
-            if (eq <= 0 || !Num(token[(eq + 1)..], out var v))
-            {
-                return null;
-            }
-
-            var key = token[..eq];
-            if (key == "v")
-            {
-                if (v != Pins.ProtoVersion)
-                {
-                    return null;
-                }
-
-                continue;
-            }
-
-            if (!MapKeys.Contains(key) || !values.TryAdd(key, v))
-            {
-                return null;
-            }
-        }
-
-        if (values.Count != MapKeys.Length || values["flags"] > byte.MaxValue)
-        {
-            return null;
-        }
-
-        var map = new PinMap(
-            (byte)values["flags"], values["dir"], values["pu"], values["pd"], values["def"],
-            values["opol"], values["ipol"], values["edge"]);
-        return Run(() =>
-        {
-            c.MapSet(map);
-            return Ok();
-        });
+        var text = $"state={s.State.ToString().ToLowerInvariant()} gen={s.Generation} "
+            + $"freq_ppm={s.FreqPpm.ToString("+0.0000;-0.0000", CultureInfo.InvariantCulture)} "
+            + $"residual_tick={s.ResidualTick.ToString("+0;-0;+0", CultureInfo.InvariantCulture)} "
+            + $"holdover_ms={s.HoldoverMs} period_tick={s.PeriodTick} seen_tick={s.SeenTick} "
+            + $"start={s.Start.State.ToString().ToLowerInvariant()}";
+        return s.Start.Reason is { } reason
+            ? text + " start_reason=" + SnakeCase(reason.ToString())
+            : text;
     }
+
+    private static string SnakeCase(string pascal) =>
+        string.Concat(pascal.Select((c, i) =>
+            char.IsUpper(c) ? (i == 0 ? "" : "_") + char.ToLowerInvariant(c) : c.ToString()));
 
     private static TypedOutcome? PatternAdd(Connection c, string[] tokens)
     {

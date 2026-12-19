@@ -14,24 +14,40 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .bus import (
+    decode_burst_payload,
+    parse_burst_done,
+    parse_seq_done,
+    parse_uart_rx,
+    parse_uart_tx_done,
+)
 from .errors import (
     InvalidArgumentError,
+    OldWireError,
     ParseError,
     SdkError,
     UnknownEventError,
     from_error_code,
+    from_error_lines,
 )
+from .fields import U8 as _U8
+from .fields import U16 as _U16
+from .fields import U32 as _U32
+from .fields import U64 as _U64
+from .fields import Fields as _Fields
+from .instance import parse_fn_only_event, parse_shift_change
+from .stream import decode_ts_payload
 from .types import (
     MAX_EXCLUSIVE_GROUPS,
-    PROTO_VERSION,
     WDOG_MAX_MS,
     WDOG_MIN_MS,
     Capabilities,
+    ClkDoneEvent,
     EdgeMode,
     FailsafeCause,
     FailsafeEvent,
-    InputChangeEvent,
     IoState,
+    MapView,
     Pads,
     PatternDoneEvent,
     PatternMode,
@@ -44,8 +60,15 @@ from .types import (
     ResetCause,
     ResetInfo,
     SafetyState,
+    ServoDoneEvent,
+    StartDropReason,
+    SyncServo,
+    SyncStart,
+    SyncStatus,
+    TimeKind,
     TimestampEvent,
     TsStatus,
+    UartTxDoneEvent,
     VersionInfo,
     check_dio_mask,
 )
@@ -54,20 +77,12 @@ from .types import (
 #: (R-T1).
 MAX_LINE_BYTES = 256
 
-#: Highest valid ``p=`` (raw phase) value of a timestamp event.
-_MAX_RAW_PHASE = 24
-
 #: ``ts get <max>``: accepted range (a single response is limited by the
 #: device line buffer).
-TS_GET_MAX_EVENTS = 85
+TS_GET_MAX_EVENTS = 63
 
 #: ``pattern run loop <repeat>``: accepted range (u16, no infinite mode).
 PATTERN_LOOP_MAX = 0xFFFF
-
-_U8 = 0xFF
-_U16 = 0xFFFF
-_U32 = 0xFFFFFFFF
-_U64 = 0xFFFFFFFFFFFFFFFF
 
 _DEC = re.compile(r"[0-9]+")
 _HEX = re.compile(r"0[xX][0-9a-fA-F]+")
@@ -117,73 +132,6 @@ def parse_count_field(ok_data: str) -> int:
     raise ParseError(f"missing count= field: {ok_data}")
 
 
-# --- key=value field parsing ---
-
-
-def _parse_number(text: str) -> int | None:
-    """A number given as decimal or ``0x`` hex. Digits only: no sign, no
-    whitespace, no empty digit string. ``None`` when malformed."""
-    if _HEX.fullmatch(text):
-        return int(text, 16)
-    if _DEC.fullmatch(text):
-        return int(text)
-    return None
-
-
-class _Fields:
-    """The ``key=value`` fields of one response, checked against the exact
-    key set the protocol documents for it (order is free)."""
-
-    def __init__(self, ctx: str, data: str, keys: tuple[str, ...]) -> None:
-        self.ctx = ctx
-        self.data = data
-        self.pairs: dict[str, str] = {}
-        for token in data.split():
-            key, sep, value = token.partition("=")
-            if not sep:
-                raise self._error(f"token without '=' ({token})")
-            if key not in keys:
-                raise self._error(f"unexpected key {key}=")
-            if key in self.pairs:
-                raise self._error(f"duplicate key {key}=")
-            self.pairs[key] = value
-        for key in keys:
-            if key not in self.pairs:
-                raise self._error(f"missing {key}= field")
-
-    def _error(self, msg: str) -> ParseError:
-        return ParseError(f"{msg} in {self.ctx}: {self.data}")
-
-    def _invalid(self, key: str) -> ParseError:
-        return ParseError(f"invalid {key}= value in {self.ctx}: {self.data}")
-
-    def raw(self, key: str) -> str:
-        return self.pairs[key]
-
-    def dec(self, key: str, maximum: int) -> int:
-        """Plain decimal integer up to ``maximum``."""
-        value = self.pairs[key]
-        if not _DEC.fullmatch(value) or int(value) > maximum:
-            raise self._invalid(key)
-        return int(value)
-
-    def mask(self, key: str, maximum: int = _U32) -> int:
-        """Mask or bit value: ``0x`` hex (canonical) or decimal."""
-        number = _parse_number(self.pairs[key])
-        if number is None or number > maximum:
-            raise self._invalid(key)
-        return number
-
-    def flag(self, key: str) -> bool:
-        """``0`` or ``1``."""
-        value = self.pairs[key]
-        if value == "0":
-            return False
-        if value == "1":
-            return True
-        raise self._invalid(key)
-
-
 # --- version ---
 
 
@@ -195,7 +143,7 @@ def parse_version(data: str) -> VersionInfo:
     f = _Fields("version", data, ("fw", "proto"))
     parts = f.raw("fw").split(".")
     if len(parts) != 3 or not all(_DEC.fullmatch(p) and int(p) <= _U8 for p in parts):
-        raise f._invalid("fw")
+        raise f.invalid("fw")
     major, minor, patch = (int(p) for p in parts)
     return VersionInfo(
         major=major,
@@ -208,23 +156,59 @@ def parse_version(data: str) -> VersionInfo:
 # --- caps ---
 
 
+def _token_value(data: str, key: str) -> str | None:
+    """The value of the first ``key=value`` token of ``data`` named ``key``."""
+    for token in data.split():
+        name, sep, value = token.partition("=")
+        if sep and name == key:
+            return value
+    return None
+
+
 def parse_caps(data: str) -> Capabilities:
-    """Parse ``dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256
-    ring=256 feat=0x00000003``."""
+    """Parse ``dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000
+    pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000
+    feat=0x000001ff evbuf=16384 warp_max=1500000000``.
+
+    A reply without ``tick_hz`` is the old wire (HOST-013) and fails with
+    :class:`~tcapi.errors.OldWireError`, checked before the strict key set so
+    the old keys (``ts_res_ns``, ``tick_ns``, ``ts_res=``) are not reported
+    as a malformed line."""
+    if _token_value(data, "tick_hz") is None:
+        raise OldWireError(
+            f"`caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): {data}"
+        )
     f = _Fields(
         "caps",
         data,
-        ("dio", "out", "in", "ts_res_ns", "tick_ns", "pattern", "ring", "feat"),
+        (
+            "dio",
+            "out",
+            "in",
+            "tick_hz",
+            "pattern_tick_hz",
+            "pattern",
+            "ring",
+            "sync_period_min",
+            "sync_period_max",
+            "feat",
+            "evbuf",
+            "warp_max",
+        ),
     )
     return Capabilities(
         dio=f.dec("dio", _U8),
         out=f.dec("out", _U8),
         in_=f.dec("in", _U8),
-        ts_res_ns=f.dec("ts_res_ns", _U32),
-        tick_ns=f.dec("tick_ns", _U32),
+        tick_hz=f.dec("tick_hz", _U32),
+        pattern_tick_hz=f.dec("pattern_tick_hz", _U32),
         pattern_max=f.dec("pattern", _U16),
-        ring=f.dec("ring", _U16),
+        ring=f.dec("ring", _U32),
+        sync_period_min=f.dec("sync_period_min", _U32),
+        sync_period_max=f.dec("sync_period_max", _U32),
         features=f.mask("feat"),
+        evbuf=f.dec("evbuf", _U32),
+        warp_max=f.dec("warp_max", _U32),
     )
 
 
@@ -237,7 +221,7 @@ def parse_info(data: str) -> tuple[str, int | None]:
     f = _Fields("info", data, ("uid", "devnum"))
     uid = f.raw("uid")
     if not _UID.fullmatch(uid):
-        raise f._invalid("uid")
+        raise f.invalid("uid")
     devnum = f.dec("devnum", _U8)
     return uid, None if devnum == 255 else devnum
 
@@ -263,20 +247,29 @@ def ping_command(value: int) -> str:
 
 # --- map ---
 
+#: The map version ``map get`` reports and ``map stage`` speaks.
+MAP_VERSION = 3
 
-def parse_map(data: str) -> PinMap:
-    """Parse the ``map get`` response ``v=2 flags=0x00 dir=... edge=...`` and
-    validate it (R-M1): a device reporting an invalid or non-v2 map is an
-    error, not a value."""
+
+def parse_map(data: str) -> MapView:
+    """Parse the ``map get`` response ``v=3 fn_count=0 flags=0x00 dir=...
+    edge=...`` and validate it (R-M1): a device reporting an invalid or
+    non-v3 map is an error, not a value. ``v=2`` is the old wire (HOST-013)
+    and fails with :class:`~tcapi.errors.OldWireError`, whatever else the
+    line carries."""
+    if _token_value(data, "v") == "2":
+        raise OldWireError(
+            f"`map get` answers v=2 (this SDK speaks v={MAP_VERSION}): {data}"
+        )
     f = _Fields(
         "map",
         data,
-        ("v", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge"),
+        ("v", "fn_count", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge"),
     )
     version = f.dec("v", _U8)
-    if version != PROTO_VERSION:
+    if version != MAP_VERSION:
         raise ParseError(f"unsupported map version v={version} in map: {data}")
-    pin_map = PinMap(
+    pins = PinMap(
         flags=f.mask("flags", _U8),
         direction=f.mask("dir"),
         pull_up=f.mask("pu"),
@@ -287,17 +280,12 @@ def parse_map(data: str) -> PinMap:
         edge=f.mask("edge"),
     )
     try:
-        pin_map.validate()
+        pins.validate()
     except InvalidArgumentError as exc:
         raise ParseError(
             f"device reported an invalid map ({exc.message}): {data}"
         ) from exc
-    return pin_map
-
-
-def map_set_command(pin_map: PinMap) -> str:
-    """Build the ``map set`` command for ``pin_map`` (validated first)."""
-    return f"map set {pin_map.to_set_args()}"
+    return MapView(pins=pins, fn_count=f.dec("fn_count", _U16))
 
 
 # --- read / write / state ---
@@ -395,7 +383,7 @@ def ts_arm_command(mask: int, mode: EdgeMode) -> str:
 
 
 def ts_get_command(max_events: int) -> str:
-    """Build the ``ts get <max>`` command (1-85 events per response)."""
+    """Build the ``ts get <max>`` command (1-63 events per response)."""
     if not 1 <= max_events <= TS_GET_MAX_EVENTS:
         raise InvalidArgumentError(
             f"ts get max {max_events} is out of range (1-{TS_GET_MAX_EVENTS})"
@@ -404,44 +392,142 @@ def ts_get_command(max_events: int) -> str:
 
 
 def parse_ts_status(data: str) -> TsStatus:
-    """Parse the ``ts status`` response ``armed=1 pending=2 overflow=0``."""
-    f = _Fields("ts status", data, ("armed", "pending", "overflow"))
+    """Parse the ``ts status`` response ``armed=1 pending=2 overflow=0
+    maxused=2``."""
+    f = _Fields("ts status", data, ("armed", "pending", "overflow", "maxused"))
     return TsStatus(
         armed=f.flag("armed"),
         pending=f.dec("pending", _U32),
         overflow=f.flag("overflow"),
+        maxused=f.dec("maxused", _U32),
     )
 
 
 def parse_ts_get_header(data: str) -> tuple[int, bool]:
     """Parse the header of a ``ts get`` response, ``count=3 overflow=0``,
-    into the number of event lines that follow and the ring-overflow flag."""
+    into the number of event lines that follow and the ring-overflow flag.
+    A count above :data:`TS_GET_MAX_EVENTS` cannot be a legal response (the
+    caller also checks it against the ``max`` it asked for)."""
     f = _Fields("ts get", data, ("count", "overflow"))
-    return f.dec("count", _U32), f.flag("overflow")
+    count = f.dec("count", _U32)
+    if count > TS_GET_MAX_EVENTS:
+        raise f.invalid("count")
+    return count, f.flag("overflow")
 
 
 def parse_ts_event_line(line: str) -> TimestampEvent:
-    """Parse one ``ts get`` event line: ``in=0x00000001 c=1000 p=7 s=1``
+    """Parse one ``ts get`` event line: ``in=0x00000001 t=150000 k=1``
     (surrounding whitespace, including the two leading spaces of a
     continuation line, is ignored)."""
-    f = _Fields("ts event", line.strip(), ("in", "c", "p", "s"))
-    raw_phase = f.dec("p", _U8)
-    if raw_phase > _MAX_RAW_PHASE:
-        raise f._invalid("p")
-    return TimestampEvent(
-        inputs=f.mask("in"),
-        raw_count=f.dec("c", _U32),
-        raw_phase=raw_phase,
-        sync_active=f.flag("s"),
-    )
+    f = _Fields("ts event", line.strip(), ("in", "t", "k"))
+    try:
+        kind = TimeKind(f.dec("k", _U8))
+    except ValueError:
+        raise f.invalid("k") from None
+    return TimestampEvent(inputs=f.mask("in"), ticks=f.dec("t", _U64), kind=kind)
 
 
 # --- sync ---
 
 
-def parse_sync_count(data: str) -> int:
-    """Parse the ``sync count`` response ``clocks=1000000``."""
-    return _Fields("sync count", data, ("clocks",)).dec("clocks", _U64)
+def sync_master_command(period_tick: int | None = None) -> str:
+    """Build ``sync master [<period_tick>]``. The range is the device's
+    (``caps`` ``sync_period_min``..``sync_period_max``); the SDK leaves the
+    check to the device, which answers ``ERR BAD_PARAM``."""
+    if period_tick is None:
+        return "sync master"
+    _check_u32("sync master period", period_tick)
+    return f"sync master {period_tick}"
+
+
+def sync_period_command(period_tick: int | None = None) -> str:
+    """Build ``sync period [<ticks>]``: a read without an argument, a set
+    with one."""
+    if period_tick is None:
+        return "sync period"
+    _check_u32("sync period", period_tick)
+    return f"sync period {period_tick}"
+
+
+def _check_u32(what: str, value: int) -> None:
+    if not 0 <= value <= _U32:
+        raise InvalidArgumentError(f"{what} {value} is not a u32")
+
+
+def parse_sync_period(data: str) -> int:
+    """Parse the ``sync period`` response ``period_tick=150000``."""
+    return _Fields("sync period", data, ("period_tick",)).dec("period_tick", _U32)
+
+
+def sync_start_at_command(time: int, mode: PatternMode, repeat: int = 0) -> str:
+    """Build ``sync start_at <time> [loop <repeat>]``: start the loaded
+    pattern when the global time reaches ``time`` (ticks). ``once`` is sent
+    without a repeat count (the device ignores one); ``loop`` needs 1-65535."""
+    if not 0 <= time <= _U64:
+        raise InvalidArgumentError(f"sync start_at time {time} is not a u64")
+    if mode is PatternMode.ONCE:
+        return f"sync start_at {time}"
+    if not 1 <= repeat <= PATTERN_LOOP_MAX:
+        raise InvalidArgumentError(
+            f"sync start_at loop needs a repeat of 1-{PATTERN_LOOP_MAX}"
+        )
+    return f"sync start_at {time} loop {repeat}"
+
+
+_PPM = re.compile(r"[+-]?[0-9]+\.[0-9]+")
+_SIGNED = re.compile(r"[+-]?[0-9]+")
+
+
+def parse_sync_status(data: str) -> SyncStatus:
+    """Parse the ``sync status`` response ``state=locked gen=1
+    freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000
+    seen_tick=150000 start=idle``; a dropped start adds
+    ``start_reason=<reason>``."""
+    has_reason = any(t.startswith("start_reason=") for t in data.split())
+    keys = (
+        "state",
+        "gen",
+        "freq_ppm",
+        "residual_tick",
+        "holdover_ms",
+        "period_tick",
+        "seen_tick",
+        "start",
+    )
+    f = _Fields("sync status", data, (*keys, "start_reason") if has_reason else keys)
+    try:
+        state = SyncServo(f.raw("state"))
+    except ValueError:
+        raise f.invalid("state") from None
+    try:
+        start = SyncStart(f.raw("start"))
+    except ValueError:
+        raise f.invalid("start") from None
+    if (start is SyncStart.DROPPED) != has_reason:
+        raise f.invalid("start")
+    reason: StartDropReason | None = None
+    if has_reason:
+        try:
+            reason = StartDropReason(f.raw("start_reason"))
+        except ValueError:
+            raise f.invalid("start_reason") from None
+    ppm = f.raw("freq_ppm")
+    residual = f.raw("residual_tick")
+    if not _PPM.fullmatch(ppm):
+        raise f.invalid("freq_ppm")
+    if not _SIGNED.fullmatch(residual) or not -(2**31) <= int(residual) < 2**31:
+        raise f.invalid("residual_tick")
+    return SyncStatus(
+        state=state,
+        generation=f.dec("gen", _U8),
+        freq_ppm=float(ppm),
+        residual_tick=int(residual),
+        holdover_ms=f.dec("holdover_ms", _U32),
+        period_tick=f.dec("period_tick", _U32),
+        seen_tick=f.dec("seen_tick", _U32),
+        start=start,
+        start_reason=reason,
+    )
 
 
 # --- safety functions ---
@@ -494,13 +580,13 @@ def parse_safety(data: str) -> SafetyState:
     try:
         cause = FailsafeCause(f.raw("cause"))
     except ValueError:
-        raise f._invalid("cause") from None
+        raise f.invalid("cause") from None
     failsafe = f.flag("failsafe")
     if failsafe == (cause is FailsafeCause.NONE):
         raise ParseError(f"failsafe latch and cause disagree in safety: {data}")
     excl = f.dec("excl", _U8)
     if excl > MAX_EXCLUSIVE_GROUPS:
-        raise f._invalid("excl")
+        raise f.invalid("excl")
     return SafetyState(
         wdog_ms=f.dec("wdog_ms", _U32),
         remaining_ms=f.dec("remaining_ms", _U32),
@@ -518,7 +604,7 @@ def parse_rstinfo(data: str) -> ResetInfo:
     try:
         cause = ResetCause(f.raw("cause"))
     except ValueError:
-        raise f._invalid("cause") from None
+        raise f.invalid("cause") from None
     return ResetInfo(
         cause=cause, uptime_ms=f.dec("uptime_ms", _U64), boot=f.mask("boot")
     )
@@ -560,9 +646,30 @@ def parse_push_event(payload: str) -> PushEvent:
     logs and discards it)."""
     trimmed = payload.strip()
     kind, _, rest = trimmed.partition(" ")
-    if kind == "INPUT":
-        f = _Fields("INPUT event", rest, ("in", "t"))
-        return InputChangeEvent(inputs=f.mask("in"), t_us=f.dec("t", _U64))
+    if kind == "TS":
+        # The block version tells the kind: 1 input events, 2 shift register
+        # samples. A version this SDK does not know is not delivered (it is
+        # valid traffic of a newer device, discarded like an unknown event).
+        block = decode_ts_payload(rest)
+        if block is None:
+            raise UnknownEventError(f"unsupported ! TS block version: {trimmed}")
+        return block
+    if kind == "BD":
+        return decode_burst_payload(rest)
+    if kind == "SEQ_DONE":
+        return parse_seq_done(rest)
+    if kind == "BURST_DONE":
+        return parse_burst_done(rest)
+    if kind == "UART_RX":
+        return parse_uart_rx(rest)
+    if kind == "UART_TX_DONE":
+        return UartTxDoneEvent(function=parse_uart_tx_done(rest))
+    if kind == "SHIFT_CHANGE":
+        return parse_shift_change(rest)
+    if kind == "CLK_DONE":
+        return ClkDoneEvent(function=parse_fn_only_event("CLK_DONE event", rest))
+    if kind == "SERVO_DONE":
+        return ServoDoneEvent(function=parse_fn_only_event("SERVO_DONE event", rest))
     if kind == "PATTERN_DONE":
         f = _Fields("PATTERN_DONE event", rest, ("loops",))
         return PatternDoneEvent(loops=f.dec("loops", _U16))
@@ -575,14 +682,15 @@ def parse_push_event(payload: str) -> PushEvent:
         try:
             cause = FailsafeCause(f.raw("cause"))
         except ValueError:
-            raise f._invalid("cause") from None
+            raise f.invalid("cause") from None
         if cause is FailsafeCause.NONE:
-            raise f._invalid("cause")
+            raise f.invalid("cause")
         return FailsafeEvent(cause=cause)
     raise UnknownEventError(f"unknown event: {trimmed}")
 
 
 __all__ = [
+    "MAP_VERSION",
     "MAX_LINE_BYTES",
     "PATTERN_LOOP_MAX",
     "TS_GET_MAX_EVENTS",
@@ -592,7 +700,7 @@ __all__ = [
     "devnum_command",
     "excl_set_command",
     "from_error_code",
-    "map_set_command",
+    "from_error_lines",
     "parse_caps",
     "parse_count_field",
     "parse_excl_get",
@@ -608,7 +716,8 @@ __all__ = [
     "parse_rstinfo",
     "parse_safety",
     "parse_state",
-    "parse_sync_count",
+    "parse_sync_period",
+    "parse_sync_status",
     "parse_ts_event_line",
     "parse_ts_get_header",
     "parse_ts_status",
@@ -616,6 +725,9 @@ __all__ = [
     "pattern_add_commands",
     "pattern_run_command",
     "ping_command",
+    "sync_master_command",
+    "sync_period_command",
+    "sync_start_at_command",
     "ts_arm_command",
     "ts_get_command",
     "usbsafe_command",

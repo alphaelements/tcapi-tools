@@ -49,7 +49,7 @@ public class ResultApiTests
         var result = conn.Try(c => c.Read());
 
         Assert.False(result.TryGetValue(out _));
-        Assert.Equal(ErrorCode.Busy, Assert.Throws<SdkException>(() => result.Value).Code);
+        Assert.Equal(ErrorCode.Busy, Assert.ThrowsAny<SdkException>(() => result.Value).Code);
     }
 
     [Fact]

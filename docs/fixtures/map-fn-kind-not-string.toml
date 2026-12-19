@@ -1,0 +1,7 @@
+# kind must be a string.
+# expected_error: fn.x: kind must be a string
+# expected_line: 7
+version = 3
+
+[fn.x]
+kind = 1

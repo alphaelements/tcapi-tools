@@ -1,0 +1,10 @@
+# Check order: a fault in [pins] is reported before one in [fn.*].
+# expected_error: invalid pin GP23: valid pins are GP0-GP22, GP26, GP27
+# expected_line: 10
+version = 3
+
+[fn.x]
+pin = "GP7"
+
+[pins]
+GP23 = {}

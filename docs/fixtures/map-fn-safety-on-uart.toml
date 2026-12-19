@@ -1,0 +1,8 @@
+# uart has no safety setting in the file: safety is an unknown key for it.
+# expected_error: unknown key "safety" for kind "uart" in fn.u0
+# expected_line: 8
+version = 3
+
+[fn.u0]
+kind = "uart"
+safety = "hold"

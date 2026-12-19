@@ -9,19 +9,17 @@
 //! an [`SdkError::Parse`], never a silently defaulted value.
 
 use crate::error::{Result, SdkError};
+use crate::stream::TsBlock;
 use crate::types::{
-    check_dio_mask, Capabilities, EdgeMode, FailsafeCause, IoState, Pads, PatternMode,
+    check_dio_mask, Capabilities, EdgeMode, FailsafeCause, IoState, MapView, Pads, PatternMode,
     PatternState, PatternStatus, PatternStep, PinMap, PushEvent, ResetCause, ResetInfo,
-    SafetyState, TimestampEvent, TsStatus, VersionInfo, MAX_EXCLUSIVE_GROUPS, WDOG_MAX_MS,
-    WDOG_MIN_MS,
+    SafetyState, StartDropReason, SyncServo, SyncStart, SyncStatus, TimeKind, TimestampEvent,
+    TsStatus, VersionInfo, MAX_EXCLUSIVE_GROUPS, WDOG_MAX_MS, WDOG_MIN_MS,
 };
 
 /// Longest request line the device accepts, excluding the CR/LF terminator
 /// (R-T1).
 pub const MAX_LINE_BYTES: usize = 256;
-
-/// Highest valid `p=` (raw phase) value of a timestamp event.
-const MAX_RAW_PHASE: u8 = 24;
 
 /// A single response line, classified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,10 +68,15 @@ pub fn parse_response(line: &str) -> Result<Response> {
 /// Extract `count=N` from the header of a counted multi-line response
 /// (`ts get`, `help`).
 pub fn parse_count_field(ok_data: &str) -> Result<u64> {
-    ok_data
+    let value = ok_data
         .split_whitespace()
         .find_map(|part| part.strip_prefix("count="))
-        .ok_or_else(|| SdkError::Parse(format!("missing count= field: {ok_data}")))?
+        .ok_or_else(|| SdkError::Parse(format!("missing count= field: {ok_data}")))?;
+    // Digits only, like `Fields::dec`: no sign, no radix prefix.
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SdkError::Parse(format!("invalid count= value: {ok_data}")));
+    }
+    value
         .parse()
         .map_err(|_| SdkError::Parse(format!("invalid count= value: {ok_data}")))
 }
@@ -97,9 +100,16 @@ pub(crate) fn parse_u32_hex_or_dec(s: &str) -> Result<u32> {
     }
 }
 
+/// The value of the first `key=value` token of `data` named `key`.
+fn token_value<'a>(data: &'a str, key: &str) -> Option<&'a str> {
+    data.split_whitespace()
+        .find_map(|token| token.split_once('=').filter(|(k, _)| *k == key))
+        .map(|(_, v)| v)
+}
+
 /// The `key=value` fields of one response, checked against the exact key set
 /// the protocol documents for it.
-struct Fields<'a> {
+pub(crate) struct Fields<'a> {
     ctx: &'static str,
     data: &'a str,
     pairs: Vec<(&'a str, &'a str)>,
@@ -108,14 +118,25 @@ struct Fields<'a> {
 impl<'a> Fields<'a> {
     /// Split `data` into `key=value` tokens. Every key in `keys` must be
     /// present exactly once and no other key may appear (order is free).
-    fn parse(ctx: &'static str, data: &'a str, keys: &[&str]) -> Result<Self> {
+    pub(crate) fn parse(ctx: &'static str, data: &'a str, keys: &[&str]) -> Result<Self> {
+        Self::parse_with_optional(ctx, data, keys, &[])
+    }
+
+    /// Like [`Fields::parse`], and the keys in `optional` may also appear
+    /// (at most once). Read them with [`Fields::opt`].
+    pub(crate) fn parse_with_optional(
+        ctx: &'static str,
+        data: &'a str,
+        keys: &[&str],
+        optional: &[&str],
+    ) -> Result<Self> {
         let err = |msg: String| SdkError::Parse(format!("{msg} in {ctx}: {data}"));
-        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(keys.len());
+        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(keys.len() + optional.len());
         for token in data.split_whitespace() {
             let (key, value) = token
                 .split_once('=')
                 .ok_or_else(|| err(format!("token without '=' ({token})")))?;
-            if !keys.contains(&key) {
+            if !keys.contains(&key) && !optional.contains(&key) {
                 return Err(err(format!("unexpected key {key}=")));
             }
             if pairs.iter().any(|(k, _)| *k == key) {
@@ -129,7 +150,7 @@ impl<'a> Fields<'a> {
         Ok(Self { ctx, data, pairs })
     }
 
-    fn raw(&self, key: &str) -> Result<&'a str> {
+    pub(crate) fn raw(&self, key: &str) -> Result<&'a str> {
         self.pairs
             .iter()
             .find(|(k, _)| *k == key)
@@ -137,7 +158,12 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| self.invalid(key))
     }
 
-    fn invalid(&self, key: &str) -> SdkError {
+    /// The value of an optional key, `None` when it is absent.
+    pub(crate) fn opt(&self, key: &str) -> Option<&'a str> {
+        self.pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+    }
+
+    pub(crate) fn invalid(&self, key: &str) -> SdkError {
         SdkError::Parse(format!(
             "invalid {key}= value in {}: {}",
             self.ctx, self.data
@@ -145,30 +171,75 @@ impl<'a> Fields<'a> {
     }
 
     /// Plain decimal integer.
-    fn dec<T: std::str::FromStr>(&self, key: &str) -> Result<T> {
-        let raw = self.raw(key)?;
+    pub(crate) fn dec<T: std::str::FromStr>(&self, key: &str) -> Result<T> {
+        self.dec_of(key, self.raw(key)?)
+    }
+
+    /// Plain decimal integer of the value `raw` read for `key`.
+    pub(crate) fn dec_of<T: std::str::FromStr>(&self, key: &str, raw: &str) -> Result<T> {
         if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
             return Err(self.invalid(key));
         }
         raw.parse().map_err(|_| self.invalid(key))
     }
 
+    /// Signed decimal integer (`-8`, `+3`, `5`).
+    pub(crate) fn signed(&self, key: &str) -> Result<i64> {
+        let raw = self.raw(key)?;
+        let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(self.invalid(key));
+        }
+        raw.parse().map_err(|_| self.invalid(key))
+    }
+
+    /// A decimal number with an optional fraction (`1500`, `1500.0`,
+    /// `-38461.54`); no exponent, no `inf`, no `nan`.
+    pub(crate) fn number(&self, key: &str) -> Result<f64> {
+        self.number_of(key, self.raw(key)?)
+    }
+
+    /// The decimal number in `raw`, read for `key`.
+    pub(crate) fn number_of(&self, key: &str, raw: &str) -> Result<f64> {
+        let body = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        let (int, frac) = body.split_once('.').unwrap_or((body, "0"));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(int) || !digits(frac) {
+            return Err(self.invalid(key));
+        }
+        raw.parse().map_err(|_| self.invalid(key))
+    }
+
     /// Mask or bit value: `0x` hex (canonical) or decimal.
-    fn mask(&self, key: &str) -> Result<u32> {
+    pub(crate) fn mask(&self, key: &str) -> Result<u32> {
         parse_u32_hex_or_dec(self.raw(key)?).map_err(|_| self.invalid(key))
     }
 
-    fn u8_mask(&self, key: &str) -> Result<u8> {
+    pub(crate) fn u8_mask(&self, key: &str) -> Result<u8> {
         u8::try_from(self.mask(key)?).map_err(|_| self.invalid(key))
     }
 
     /// `0` or `1`.
-    fn flag(&self, key: &str) -> Result<bool> {
+    pub(crate) fn flag(&self, key: &str) -> Result<bool> {
         match self.raw(key)? {
             "0" => Ok(false),
             "1" => Ok(true),
             _ => Err(self.invalid(key)),
         }
+    }
+
+    /// `true` or `false`.
+    pub(crate) fn boolean(&self, key: &str) -> Result<bool> {
+        match self.raw(key)? {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(self.invalid(key)),
+        }
+    }
+
+    /// Hex digits, an even number of them (`data=aabbcc`), as bytes.
+    pub(crate) fn hex_bytes(&self, key: &str) -> Result<Vec<u8>> {
+        hex::decode(self.raw(key)?).map_err(|_| self.invalid(key))
     }
 }
 
@@ -201,9 +272,20 @@ pub fn parse_version(data: &str) -> Result<VersionInfo> {
 
 // --- caps ---
 
-/// Parse `dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256
-/// feat=0x00000003`.
+/// Parse `dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000
+/// pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000
+/// feat=0x000001ff evbuf=16384 warp_max=1500000000`.
+///
+/// A `caps` answer without `tick_hz` is the old wire (HOST-013) and fails
+/// with [`SdkError::OldWire`], checked before the strict key set so that the
+/// old keys (`ts_res_ns`, `tick_ns`, `ts_res=`) are not reported as a
+/// malformed line.
 pub fn parse_caps(data: &str) -> Result<Capabilities> {
+    if token_value(data, "tick_hz").is_none() {
+        return Err(SdkError::OldWire(format!(
+            "`caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): {data}"
+        )));
+    }
     let f = Fields::parse(
         "caps",
         data,
@@ -211,22 +293,30 @@ pub fn parse_caps(data: &str) -> Result<Capabilities> {
             "dio",
             "out",
             "in",
-            "ts_res_ns",
-            "tick_ns",
+            "tick_hz",
+            "pattern_tick_hz",
             "pattern",
             "ring",
+            "sync_period_min",
+            "sync_period_max",
             "feat",
+            "evbuf",
+            "warp_max",
         ],
     )?;
     Ok(Capabilities {
         dio: f.dec("dio")?,
         out: f.dec("out")?,
         r#in: f.dec("in")?,
-        ts_res_ns: f.dec("ts_res_ns")?,
-        tick_ns: f.dec("tick_ns")?,
+        tick_hz: f.dec("tick_hz")?,
+        pattern_tick_hz: f.dec("pattern_tick_hz")?,
         pattern_max: f.dec("pattern")?,
         ring: f.dec("ring")?,
+        sync_period_min: f.dec("sync_period_min")?,
+        sync_period_max: f.dec("sync_period_max")?,
         features: f.mask("feat")?,
+        evbuf: f.dec("evbuf")?,
+        warp_max: f.dec("warp_max")?,
     })
 }
 
@@ -251,24 +341,33 @@ pub fn parse_pong(data: &str) -> Result<u32> {
 
 // --- map ---
 
-/// Parse the `map get` response `v=2 flags=0x00 dir=... edge=...` and
-/// validate it (R-M1): a device reporting an invalid or non-v2 map is an
-/// error, not a value.
-pub fn parse_map(data: &str) -> Result<PinMap> {
+/// The map version `map get` reports and `map stage` speaks.
+pub const MAP_VERSION: u8 = 3;
+
+/// Parse the `map get` response `v=3 fn_count=0 flags=0x00 dir=... edge=...`
+/// and validate it (R-M1): a device reporting an invalid or non-v3 map is an
+/// error, not a value. `v=2` is the old wire (HOST-013) and fails with
+/// [`SdkError::OldWire`], whatever else the line carries.
+pub fn parse_map(data: &str) -> Result<MapView> {
+    if token_value(data, "v") == Some("2") {
+        return Err(SdkError::OldWire(format!(
+            "`map get` answers v=2 (this SDK speaks v={MAP_VERSION}): {data}"
+        )));
+    }
     let f = Fields::parse(
         "map",
         data,
         &[
-            "v", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge",
+            "v", "fn_count", "flags", "dir", "pu", "pd", "def", "opol", "ipol", "edge",
         ],
     )?;
     let version: u8 = f.dec("v")?;
-    if version != crate::types::PROTO_VERSION {
+    if version != MAP_VERSION {
         return Err(SdkError::Parse(format!(
             "unsupported map version v={version} in map: {data}"
         )));
     }
-    let map = PinMap {
+    let pins = PinMap {
         flags: f.u8_mask("flags")?,
         direction: f.mask("dir")?,
         pull_up: f.mask("pu")?,
@@ -278,14 +377,12 @@ pub fn parse_map(data: &str) -> Result<PinMap> {
         in_polarity: f.mask("ipol")?,
         edge: f.mask("edge")?,
     };
-    map.validate()
+    pins.validate()
         .map_err(|e| SdkError::Parse(format!("device reported an invalid map ({e}): {data}")))?;
-    Ok(map)
-}
-
-/// Build the `map set` command for `map` (validated first).
-pub fn map_set_command(map: &PinMap) -> Result<String> {
-    Ok(format!("map set {}", map.to_set_args()?))
+    Ok(MapView {
+        pins,
+        fn_count: f.dec("fn_count")?,
+    })
 }
 
 // --- read / write / state ---
@@ -392,18 +489,23 @@ pub fn ts_arm_command(mask: u32, mode: EdgeMode) -> Result<String> {
     Ok(format!("ts arm {mask:#x} {mode}"))
 }
 
-/// Parse the `ts status` response `armed=1 pending=2 overflow=0`.
+/// Parse the `ts status` response `armed=1 pending=2 overflow=0 maxused=2`.
 pub fn parse_ts_status(data: &str) -> Result<TsStatus> {
-    let f = Fields::parse("ts status", data, &["armed", "pending", "overflow"])?;
+    let f = Fields::parse(
+        "ts status",
+        data,
+        &["armed", "pending", "overflow", "maxused"],
+    )?;
     Ok(TsStatus {
         armed: f.flag("armed")?,
         pending: f.dec("pending")?,
         overflow: f.flag("overflow")?,
+        maxused: f.dec("maxused")?,
     })
 }
 
 /// Most events one `ts get` response can carry (line buffer limit).
-pub const TS_GET_MAX: u16 = 85;
+pub const TS_GET_MAX: u16 = 63;
 
 /// Build the `ts get <max>` command. `max` must be 1-[`TS_GET_MAX`]; the
 /// device refuses anything else, so it is not sent.
@@ -417,34 +519,137 @@ pub fn ts_get_command(max: u16) -> Result<String> {
 }
 
 /// Parse the header of a `ts get` response, `count=3 overflow=0`, into the
-/// number of event lines that follow and the ring-overflow flag.
+/// number of event lines that follow and the ring-overflow flag. A count above
+/// [`TS_GET_MAX`] cannot be a legal response and is a parse error (the caller
+/// also checks it against the `max` it asked for).
 pub fn parse_ts_get_header(data: &str) -> Result<(u32, bool)> {
     let f = Fields::parse("ts get", data, &["count", "overflow"])?;
-    Ok((f.dec("count")?, f.flag("overflow")?))
+    let count: u32 = f.dec("count")?;
+    if count > u32::from(TS_GET_MAX) {
+        return Err(f.invalid("count"));
+    }
+    Ok((count, f.flag("overflow")?))
 }
 
-/// Parse one `ts get` event line: `in=0x00000001 c=1000 p=7 s=1`
+/// Parse one `ts get` event line: `in=0x00000001 t=150000 k=1`
 /// (surrounding whitespace, including the two leading spaces of a
 /// continuation line, is ignored).
 pub fn parse_ts_event_line(line: &str) -> Result<TimestampEvent> {
-    let f = Fields::parse("ts event", line.trim(), &["in", "c", "p", "s"])?;
-    let raw_phase: u8 = f.dec("p")?;
-    if raw_phase > MAX_RAW_PHASE {
-        return Err(f.invalid("p"));
-    }
+    let f = Fields::parse("ts event", line.trim(), &["in", "t", "k"])?;
+    let kind = TimeKind::from_code(f.dec("k")?).ok_or_else(|| f.invalid("k"))?;
     Ok(TimestampEvent {
         inputs: f.mask("in")?,
-        raw_count: f.dec("c")?,
-        raw_phase,
-        sync_active: f.flag("s")?,
+        ticks: f.dec("t")?,
+        kind,
     })
 }
 
 // --- sync ---
 
-/// Parse the `sync count` response `clocks=1000000`.
-pub fn parse_sync_count(data: &str) -> Result<u64> {
-    Fields::parse("sync count", data, &["clocks"])?.dec("clocks")
+/// Build `sync master [<period_tick>]`. The range is the device's
+/// (`caps` `sync_period_min`..`sync_period_max`); the SDK leaves the check to
+/// the device, which answers `ERR BAD_PARAM`.
+pub fn sync_master_command(period_tick: Option<u32>) -> String {
+    match period_tick {
+        Some(p) => format!("sync master {p}"),
+        None => "sync master".to_string(),
+    }
+}
+
+/// Build `sync period [<ticks>]`: a read without an argument, a set with one.
+pub fn sync_period_command(period_tick: Option<u32>) -> String {
+    match period_tick {
+        Some(p) => format!("sync period {p}"),
+        None => "sync period".to_string(),
+    }
+}
+
+/// Parse the `sync period` response `period_tick=150000`.
+pub fn parse_sync_period(data: &str) -> Result<u32> {
+    Fields::parse("sync period", data, &["period_tick"])?.dec("period_tick")
+}
+
+/// Build `sync start_at <time> [once|loop <repeat>]`: start the loaded
+/// pattern when the global time reaches `time` (ticks). `once` is sent
+/// without a repeat count (the device ignores one).
+pub fn sync_start_at_command(time: u64, mode: PatternMode, repeat: u16) -> Result<String> {
+    Ok(match mode {
+        PatternMode::Once => format!("sync start_at {time}"),
+        PatternMode::Loop if repeat == 0 => {
+            return Err(SdkError::InvalidArgument(
+                "sync start_at loop needs a repeat of 1-65535".into(),
+            ))
+        }
+        PatternMode::Loop => format!("sync start_at {time} loop {repeat}"),
+    })
+}
+
+/// Parse a `±d.dddd` ppm value: an optional sign, digits, a point and
+/// digits.
+fn parse_ppm(f: &Fields<'_>, key: &str) -> Result<f64> {
+    let raw = f.raw(key)?;
+    let unsigned = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    let (int, frac) = unsigned.split_once('.').ok_or_else(|| f.invalid(key))?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(int) || !digits(frac) {
+        return Err(f.invalid(key));
+    }
+    raw.parse().map_err(|_| f.invalid(key))
+}
+
+/// A signed decimal integer with a mandatory-or-absent `+`/`-` sign.
+fn parse_signed(f: &Fields<'_>, key: &str) -> Result<i32> {
+    let raw = f.raw(key)?;
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(f.invalid(key));
+    }
+    raw.parse().map_err(|_| f.invalid(key))
+}
+
+/// Parse the `sync status` response `state=locked gen=1 freq_ppm=+0.0000
+/// residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000
+/// start=idle`; a dropped start adds `start_reason=<reason>`.
+pub fn parse_sync_status(data: &str) -> Result<SyncStatus> {
+    let has_reason = data
+        .split_whitespace()
+        .any(|t| t.starts_with("start_reason="));
+    let mut keys = vec![
+        "state",
+        "gen",
+        "freq_ppm",
+        "residual_tick",
+        "holdover_ms",
+        "period_tick",
+        "seen_tick",
+        "start",
+    ];
+    if has_reason {
+        keys.push("start_reason");
+    }
+    let f = Fields::parse("sync status", data, &keys)?;
+    let state = SyncServo::from_name(f.raw("state")?).ok_or_else(|| f.invalid("state"))?;
+    let start = match (f.raw("start")?, has_reason) {
+        ("idle", false) => SyncStart::Idle,
+        ("scheduled", false) => SyncStart::Scheduled,
+        ("armed", false) => SyncStart::Armed,
+        ("started", false) => SyncStart::Started,
+        ("dropped", true) => SyncStart::Dropped(
+            StartDropReason::from_name(f.raw("start_reason")?)
+                .ok_or_else(|| f.invalid("start_reason"))?,
+        ),
+        _ => return Err(f.invalid("start")),
+    };
+    Ok(SyncStatus {
+        state,
+        generation: f.dec("gen")?,
+        freq_ppm: parse_ppm(&f, "freq_ppm")?,
+        residual_tick: parse_signed(&f, "residual_tick")?,
+        holdover_ms: f.dec("holdover_ms")?,
+        period_tick: f.dec("period_tick")?,
+        seen_tick: f.dec("seen_tick")?,
+        start,
+    })
 }
 
 // --- push events ---
@@ -576,13 +781,33 @@ pub fn parse_push_event(payload: &str) -> Result<PushEvent> {
     let (kind, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
 
     match kind {
-        "INPUT" => {
-            let f = Fields::parse("INPUT event", rest, &["in", "t"])?;
-            Ok(PushEvent::InputChange {
-                inputs: f.mask("in")?,
-                t_us: f.dec("t")?,
-            })
-        }
+        // The block version tells the kind: 1 input events, 2 shift register
+        // samples. A version this SDK does not know is surfaced as `Unknown`.
+        "TS" => match crate::stream::decode_ts_payload(rest)? {
+            TsBlock::Events(block) => Ok(PushEvent::Events(block)),
+            TsBlock::Shift(block) => Ok(PushEvent::ShiftSamples(block)),
+            TsBlock::Other { .. } => Ok(PushEvent::Unknown {
+                raw: trimmed.to_string(),
+            }),
+        },
+        "BD" => Ok(PushEvent::BurstData(crate::bus::decode_burst_payload(
+            rest,
+        )?)),
+        "SEQ_DONE" => Ok(PushEvent::SeqDone(crate::bus::parse_seq_done(rest)?)),
+        "BURST_DONE" => Ok(PushEvent::BurstDone(crate::bus::parse_burst_done(rest)?)),
+        "UART_RX" => Ok(PushEvent::UartRx(crate::bus::parse_uart_rx(rest)?)),
+        "UART_TX_DONE" => Ok(PushEvent::UartTxDone {
+            function: crate::bus::parse_uart_tx_done(rest)?,
+        }),
+        "SHIFT_CHANGE" => Ok(PushEvent::ShiftChange(crate::instance::parse_shift_change(
+            rest,
+        )?)),
+        "CLK_DONE" => Ok(PushEvent::ClkDone {
+            function: crate::instance::parse_fn_only_event("CLK_DONE event", rest)?,
+        }),
+        "SERVO_DONE" => Ok(PushEvent::ServoDone {
+            function: crate::instance::parse_fn_only_event("SERVO_DONE event", rest)?,
+        }),
         "PATTERN_DONE" => Ok(PushEvent::PatternDone {
             loops: Fields::parse("PATTERN_DONE event", rest, &["loops"])?.dec("loops")?,
         }),
@@ -639,8 +864,8 @@ mod tests {
     #[test]
     fn response_push() {
         assert_eq!(
-            parse_response("! INPUT in=0x00000005 t=99\r\n").unwrap(),
-            Response::Push("INPUT in=0x00000005 t=99".into())
+            parse_response("! PATTERN_DONE loops=99\r\n").unwrap(),
+            Response::Push("PATTERN_DONE loops=99".into())
         );
     }
 
@@ -653,7 +878,10 @@ mod tests {
 
     #[test]
     fn ok_data_maps_err_codes() {
-        assert_matches!(Response::Err("BUSY".into()).ok_data(), Err(SdkError::Busy));
+        assert_matches!(
+            Response::Err("BUSY".into()).ok_data(),
+            Err(SdkError::Busy { .. })
+        );
         assert_matches!(
             Response::Err("WHAT".into()).ok_data(),
             Err(SdkError::UnknownDevice(_))
@@ -678,6 +906,54 @@ mod tests {
         assert_matches!(parse_count_field("n=2"), Err(SdkError::Parse(_)));
         assert_matches!(parse_count_field("count=abc"), Err(SdkError::Parse(_)));
         assert_matches!(parse_count_field("count=-1"), Err(SdkError::Parse(_)));
+    }
+
+    #[test]
+    fn count_field_is_digits_only() {
+        for bad in ["count=+3", "count=", "count=0x3", "count= 3", "count=3.0"] {
+            assert_matches!(parse_count_field(bad), Err(SdkError::Parse(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ts_get_header_refuses_a_count_above_63() {
+        assert_eq!(
+            parse_ts_get_header("count=63 overflow=0").unwrap(),
+            (63, false)
+        );
+        for bad in ["count=64 overflow=0", "count=500 overflow=1"] {
+            assert_matches!(parse_ts_get_header(bad), Err(SdkError::Parse(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn version_2_blocks_are_shift_samples() {
+        // pfn-shift.txt `shift_samples_ride_the_event_stream`: four samples
+        // of `keyp`, 16 bits, every 150000 ticks.
+        let ev =
+            parse_push_event("TS IAAABGtleXAQAAQAAPCTCQCrzQHwkwmrzQHwkwmrzQHwkwmrzQ==").unwrap();
+        let PushEvent::ShiftSamples(block) = ev else {
+            panic!("not shift samples: {ev:?}");
+        };
+        assert_eq!(
+            (block.seq, block.function.as_str(), block.bits),
+            (0, "keyp", 16)
+        );
+        assert_eq!((block.lost, block.kind), (0, Some(TimeKind::Local)));
+        let got: Vec<(u64, u64, Vec<u8>)> = block
+            .samples
+            .iter()
+            .map(|s| (s.period, s.ticks, s.value.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, 150_000, vec![0xab, 0xcd]),
+                (1, 300_000, vec![0xab, 0xcd]),
+                (2, 450_000, vec![0xab, 0xcd]),
+                (3, 600_000, vec![0xab, 0xcd]),
+            ]
+        );
     }
 
     // --- Fields strictness (shared by every parser) ---
@@ -746,41 +1022,92 @@ mod tests {
 
     // --- caps ---
 
-    const CAPS: &str =
-        "dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000003";
+    const CAPS: &str = "dio=25 out=2 in=23 tick_hz=150000000 pattern_tick_hz=5000000 \
+         pattern=256 ring=16384 sync_period_min=1000 sync_period_max=1500000000 \
+         feat=0x000001ff evbuf=16384 warp_max=1500000000";
 
     #[test]
     fn caps_basic() {
         let c = parse_caps(CAPS).unwrap();
         assert_eq!((c.dio, c.out, c.r#in), (25, 2, 23));
-        assert_eq!((c.ts_res_ns, c.tick_ns), (40, 200));
-        assert_eq!((c.pattern_max, c.ring), (256, 256));
-        assert_eq!(c.features, 3);
-        assert!(c.has_sync() && c.has_reset());
+        assert_eq!((c.tick_hz, c.pattern_tick_hz), (150_000_000, 5_000_000));
+        assert_eq!((c.pattern_max, c.ring), (256, 16384));
+        assert_eq!(
+            (c.sync_period_min, c.sync_period_max),
+            (1000, 1_500_000_000)
+        );
+        assert_eq!((c.evbuf, c.warp_max), (16384, 1_500_000_000));
+        assert_eq!(c.features, 0x1ff);
+        assert!(c.has_sync() && c.has_reset() && c.has(crate::types::Feature::StartAt));
     }
 
     #[test]
-    fn caps_zero_features() {
+    fn caps_zero_features_and_range_ends() {
         let c = parse_caps(
-            "dio=25 out=0 in=25 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x00000000",
+            &CAPS
+                .replace("feat=0x000001ff", "feat=0x00000000")
+                .replace("out=2 in=23", "out=0 in=25"),
         )
         .unwrap();
         assert_eq!(c.out, 0);
         assert!(!c.has_sync() && !c.has_reset());
+        // u32 ends of the new fields.
+        let c = parse_caps(&CAPS.replace("warp_max=1500000000", "warp_max=4294967295")).unwrap();
+        assert_eq!(c.warp_max, u32::MAX);
+        assert_matches!(
+            parse_caps(&CAPS.replace("warp_max=1500000000", "warp_max=4294967296")),
+            Err(SdkError::Parse(_))
+        );
     }
 
     #[test]
-    fn caps_v1_format_is_rejected() {
-        // v1 reported `ts_res=40ns` and had no `tick_ns`.
+    fn caps_old_format_is_rejected() {
+        // Phase 9.6 reported `ts_res_ns` / `tick_ns`; v1 `ts_res=40ns`.
+        // Both have no `tick_hz`: the old wire, told apart from a malformed
+        // line by its own error.
+        assert_matches!(
+            parse_caps("dio=25 out=2 in=23 ts_res_ns=40 tick_ns=200 pattern=256 ring=256 feat=0x3"),
+            Err(SdkError::OldWire(m)) if m.contains("tick_hz")
+        );
         assert_matches!(
             parse_caps("dio=23 out=12 in=11 ts_res=40ns pattern=256 ring=256 feat=0x1"),
+            Err(SdkError::OldWire(_))
+        );
+        // No `ts_res_ns` next to the new keys either.
+        assert_matches!(
+            parse_caps(&format!("{CAPS} ts_res_ns=40")),
             Err(SdkError::Parse(_))
         );
     }
 
     #[test]
     fn caps_missing_or_malformed_field() {
-        assert_matches!(parse_caps("dio=25 out=12 in=11"), Err(SdkError::Parse(_)));
+        assert_matches!(
+            parse_caps("dio=25 out=12 in=11 tick_hz=150000000"),
+            Err(SdkError::Parse(_))
+        );
+        assert_matches!(parse_caps("dio=25 out=12 in=11"), Err(SdkError::OldWire(_)));
+        for key in [
+            "tick_hz",
+            "pattern_tick_hz",
+            "ring",
+            "sync_period_min",
+            "sync_period_max",
+            "evbuf",
+            "warp_max",
+        ] {
+            let without: Vec<&str> = CAPS
+                .split_whitespace()
+                .filter(|t| !t.starts_with(&format!("{key}=")))
+                .collect();
+            let reply = without.join(" ");
+            if key == "tick_hz" {
+                // The one key that tells the old wire apart.
+                assert_matches!(parse_caps(&reply), Err(SdkError::OldWire(_)), "{key}");
+            } else {
+                assert_matches!(parse_caps(&reply), Err(SdkError::Parse(_)), "{key}");
+            }
+        }
         assert_matches!(
             parse_caps(&CAPS.replace("dio=25", "dio=banana")),
             Err(SdkError::Parse(_))
@@ -843,35 +1170,69 @@ mod tests {
 
     // --- map ---
 
-    const MAP: &str = "v=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 \
+    const MAP: &str = "v=3 fn_count=2 flags=0x00 dir=0x0000000f pu=0x000000f0 pd=0x0c7fff00 \
                        def=0x00000005 opol=0x00000008 ipol=0x00000100 edge=0x0c7ffff0";
 
     #[test]
-    fn map_get_round_trips_through_set_command() {
-        let map = parse_map(MAP).unwrap();
-        assert_eq!(map_set_command(&map).unwrap(), format!("map set {MAP}"));
+    fn map_get_v3_carries_the_pins_and_the_function_count() {
+        let view = parse_map(MAP).unwrap();
+        assert_eq!(view.fn_count, 2);
+        assert_eq!(view.pins.direction, 0xf);
+        assert_eq!(view.pins.pull_up, 0xf0);
+        assert_eq!(view.pins.in_polarity, 0x100);
     }
 
     #[test]
     fn map_default_response() {
-        let map = parse_map(
-            "v=2 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff def=0x00000000 \
-             opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff",
+        let view = parse_map(
+            "v=3 fn_count=0 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7fffff \
+             def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7fffff",
         )
         .unwrap();
-        assert_eq!(map, PinMap::default());
+        assert_eq!(view.pins, PinMap::default());
+        assert_eq!(view.fn_count, 0);
     }
 
     #[test]
-    fn map_rejects_wrong_version() {
+    fn map_fn_count_boundaries() {
+        assert_eq!(
+            parse_map(&MAP.replace("fn_count=2", "fn_count=65535"))
+                .unwrap()
+                .fn_count,
+            65535
+        );
+        for bad in ["fn_count=65536", "fn_count=-1", "fn_count=", "fn_count=x"] {
+            assert_matches!(
+                parse_map(&MAP.replace("fn_count=2", bad)),
+                Err(SdkError::Parse(_)),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_rejects_other_versions_and_the_v2_shape() {
+        for v in ["v=1", "v=4"] {
+            assert_matches!(
+                parse_map(&MAP.replace("v=3", v)),
+                Err(SdkError::Parse(_)),
+                "{v}"
+            );
+        }
+        // v=2 is the old wire, with or without the v3 keys.
         assert_matches!(
-            parse_map(&MAP.replace("v=2", "v=1")),
+            parse_map(&MAP.replace("v=3", "v=2")),
+            Err(SdkError::OldWire(m)) if m.contains("v=2")
+        );
+        // v2 had no fn_count.
+        assert_matches!(
+            parse_map(&MAP.replace("fn_count=2 ", "").replace("v=3", "v=2")),
+            Err(SdkError::OldWire(_))
+        );
+        assert_matches!(
+            parse_map(&MAP.replace("fn_count=2 ", "")),
             Err(SdkError::Parse(_))
         );
-    }
-
-    #[test]
-    fn map_rejects_v1_format() {
         assert_matches!(
             parse_map("v=1 out=0:12 in=12:11 pull=up flags=0x01"),
             Err(SdkError::Parse(_))
@@ -889,7 +1250,10 @@ mod tests {
 
     #[test]
     fn map_missing_unknown_or_bad_field() {
-        assert_matches!(parse_map("v=2 flags=0x00"), Err(SdkError::Parse(_)));
+        assert_matches!(
+            parse_map("v=3 fn_count=0 flags=0x00"),
+            Err(SdkError::Parse(_))
+        );
         assert_matches!(
             parse_map(&format!("{MAP} extra=0x0")),
             Err(SdkError::Parse(_))
@@ -902,15 +1266,6 @@ mod tests {
             parse_map(&MAP.replace("pu=0x000000f0", "pu=0xzz")),
             Err(SdkError::Parse(_))
         );
-    }
-
-    #[test]
-    fn map_set_command_refuses_invalid_map() {
-        let bad = PinMap {
-            flags: 1,
-            ..PinMap::default()
-        };
-        assert_matches!(map_set_command(&bad), Err(SdkError::InvalidArgument(_)));
     }
 
     // --- read / write / state ---
@@ -1056,8 +1411,9 @@ mod tests {
     #[test]
     fn ts_get_commands() {
         assert_eq!(ts_get_command(1).unwrap(), "ts get 1");
-        assert_eq!(ts_get_command(85).unwrap(), "ts get 85");
-        for bad in [0, 86, 256, u16::MAX] {
+        assert_eq!(ts_get_command(63).unwrap(), "ts get 63");
+        assert_eq!(TS_GET_MAX, 63);
+        for bad in [0, 64, 85, 256, u16::MAX] {
             assert_matches!(
                 ts_get_command(bad),
                 Err(SdkError::InvalidArgument(_)),
@@ -1131,22 +1487,34 @@ mod tests {
 
     #[test]
     fn ts_status_basic() {
-        let s = parse_ts_status("armed=1 pending=256 overflow=1").unwrap();
-        assert_eq!((s.armed, s.pending, s.overflow), (true, 256, true));
-        let s = parse_ts_status("armed=0 pending=0 overflow=0").unwrap();
-        assert_eq!((s.armed, s.pending, s.overflow), (false, 0, false));
+        let s = parse_ts_status("armed=1 pending=256 overflow=1 maxused=300").unwrap();
+        assert_eq!(
+            (s.armed, s.pending, s.overflow, s.maxused),
+            (true, 256, true, 300)
+        );
+        let s = parse_ts_status("armed=0 pending=0 overflow=0 maxused=0").unwrap();
+        assert_eq!(
+            (s.armed, s.pending, s.overflow, s.maxused),
+            (false, 0, false, 0)
+        );
+        let s = parse_ts_status("armed=1 pending=16384 overflow=0 maxused=16384").unwrap();
+        assert_eq!(s.maxused, 16384);
     }
 
     #[test]
     fn ts_status_malformed() {
-        assert_matches!(
-            parse_ts_status("armed=2 pending=0 overflow=0"),
-            Err(SdkError::Parse(_))
-        );
-        assert_matches!(
-            parse_ts_status("armed=1 pending=0"),
-            Err(SdkError::Parse(_))
-        );
+        for bad in [
+            "armed=2 pending=0 overflow=0 maxused=0",
+            "armed=1 pending=0 overflow=0",
+            // The old three-key form (no maxused) fails loudly.
+            "armed=1 pending=0",
+            "armed=1 pending=0 overflow=0 maxused=-1",
+            "armed=1 pending=0 overflow=0 maxused=x",
+            "armed=1 pending=0 overflow=0 maxused=4294967296",
+            "armed=1 pending=0 overflow=0 maxused=0 extra=1",
+        ] {
+            assert_matches!(parse_ts_status(bad), Err(SdkError::Parse(_)), "{bad}");
+        }
     }
 
     #[test]
@@ -1156,8 +1524,8 @@ mod tests {
             (3, false)
         );
         assert_eq!(
-            parse_ts_get_header("overflow=1 count=85").unwrap(),
-            (85, true)
+            parse_ts_get_header("overflow=1 count=63").unwrap(),
+            (63, true)
         );
         assert_eq!(
             parse_ts_get_header("count=0 overflow=0").unwrap(),
@@ -1182,37 +1550,41 @@ mod tests {
 
     #[test]
     fn ts_event_basic() {
-        let ev = parse_ts_event_line("  in=0x00000005 c=1000 p=7 s=1").unwrap();
-        assert_eq!(ev.inputs, 5);
-        assert_eq!(ev.raw_count, 1000);
-        assert_eq!(ev.raw_phase, 7);
-        assert!(ev.sync_active);
-        assert_eq!(ev.ns(40), 1_000_280);
-    }
-
-    #[test]
-    fn ts_event_free_running() {
-        let ev = parse_ts_event_line("in=0x00000001 c=500 p=0 s=0").unwrap();
-        assert!(!ev.sync_active);
-        assert_eq!(ev.ns(40), 500_000);
-    }
-
-    #[test]
-    fn ts_event_phase_limits() {
+        let ev = parse_ts_event_line("  in=0x00000005 t=1000000 k=1").unwrap();
         assert_eq!(
-            parse_ts_event_line("in=0x1 c=0 p=24 s=1").unwrap().ns(40),
-            960
+            ev,
+            TimestampEvent {
+                inputs: 5,
+                ticks: 1_000_000,
+                kind: TimeKind::Global
+            }
         );
+    }
+
+    #[test]
+    fn ts_event_kinds_and_64_bit_time() {
+        for (k, kind) in [
+            (0, TimeKind::Local),
+            (1, TimeKind::Global),
+            (2, TimeKind::Holdover),
+        ] {
+            let ev = parse_ts_event_line(&format!("in=0x1 t=0 k={k}")).unwrap();
+            assert_eq!(ev.kind, kind);
+            assert_eq!(kind.code(), k);
+        }
+        let ev = parse_ts_event_line("in=0x1 t=18446744073709551615 k=0").unwrap();
+        assert_eq!(ev.ticks, u64::MAX);
         assert_matches!(
-            parse_ts_event_line("in=0x1 c=0 p=25 s=1"),
+            parse_ts_event_line("in=0x1 t=18446744073709551616 k=0"),
             Err(SdkError::Parse(_))
         );
     }
 
     #[test]
     fn ts_event_old_formats_are_rejected() {
+        // Phase 9.6: c= p= s=.
         assert_matches!(
-            parse_ts_event_line("0x00000005 c=1000 p=7 s=1"),
+            parse_ts_event_line("in=0x00000005 c=1000 p=7 s=1"),
             Err(SdkError::Parse(_))
         );
         assert_matches!(
@@ -1224,11 +1596,14 @@ mod tests {
     #[test]
     fn ts_event_missing_or_bad_fields() {
         for bad in [
-            "in=0x05 c=1000 p=7",
-            "c=1000 p=7 s=1",
-            "in=0x05 c=1000 p=7 s=2",
-            "in=0x05 c=4294967296 p=7 s=1",
-            "in=0x05 c=1 p=7 s=1 extra=1",
+            "in=0x05 t=1000",
+            "t=1000 k=1",
+            "in=0x05 k=1",
+            "in=0x05 t=1000 k=3",
+            "in=0x05 t=1000 k=-1",
+            "in=0x05 t=-1 k=0",
+            "in=0x05 t=1 k=0 extra=1",
+            "in=0x05 t=1 k=0 k=1",
             "",
         ] {
             assert_matches!(parse_ts_event_line(bad), Err(SdkError::Parse(_)), "{bad}");
@@ -1238,33 +1613,207 @@ mod tests {
     // --- sync ---
 
     #[test]
-    fn sync_count_basic() {
-        assert_eq!(parse_sync_count("clocks=1000000").unwrap(), 1_000_000);
+    fn sync_master_and_period_commands() {
+        assert_eq!(sync_master_command(None), "sync master");
+        assert_eq!(sync_master_command(Some(150_000)), "sync master 150000");
+        assert_eq!(sync_period_command(None), "sync period");
         assert_eq!(
-            parse_sync_count("clocks=4294967297").unwrap(),
-            4_294_967_297
+            sync_period_command(Some(u32::MAX)),
+            "sync period 4294967295"
+        );
+        assert_eq!(parse_sync_period("period_tick=150000").unwrap(), 150_000);
+        for bad in [
+            "",
+            "period_tick=",
+            "period_tick=-1",
+            "period=1",
+            "period_tick=4294967296",
+        ] {
+            assert_matches!(parse_sync_period(bad), Err(SdkError::Parse(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sync_start_at_command_forms() {
+        assert_eq!(
+            sync_start_at_command(9_000_000, PatternMode::Once, 0).unwrap(),
+            "sync start_at 9000000"
+        );
+        // The repeat of `once` is not sent.
+        assert_eq!(
+            sync_start_at_command(1, PatternMode::Once, 7).unwrap(),
+            "sync start_at 1"
+        );
+        assert_eq!(
+            sync_start_at_command(u64::MAX, PatternMode::Loop, 2).unwrap(),
+            "sync start_at 18446744073709551615 loop 2"
+        );
+        assert_eq!(
+            sync_start_at_command(9, PatternMode::Loop, 65535).unwrap(),
+            "sync start_at 9 loop 65535"
+        );
+        assert_matches!(
+            sync_start_at_command(9, PatternMode::Loop, 0),
+            Err(SdkError::InvalidArgument(_))
+        );
+    }
+
+    const SYNC: &str = "state=locked gen=3 freq_ppm=+100.0101 residual_tick=-2 holdover_ms=0 \
+                        period_tick=150000 seen_tick=149985 start=idle";
+
+    #[test]
+    fn sync_status_every_field() {
+        let st = parse_sync_status(SYNC).unwrap();
+        assert_eq!(st.state, SyncServo::Locked);
+        assert_eq!(st.generation, 3);
+        assert!((st.freq_ppm - 100.0101).abs() < 1e-9);
+        assert_eq!(st.residual_tick, -2);
+        assert_eq!(st.holdover_ms, 0);
+        assert_eq!((st.period_tick, st.seen_tick), (150_000, 149_985));
+        assert_eq!(st.start, SyncStart::Idle);
+    }
+
+    #[test]
+    fn sync_status_states_and_starts() {
+        for (name, state) in [
+            ("unsynced", SyncServo::Unsynced),
+            ("acquiring", SyncServo::Acquiring),
+            ("locked", SyncServo::Locked),
+            ("holdover", SyncServo::Holdover),
+        ] {
+            let st = parse_sync_status(&SYNC.replace("locked", name)).unwrap();
+            assert_eq!(st.state, state);
+        }
+        for (name, start) in [
+            ("idle", SyncStart::Idle),
+            ("scheduled", SyncStart::Scheduled),
+            ("armed", SyncStart::Armed),
+            ("started", SyncStart::Started),
+        ] {
+            let st =
+                parse_sync_status(&SYNC.replace("start=idle", &format!("start={name}"))).unwrap();
+            assert_eq!(st.start, start);
+        }
+    }
+
+    #[test]
+    fn sync_status_dropped_start_names_its_reason() {
+        for (name, reason) in [
+            ("not_locked", StartDropReason::NotLocked),
+            ("past", StartDropReason::Past),
+            ("too_far", StartDropReason::TooFar),
+            ("pattern_refused", StartDropReason::PatternRefused),
+            ("engine_refused", StartDropReason::EngineRefused),
+            ("lock_lost", StartDropReason::LockLost),
+            ("early_fire", StartDropReason::EarlyFire),
+        ] {
+            let line = SYNC.replace("start=idle", &format!("start=dropped start_reason={name}"));
+            assert_eq!(
+                parse_sync_status(&line).unwrap().start,
+                SyncStart::Dropped(reason),
+                "{name}"
+            );
+        }
+        // A dropped start without a reason, a reason without a drop, and an
+        // unknown reason are all refused.
+        for bad in [
+            SYNC.replace("start=idle", "start=dropped"),
+            SYNC.replace("start=idle", "start=started start_reason=past"),
+            SYNC.replace("start=idle", "start=dropped start_reason=cosmic"),
+            SYNC.replace("start=idle", "start=maybe"),
+        ] {
+            assert_matches!(parse_sync_status(&bad), Err(SdkError::Parse(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sync_status_number_forms() {
+        // Signed values accept both signs and the unsigned digits of the docs.
+        let st = parse_sync_status(
+            &SYNC
+                .replace("freq_ppm=+100.0101", "freq_ppm=-99.9899")
+                .replace("residual_tick=-2", "residual_tick=+0"),
+        )
+        .unwrap();
+        assert!((st.freq_ppm + 99.9899).abs() < 1e-9);
+        assert_eq!(st.residual_tick, 0);
+        assert!(
+            (parse_sync_status(&SYNC.replace("+100.0101", "0.4658"))
+                .unwrap()
+                .freq_ppm
+                - 0.4658)
+                .abs()
+                < 1e-9
+        );
+        // i32 and u8/u32 ends.
+        let st = parse_sync_status(
+            &SYNC
+                .replace("residual_tick=-2", "residual_tick=-2147483648")
+                .replace("gen=3", "gen=255")
+                .replace("seen_tick=149985", "seen_tick=4294967295"),
+        )
+        .unwrap();
+        assert_eq!(
+            (st.residual_tick, st.generation, st.seen_tick),
+            (i32::MIN, 255, u32::MAX)
         );
     }
 
     #[test]
-    fn sync_count_rejects_count_key() {
-        // `count=` is reserved for counted multi-line responses (R-T2).
-        assert_matches!(parse_sync_count("count=1000000"), Err(SdkError::Parse(_)));
-        assert_matches!(parse_sync_count("1000000"), Err(SdkError::Parse(_)));
+    fn sync_status_malformed() {
+        for bad in [
+            SYNC.replace("gen=3", "gen=256"),
+            SYNC.replace("freq_ppm=+100.0101", "freq_ppm=nan"),
+            SYNC.replace("freq_ppm=+100.0101", "freq_ppm=100"),
+            SYNC.replace("freq_ppm=+100.0101", "freq_ppm=+.5"),
+            SYNC.replace("freq_ppm=+100.0101", "freq_ppm=1e3"),
+            SYNC.replace("residual_tick=-2", "residual_tick=--2"),
+            SYNC.replace("residual_tick=-2", "residual_tick=2147483648"),
+            SYNC.replace("state=locked", "state=maybe"),
+            SYNC.replace(" start=idle", ""),
+            SYNC.replace(" seen_tick=149985", ""),
+            format!("{SYNC} extra=1"),
+            // The sync count reply must not parse as a status.
+            "clocks=1000000".to_string(),
+            String::new(),
+        ] {
+            assert_matches!(parse_sync_status(&bad), Err(SdkError::Parse(_)), "{bad}");
+        }
     }
 
     // --- push events ---
 
     #[test]
-    fn push_input_change() {
+    fn push_ts_block_is_decoded() {
+        // stream.txt stream_events_within_the_timer_share_a_block: three
+        // changes (pin 0 up, down, pins 0 and 1 up) in one block.
+        let ev = parse_push_event("TS EAAAAwAAAAAA7gUBwgMAlgGAAw==").unwrap();
+        let PushEvent::Events(block) = ev else {
+            panic!("not an event block: {ev:?}");
+        };
+        assert_eq!((block.seq, block.lost, block.kind), (0, 0, TimeKind::Local));
+        let got: Vec<(u64, u32)> = block.events.iter().map(|e| (e.ticks, e.inputs)).collect();
+        assert_eq!(got, [(750, 1), (1200, 0), (1350, 3)]);
+    }
+
+    #[test]
+    fn push_ts_block_of_an_unknown_version_is_unknown_not_an_error() {
+        let ev = parse_push_event("TS MAAAAAA=").unwrap();
+        assert_matches!(ev, PushEvent::Unknown { ref raw } if raw.starts_with("TS "));
+    }
+
+    #[test]
+    fn push_ts_block_malformed_is_an_error() {
+        for bad in ["TS", "TS ", "TS !!!!", "TS EAAAAA==", "TS EAAAAAAAAAAAAA=="] {
+            assert_matches!(parse_push_event(bad), Err(SdkError::Parse(_)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn push_input_is_gone() {
+        // The v1 `! INPUT` line is not an event any more.
         let ev = parse_push_event("INPUT in=0x00000005 t=1234567890").unwrap();
-        assert_matches!(
-            ev,
-            PushEvent::InputChange {
-                inputs: 5,
-                t_us: 1234567890
-            }
-        );
+        assert_matches!(ev, PushEvent::Unknown { .. });
     }
 
     #[test]
@@ -1288,10 +1837,6 @@ mod tests {
             "PATTERN_TIMEOUT loops=abc",
             "PATTERN_DONE loops=abc",
             "PATTERN_DONE loops=65536",
-            "INPUT t=99",
-            "INPUT in=0x05",
-            "INPUT 0x05 t=99",
-            "INPUT in=garbage t=1",
         ] {
             assert_matches!(parse_push_event(bad), Err(SdkError::Parse(_)), "{bad}");
         }

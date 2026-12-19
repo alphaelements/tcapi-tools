@@ -1,4 +1,4 @@
-# Configuration files: `map.toml`, `pattern.toml` and `safety.toml` (schema v2)
+# Configuration files: `map.toml` (schema v3), `pattern.toml` and `safety.toml` (schema v2)
 
 Canonical definition of the three host-side TOML formats. Every implementation
 (Rust / TypeScript / Python / C# SDKs, `tcapi-cli`, the GUI and the VSCode
@@ -13,14 +13,19 @@ errors listed in section 4. Conformance is checked against the fixtures in
 > implementer and are listed in section 6; do not copy them into another parser
 > until they are approved. Item 8 (the pin rules of `safety.toml`) is approved.
 
-Requirement: **R-TOML1** — `version` other than 2, unknown keys and
+Requirement: **R-TOML1** — a `version` the file kind does not take (3 for
+`map.toml`, 2 for `pattern.toml` and `safety.toml`), unknown keys and
 contradictory settings are errors. There is no lenient mode and no migration
-of older layouts.
+of older layouts: a `map.toml` with `version = 2` is refused, not converted
+(`tcapi-dio/docs/20-pin-map.md` section 10, decision 2). The `version` of the
+file is the schema of the TOML text; it is not the `v=` of `map get`, which is
+the version of the wire map.
 
 ## 1. Common rules
 
-- Every file starts with `version = 2` (integer). Missing `version` or any other
-  value is an error.
+- Every file starts with `version = N` (integer): `N` is 3 for `map.toml` and 2
+  for `pattern.toml` and `safety.toml`. Missing `version` or any other value is
+  an error.
 - Any key not listed in this document is an error, at every level (top level,
   pin table, step table, `[watchdog]`, `[usb]`, exclusive group). Keys are
   case-sensitive.
@@ -47,18 +52,25 @@ of older layouts.
     error concerns the step as a whole or a key that is absent (`out` and
     `out_bits` both present or both absent, `hold` missing), the line of the
     `[[step]]` header;
+  - `map.toml` instances and wirings: the line of the offending key inside the
+    `[fn.<name>]` / `[target.<name>]` section; when the error concerns the
+    section as a whole or a key that is absent (`kind` missing), the line of the
+    section header. For the inline spellings (`fn = { a = { ... } }`) the line
+    of the key that holds the table;
   - whole-file errors (`missing key "version"`, `pattern has no steps`): line 1;
   - `toml syntax:`: the line reported by the TOML parser.
 
   Fixtures state the expected line in `# expected_line: N`.
 - **Check order.** Exactly one error is reported: the first failing check.
   1. TOML syntax.
-  2. `version` (missing, not an integer, not 2). This comes before unknown keys,
-     so a v1-style file is reported as an unsupported version.
+  2. `version` (missing, not an integer, not the one of the file kind). This
+     comes before unknown keys, so a v1-style file is reported as an unsupported
+     version, and so is a v2 `map.toml`.
   3. Unknown top-level keys.
-  4. The remaining top-level keys, then the pins (map), the steps in file order
-     (pattern) or the sections `watchdog`, `usb`, `exclusive` in that order
-     (safety), each in the order of the tables in section 4.
+  4. The remaining top-level keys, then the pins, the `[fn.*]` instances in file
+     order and the `[target.*]` wirings in file order (map), the steps in file
+     order (pattern) or the sections `watchdog`, `usb`, `exclusive` in that
+     order (safety), each in the order of the tables in section 4.
 
   For several faulty pins in one map file, which pin is reported first is
   implementation-defined (the fixtures contain one fault each).
@@ -79,20 +91,26 @@ Every mask field produced from these files (`dir`, `pull_up`, `pull_down`,
 ## 2. `map.toml`
 
 ```toml
-version = 2
+version = 3
 
 [pins]   # keys: GP0-GP22, GP26, GP27. Unlisted pins use the defaults below.
 GP0  = { dir = "out", default = 0, invert = false }
 GP1  = { dir = "in",  pull = "down", invert = false, edge = true }
 GP26 = { dir = "in",  pull = "up" }
+
+[fn.pwm0]            # a function instance (section 2a)
+kind = "pwm"
+pin = "GP7"
 ```
 
 ### Top-level keys
 
 | Key       | Type    | Required | Default | Meaning                                    |
 |-----------|---------|----------|---------|--------------------------------------------|
-| `version` | integer | yes      | -       | Must be `2`.                               |
+| `version` | integer | yes      | -       | Must be `3`. A `version = 2` file is refused (section 2a), not converted. |
 | `pins`    | table   | no       | empty   | Per-pin settings; keys are pin names.      |
+| `fn`      | table of tables | no | none  | Function instances `[fn.<name>]` (section 2a). |
+| `target`  | table of tables | no | none  | Wirings `[target.<name>]` (section 2a). |
 
 ### Pin keys (`[pins].GPn = { ... }`)
 
@@ -128,6 +146,133 @@ within `VALID_DIO_MASK`. `pull = "none"` leaves the pin in neither pull mask.
 The default map is `dir=0x00000000 pull_down=0x0c7fffff edge=0x0c7fffff` with all
 other masks zero.
 
+## 2a. `map.toml` v3: function instances and wirings
+
+`version = 3` adds **function instances** (`[fn.<name>]`): pins that are not plain
+digital I/O but belong to a PWM, servo, clock output, shift register or a virtual
+bus (the `pfn` and `vbus` families of `tcapi-dio`: `docs/20-pin-map.md` section 4,
+`docs/30-usb-protocol.md` section 16). `[pins]` keeps the shape and meaning of
+section 2. `tcapi-dio/docs/20-pin-map.md` is the source of the shape; this document
+fixes what every host implementation reads, writes and rejects the same way.
+
+A file the current firmware (`tcapi-dio` 10a51fe) loads as written: pins, a kind,
+`autostart`, the draft parameters `period_ns` and `buf`, and signals, each a list of
+pins (`protocol/golden/map-v3.txt` sends `[fn.pwm1];kind=pwm;pin=GP7,GP8`):
+
+```toml
+version = 3
+
+[pins]
+GP0 = { dir = "out", default = 1 }
+
+[fn.spi0]
+kind = "spi"
+sck = "GP2"
+mosi = "GP3"
+miso = "GP4"
+cs = ["GP5", "GP6"]            # a list stays a list; on the wire cs=GP5,GP6
+
+[fn.servo0]
+kind = "servo"
+pin = "GP7"
+period_ns = 20000000
+autostart = true
+```
+
+Lines the host reads and writes, but the firmware's stage parser refuses today
+(`tcapi-dio/src/vmap/stage.rs`, `parse` and `apply_fn_item`, at 10a51fe):
+
+```toml
+[fn.pwm0]
+kind = "pwm"
+pin = "GP7"
+freq_hz = 1000                 # a parameter that is not a pin list, period_ns or buf: ERR BAD_MAP key
+safety = "stop_low"            # same: ERR BAD_MAP key
+
+[target.sensor0]               # any [target.*] heading: ERR BAD_MAP section
+profile = "tmp117"
+fn = "i2c0"
+address = 0x48                 # read as the number 72
+pin.reset = "GP8"              # a nested table
+```
+
+The host keeps these because the file format (`20-pin-map.md` section 4) defines
+them; the firmware's draft parser has not implemented that section yet (section 6,
+decision 14). `map load` does not filter them: `map stage` takes the rows, and the
+device refuses at `map check` (`ERR BAD_MAP section` or `ERR BAD_MAP key`), so
+nothing is committed.
+
+### `[fn.<name>]` keys
+
+| Key         | Type    | Required | Meaning |
+|-------------|---------|----------|---------|
+| `kind`      | string  | yes      | One of the ten kinds of `caps fn`: `spi`, `i2c`, `pwm`, `servo`, `clk`, `clk_count`, `shift_in`, `shift_in_per`, `shift_out`, `uart`. Any other kind is an error that names it; a kind a newer firmware announces needs an SDK that knows it. |
+| `autostart` | boolean | no       | Only for the continuous-output kinds `clk`, `clk_count`, `pwm`, `servo`: start driving the pins when the map is applied. For any other kind it is an unknown key. |
+| `safety`    | `"stop_low"` \| `"hold"` | no | Only for the continuous-output kinds: the level the instance falls back to when the device runs its safe state. For any other kind it is an unknown key. |
+| any other   | any     | no       | A parameter of the kind (`pin`, `freq_hz`, `sck`, `cs`, ...). The SDK keeps its name, type and value, in file order, and sends it to the device. |
+
+The name of the instance is `<name>` of `[fn.<name>]`; it must not be empty. The SDK
+checks the shape of the table only. The parameters of a kind, their ranges, the
+owner of every pin (a pin in `[pins]` and in a `[fn.*]` is `ERR BAD_MAP`) and the
+resources (`ERR NO_RESOURCE`) are the device's to judge at `map check`; the host
+neither repeats nor second-guesses them. A parameter value may be a string,
+integer, real number, boolean, list or table; a date or time, `nan` and `inf` are
+errors. The type is kept: `1` is an integer and `1.0` a real number.
+
+### `[target.<name>]` keys
+
+| Key       | Type   | Required | Meaning |
+|-----------|--------|----------|---------|
+| `profile` | string | yes      | The peripheral profile (`tmp117`, `st7735`, ...). |
+| `fn`      | string | yes      | The function instance the peripheral is wired to. That it names an existing `[fn.*]` is the device's check. |
+| any other | any    | no       | Profile-specific keys (`address`, `cs_index`, `pin.reset`, calibration values), kept as written. Their meaning is the profile's, not the host's. |
+
+### Reading, writing and applying
+
+- The SDK evaluates a file into one document: the `[pins]` masks of section 2, the
+  instances in file order and the wirings in file order. A file without any
+  `[fn.*]` is valid and is the same map as in v2.
+- Writing renders a document as one canonical text: `version = 3`, then `[pins]`
+  (only the pins that differ from an unlisted pin, in pin order), then the
+  instances (`kind`, `autostart`, `safety`, then the parameters in their order),
+  then the wirings. Comments, spacing and the spelling of numbers are not kept
+  (`0x48` is written `72`); reading the text gives back an equal document. A
+  document the format cannot express (an unknown kind, `nan`, a repeated key,
+  `autostart` on a kind without it, masks that contradict each other) is an error,
+  never a different file.
+- **Applying** (`map load`): the document becomes a draft in the text the device
+  reads (`tcapi-dio/docs/20-pin-map.md` section 8.2) and goes out as `map stage
+  count=<n>`, the `map stage row=<i> of=<n> data=...` rows, `map check`, `map commit`.
+  The device has no single-command map form. The draft is `version=3;[pins];GP<n>=<attributes>...`,
+  then for each instance and wiring an empty item, `[fn.<name>]` or
+  `[target.<name>]`, and `key=value` items (`kind=pwm;pin=GP7`). Rows hold whole
+  items. A failed `map check` (`ERR BAD_MAP`, `ERR NO_RESOURCE`) stops before
+  `map commit` and the error keeps the lines the device sent. `map commit` is
+  sent without `force`; a running instance the map changes is `ERR BUSY fn=<id>`,
+  and only an explicit request of the caller sends `map commit force`.
+- A draft item cannot hold a `;`, a `,`, a line break, a control character or a
+  space at either end in a string; names and keys are letters, digits, `_` and
+  `-`, and an instance name is at most 12 characters of letters, digits and `_`
+  (the device's instance id). A list is written as its elements joined by `,`
+  (`cs=GP5,GP6`), a nested table as dotted keys (`pin.reset=GP8`). The list
+  spelling is fixed by the wire reference (`protocol/golden/map-v3.txt`) and read
+  by the firmware (`stage.rs`, `apply_fn_item`: a signal's value is split at
+  `,`). The nested-table spelling has no counterpart in the firmware yet (the
+  firmware refuses `[target.*]` altogether). What does not fit is an error before
+  anything is sent.
+- **What the firmware accepts today** (10a51fe): `[pins]`; `[fn.<name>]` with
+  `kind`, `autostart`, `period_ns`, `buf` and signal keys whose value is a pin
+  list. It refuses every `[target.*]` heading (`ERR BAD_MAP section`) and any
+  other key inside `[fn.*]` such as `safety` or `freq_hz` (`ERR BAD_MAP key`).
+  The host passes these through unchanged (section 6, decision 14).
+
+### A `version = 2` file
+
+A v2 `map.toml` is not converted, not even its `[pins]`: it is an error that names
+the file, the line of `version`, the version read and the version expected
+(`unsupported version: expected 3, got 2`), and nothing is sent to the device. The
+user rewrites the file with `version = 3`.
+
 ## 3. `pattern.toml`
 
 ```toml
@@ -147,7 +292,7 @@ hold = 5
 | `unit`    | `"tick"` \| `"ns"` \| `"us"`| no       | `"tick"` | Unit of every step's `hold`. |
 | `step`    | array of tables (`[[step]]`)| yes      | -        | At least one step; executed in file order. |
 
-One tick is 200 ns (the device time base). Conversion to ticks:
+One tick is 200 ns (the pattern tick, `pattern_tick_hz` of `caps`). Conversion to ticks:
 
 | `unit`   | ticks                | Error                                              |
 |----------|----------------------|----------------------------------------------------|
@@ -189,7 +334,7 @@ offending input. All of these are hard errors; nothing is applied to the device.
 |-----------------------------------|---------|
 | `version` missing                 | `missing key "version"` |
 | `version` not an integer          | `version must be an integer` |
-| `version` is an integer other than 2 | `unsupported version: expected 2, got <value>` |
+| `version` is an integer other than 2 (`pattern.toml`, `safety.toml`) | `unsupported version: expected 2, got <value>` |
 | unknown top-level key             | `unknown key "<key>"` |
 | TOML syntax error (everything after `toml syntax: ` is parser specific) | `toml syntax: <parser message>` |
 
@@ -209,6 +354,23 @@ offending input. All of these are hard errors; nothing is applied to the device.
 | `default` not `0`/`1`                   | `<pin>: default must be 0 or 1` |
 | `pull` not `"up"`/`"down"`/`"none"` (including arrays such as `["up", "down"]`) | `<pin>: pull must be "up", "down" or "none"` |
 | `edge` not boolean                      | `<pin>: edge must be a boolean` |
+| `version` is an integer other than 3 (a v2 file included) | `unsupported version: expected 3, got <value>` |
+| `fn` not a table                        | `fn must be a table` |
+| instance name empty (`[fn.""]`)         | `fn: a name must not be empty` |
+| instance not a table                    | `fn.<name>: must be a table` |
+| `kind` missing                          | `fn.<name>: missing key "kind"` |
+| `kind` not a string                     | `fn.<name>: kind must be a string` |
+| `kind` not one of the ten kinds         | `fn.<name>: unknown kind "<kind>"` |
+| `autostart` not boolean                 | `fn.<name>: autostart must be a boolean` |
+| `safety` not `"stop_low"`/`"hold"`      | `fn.<name>: safety must be "stop_low" or "hold", got <value>` |
+| `autostart` or `safety` on a kind without continuous output | `unknown key "<key>" for kind "<kind>" in fn.<name>` |
+| parameter is a date or time, `nan` or `inf` | `fn.<name>: <key> must not be a datetime, nan or inf` |
+| `target` not a table                    | `target must be a table` |
+| wiring name empty (`[target.""]`)       | `target: a name must not be empty` |
+| wiring not a table                      | `target.<name>: must be a table` |
+| `profile` or `fn` missing               | `target.<name>: missing key "<key>"` |
+| `profile` or `fn` not a string          | `target.<name>: <key> must be a string` |
+| wiring parameter is a date or time, `nan` or `inf` | `target.<name>: <key> must not be a datetime, nan or inf` |
 
 Pull-up and pull-down on one pin cannot be expressed: `pull` holds a single
 value, so the device-level conflict (`pull_up & pull_down != 0`) cannot arise
@@ -240,7 +402,12 @@ from a valid file.
 Checks within a step run in the order of the table above (the first failing check
 is reported); steps are checked in file order. For a map, the checks of one pin
 run in the order of the map table above (pin name, pin is a table, unknown keys,
-`dir`, `invert`, then the direction-specific checks).
+`dir`, `invert`, then the direction-specific checks). The pins are checked before
+the instances, the instances before the wirings, each in file order. Within an
+instance: it is a table, `kind` (present, a string, known), then each other key in
+file order: `autostart` and `safety` (type or value first, then whether the kind has
+them) and the parameter values. Within a wiring: it is a table, `profile`, `fn`,
+then the parameter values.
 
 ### `safety.toml`
 
@@ -283,6 +450,8 @@ trivial so any language can read it:
 | `# expected: dir=0x... pull_up=0x... pull_down=0x... out_default=0x... out_polarity=0x... in_polarity=0x... edge=0x...` | valid `map-*.toml` | Exact evaluated masks (8 hex digits each). |
 | `# expected: watchdog_ms=<n> usbsafe=<0\|1> groups=0x...,0x...` | valid `safety-*.toml` | Evaluated settings; `groups` lists one 8-hex-digit mask per `[[exclusive]]` in file order, or `none`. |
 | `# expected_command: <command line>` | valid `safety-*.toml` | One line per command of the apply sequence of section 7, in order (`excl set 0xc 0x18` / `excl clear`, `usbsafe on\|off`, `wdog <ms>`). Masks are lower-case hex without padding, as in `protocol-reference.md`. |
+| `# expected_fn: <name> kind=<kind> [autostart=<bool>] [safety=<word>] <key>=<value> ...` | valid `map-*.toml` | One line per `[fn.*]`, in file order. The parameters follow in file order; a value is its inline TOML form (`"GP7"`, `1`, `1.0`, `["GP5", "GP6"]`, `{ reset = "GP8" }`; `0x48` is `72`). No line when the file has none. |
+| `# expected_target: <name> profile=<"..."> fn=<"..."> <key>=<value> ...` | valid `map-*.toml` | One line per `[target.*]`, in file order, the values written as for `expected_fn`. |
 | `# expected_step: out_bits=0x... hold_ticks=N` | valid `pattern-*.toml` | One line per step, in order. |
 | `# expected_error: <message>` | invalid files | The exact error message (section 4), without the `<file>:<line>: ` prefix. |
 | `# expected_error_prefix: <text>` | `*-toml-syntax.toml` | The message must start with this text (the rest is parser specific). |
@@ -304,11 +473,29 @@ Every message of section 4 has at least one fixture; the boundary values
 | `map-default-on-input.toml` | invalid | error `GP1: default is only allowed on an output pin` |
 | `map-default.toml` | valid | Empty `[pins]` = default map |
 | `map-edge-on-output.toml` | invalid | error `GP6: edge is not allowed on an output pin` |
+| `map-fn-after-pins-error.toml` | invalid | error `invalid pin GP23: valid pins are GP0-GP22, GP26, GP27` |
+| `map-fn-all-kinds.toml` | valid | All ten kinds are accepted |
+| `map-fn-autostart-not-boolean.toml` | invalid | error `fn.p0: autostart must be a boolean` |
+| `map-fn-autostart-on-shift.toml` | invalid | error `unknown key "autostart" for kind "shift_in" in fn.s0` |
+| `map-fn-empty-name.toml` | invalid | error `fn: a name must not be empty` |
+| `map-fn-inline.toml` | valid | Inline-table spellings of `fn` and `target` |
+| `map-fn-instance-not-table.toml` | invalid | error `fn.x: must be a table` |
+| `map-fn-kind-not-string.toml` | invalid | error `fn.x: kind must be a string` |
+| `map-fn-missing-kind.toml` | invalid | error `fn.x: missing key "kind"` |
+| `map-fn-not-table.toml` | invalid | error `fn must be a table` |
+| `map-fn-owned-pin.toml` | valid | A pin in [pins] and in [fn.*]: the SDK keeps both |
+| `map-fn-pwm.toml` | valid | Two function instances after `[pins]`, order, `autostart`, `safety` |
+| `map-fn-safety-invalid.toml` | invalid | error `fn.p0: safety must be "stop_low" or "hold", got "high"` |
+| `map-fn-safety-on-uart.toml` | invalid | error `unknown key "safety" for kind "uart" in fn.u0` |
+| `map-fn-unknown-kind.toml` | invalid | error `fn.x: unknown kind "x_unknown"` |
+| `map-fn-value-datetime.toml` | invalid | error `fn.x: at must not be a datetime, nan or inf` |
+| `map-fn-value-nan.toml` | invalid | error `fn.x: freq_hz must not be a datetime, nan or inf` |
+| `map-fn-value-types.toml` | valid | Value types are kept (int/real, hex, array, nested table) with `[target.*]` |
 | `map-invalid-pin-leading-zero.toml` | invalid | error `invalid pin GP00: valid pins are GP0-GP22, GP26, GP27` |
 | `map-invalid-pin-lowercase.toml` | invalid | error `invalid pin gp1: valid pins are GP0-GP22, GP26, GP27` |
 | `map-invalid-pin-plus-sign.toml` | invalid | error `invalid pin GP+5: valid pins are GP0-GP22, GP26, GP27` |
 | `map-invalid-pin.toml` | invalid | error `invalid pin GP23: valid pins are GP0-GP22, GP26, GP27` |
-| `map-invalid-version.toml` | invalid | error `unsupported version: expected 2, got 1` |
+| `map-invalid-version.toml` | invalid | error `unsupported version: expected 3, got 1` |
 | `map-missing-version.toml` | invalid | error `missing key "version"` |
 | `map-mixed-io.toml` | valid | out/in mix, `default`, `invert`, `pull`, `edge = false`, GP26 |
 | `map-out-with-pull.toml` | invalid | error `GP5: pull is not allowed on an output pin` |
@@ -316,10 +503,20 @@ Every message of section 4 has at least one fixture; the boundary values
 | `map-pin-tables.toml` | valid | `[pins.GPn]` sub-table form and `GP3 = {}` |
 | `map-pins-not-table.toml` | invalid | error `pins must be a table` |
 | `map-pull-conflict.toml` | invalid | error `GP4: pull must be "up", "down" or "none"` |
+| `map-target-empty-name.toml` | invalid | error `target: a name must not be empty` |
+| `map-target-fn-not-string.toml` | invalid | error `target.t: fn must be a string` |
+| `map-target-instance-not-table.toml` | invalid | error `target.t: must be a table` |
+| `map-target-missing-fn.toml` | invalid | error `target.t: missing key "fn"` |
+| `map-target-missing-profile.toml` | invalid | error `target.t: missing key "profile"` |
+| `map-target-not-table.toml` | invalid | error `target must be a table` |
+| `map-target-profile-not-string.toml` | invalid | error `target.t: profile must be a string` |
+| `map-target-value-datetime.toml` | invalid | error `target.t: at must not be a datetime, nan or inf` |
 | `map-toml-syntax.toml` | invalid | error `toml syntax:` |
 | `map-unknown-key.toml` | invalid | error `unknown key "pul" in GP2` |
 | `map-unknown-top-key.toml` | invalid | error `unknown key "pin"` |
-| `map-version-before-unknown-key.toml` | invalid | error `unsupported version: expected 2, got 1` |
+| `map-version-2-unknown-key.toml` | invalid | error `unsupported version: expected 3, got 2` (the version before the unknown key) |
+| `map-version-2.toml` | invalid | error `unsupported version: expected 3, got 2` (a v2 file is refused whole, not converted) |
+| `map-version-before-unknown-key.toml` | invalid | error `unsupported version: expected 3, got 1` |
 | `map-version-not-integer.toml` | invalid | error `version must be an integer` |
 | `pattern-bad-unit.toml` | invalid | error `invalid unit "ms": expected "tick", "ns" or "us"` |
 | `pattern-basic.toml` | valid | `unit = "tick"`, `out` and `out_bits` |
@@ -438,6 +635,29 @@ change with them):
    absent sections (absent = off / none / `0`).
 10. **Watchdog range** `0` or `100..=10000` is the device range
     (`protocol-reference.md`); the file rejects anything else before sending.
+11. **Kinds of `map.toml` v3**: the ten kinds the firmware announces in `caps fn`
+    (`protocol/golden/map-v3.txt`). The older exp-branch chapter listed thirteen
+    (`clk_gpout`, `pwm_pio`, `shift_out_per` as well); those are not announced by
+    any firmware and are refused as unknown kinds until one does.
+12. **`autostart` and `safety` of `[fn.*]`**: only `clk`, `clk_count`, `pwm`,
+    `servo`; `safety` is `"stop_low"` or `"hold"` (a `uart` announces
+    `safety=stop_high` on the wire, but the file has no such word).
+13. **`[target.*]`**: `profile` and `fn` are required strings; every other key is
+    kept as written, because the profile key sets are left to the device
+    documentation (`20-pin-map.md` section 4).
+14. **Draft spelling and what the firmware reads**: a list is `cs=GP5,GP6`
+    (confirmed: `protocol/golden/map-v3.txt`, `tcapi-dio/src/vmap/stage.rs`
+    `apply_fn_item`). A nested table is dotted keys (`pin.reset=GP8`), which is
+    provisional: no firmware reads it. The firmware at 10a51fe refuses `[target.*]`
+    (`ERR BAD_MAP section`) and, inside `[fn.*]`, every key other than `kind`,
+    `autostart`, `period_ns`, `buf` and pin-list signals (`safety`, `freq_hz`:
+    `ERR BAD_MAP key`), although `20-pin-map.md` section 4 and
+    `30-usb-protocol.md` section 12.7a define them. Until dio's stage parser
+    implements those sections, the host passes `[target.*]`, `safety` and the other
+    parameters through unchanged and the device refuses at `map check`; whether the
+    host should refuse them first with its own message is a Review Board item.
+    The characters a draft item cannot hold (`;`, `,`, line break, control
+    character, edge space) are the host's own rule.
 
 ## 7. `safety.toml`
 
@@ -522,8 +742,8 @@ match the file: `wdog_ms`, `usbsafe` and `excl` of `safety`, and the masks of
 
 The commands are CDC only. They need a map with the pins already configured as
 outputs: apply `map.toml` first. While groups exist the device refuses
-`map default`, and a `map set` that turns a pin of a group into an input
-(`ERR BAD_MAP`); changing the map that way afterwards needs `excl clear` (which
+`map default`, and a `map commit` that turns a pin of a group into an input
+(`ERR BAD_MAP`, reason word `excl`); changing the map that way afterwards needs `excl clear` (which
 removes the protection) and a new apply of `safety.toml`.
 
 ### Watchdog and the host

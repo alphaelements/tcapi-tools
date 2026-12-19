@@ -1,0 +1,475 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+
+# Servo function instances of kind `servo` (PFN-010, docs/30-usb-protocol.md
+# section 16.3): `servo set/move/release/start/stop/state`. Written together with
+# the firmware (pfn-fw-pwm) and replayed against it (README "Revision log",
+# revision 11).
+#
+# The servo is a pin of the built-in PWM (slice = (GPn / 2) % 8): one pulse per
+# period of 20 ms (50 Hz), set in steps of 0.5 us (divider 75, 500 ns per count).
+# The firmware knows the pulse width; the angle is the default calibration
+# (0..180 degrees = 500..2500 us) and the host maps an angle of a real servo to a
+# width with the calibration of its target. A servo that is not started puts no
+# pulse out: the pad rests Low. `servo set` puts the pulse out (it starts the
+# servo when it is stopped); `servo start` resumes the pulse a servo had, or the
+# middle of the range (1500 us) when it had none; `servo stop` drops the pad to
+# Low and keeps the pulse; `servo release` drops the pad to Low and forgets where
+# the servo is, so the next `servo move` goes to its target at once.
+# `servo move <id> (pulse_us=|angle_deg=) (speed_us_per_s=|speed_deg_per_s=)`
+# moves the pulse at that speed without further commands and ends with
+# `! SERVO_DONE fn=<id>`. A value written while the servo runs reaches the pad
+# at the next period (20 ms).
+# `continuous=true` servos (speed_pct=) are not part of the firmware.
+#
+# `~ expect_pwm` reads the pad of the simulator's PWM model
+# (protocol/golden/README.md).
+
+# --- servo_set_pulse_in_microseconds ---
+# AC1: the pulse width in microseconds; the pulse is put out from the first period.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+~ expect_pwm pin=7 level=low running=0
+> servo state pan0
+< OK running=0 actual=1500.0
+> servo set pan0 pulse_us=1500
+< OK requested=1500 actual=1500.0 error=0.0
+~ expect_pwm pin=7 level=pwm running=1 freq_hz=50 pulse_us=1500
+> servo state pan0
+< OK running=1 actual=1500.0
+
+# --- servo_range_edges ---
+# AC3/AC4: 500..2500 us is the default range; one step outside is ERR BAD_PARAM and the pulse
+# stays. A new pulse reaches the pad at the next 20 ms period.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=500
+< OK requested=500 actual=500.0 error=0.0
+~ expect_pwm pin=7 pulse_us=500
+> servo set pan0 pulse_us=2500
+< OK requested=2500 actual=2500.0 error=0.0
+~ expect_pwm pin=7 pulse_us=500
+~ advance us=20000
+~ expect_pwm pin=7 pulse_us=2500
+> servo set pan0 pulse_us=2501
+< ERR BAD_PARAM
+> servo set pan0 pulse_us=499
+< ERR BAD_PARAM
+> servo set pan0 pulse_us=2500.001
+< ERR BAD_PARAM
+> servo set pan0 pulse_us=499.999
+< ERR BAD_PARAM
+> servo set pan0 pulse_us=0
+< ERR BAD_PARAM
+> servo set pan0 pulse_us=-5
+< ERR BAD_PARAM
+> servo set pan0
+< ERR BAD_PARAM
+> servo set pan0 pulse_us=1500 angle_deg=90
+< ERR BAD_PARAM
+~ advance us=40000
+~ expect_pwm pin=7 pulse_us=2500
+> servo state pan0
+< OK running=1 actual=2500.0
+
+# --- servo_pulse_steps_are_half_a_microsecond ---
+# AC1 (pfn-s1: +-40 ns): the answer is the width the counter really makes.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=1500.3
+< OK requested=1500.3 actual=1500.5 error=0.2
+> servo set pan0 pulse_us=1500.7
+< OK requested=1500.7 actual=1500.5 error=-0.2
+> servo set pan0 pulse_us=1000.25
+< OK requested=1000.25 actual=1000.5 error=0.25
+
+# --- servo_set_angle_uses_the_default_calibration ---
+# AC2/AC3: without a calibration 0..180 degrees is 500..2500 us.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 angle_deg=90
+< OK requested=90 actual=90.0 error=0.0 pulse_us=1500
+> servo set pan0 angle_deg=0
+< OK requested=0 actual=0.0 error=0.0 pulse_us=500
+> servo set pan0 angle_deg=180
+< OK requested=180 actual=180.0 error=0.0 pulse_us=2500
+> servo set pan0 angle_deg=45
+< OK requested=45 actual=45.0 error=0.0 pulse_us=1000
+> servo set pan0 angle_deg=1
+< OK requested=1 actual=0.99 error=-0.01 pulse_us=511
+> servo set pan0 angle_deg=180.001
+< ERR BAD_PARAM
+> servo set pan0 angle_deg=-1
+< ERR BAD_PARAM
+> servo set pan0 angle_deg=ninety
+< ERR BAD_PARAM
+
+# --- servo_move_ramps_at_the_speed_and_reports_the_end ---
+# AC5: the firmware moves the pulse by itself; 0 to 90 degrees at 60 degrees per second takes
+# 1.5 s, half way after 0.75 s, and the end is reported once.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 angle_deg=0
+< OK requested=0 actual=0.0 error=0.0 pulse_us=500
+> servo move pan0 angle_deg=90 speed_deg_per_s=60
+< OK
+~ advance us=750000
+> servo state pan0
+< OK running=1 actual=1000.0
+~ advance us=740000
+> servo state pan0
+< OK running=1 actual=1493.5
+~ advance us=10000
+< ! SERVO_DONE fn=pan0
+> servo state pan0
+< OK running=1 actual=1500.0
+~ advance us=20000
+~ expect_pwm pin=7 pulse_us=1500
+~ advance us=5000000
+
+# --- servo_move_down_and_in_pulse_units ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=2000
+< OK requested=2000 actual=2000.0 error=0.0
+> servo move pan0 pulse_us=1000 speed_us_per_s=1000
+< OK
+~ advance us=500000
+> servo state pan0
+< OK running=1 actual=1500.0
+~ advance us=500000
+< ! SERVO_DONE fn=pan0
+> servo state pan0
+< OK running=1 actual=1000.0
+
+# --- servo_move_from_an_unknown_position_goes_straight_to_the_target ---
+# A servo that was never told where it is (or was released) is put at the target; the end is
+# reported at the next poll.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo move pan0 angle_deg=90 speed_deg_per_s=60
+< OK
+~ advance us=1
+< ! SERVO_DONE fn=pan0
+~ expect_pwm pin=7 level=pwm pulse_us=1500 running=1
+
+# --- servo_move_refuses_a_bad_request ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=1000
+< OK requested=1000 actual=1000.0 error=0.0
+> servo move pan0 angle_deg=90
+< ERR BAD_PARAM
+> servo move pan0 speed_deg_per_s=60
+< ERR BAD_PARAM
+> servo move pan0 angle_deg=90 speed_deg_per_s=0
+< ERR BAD_PARAM
+> servo move pan0 angle_deg=181 speed_deg_per_s=60
+< ERR BAD_PARAM
+> servo move pan0 pulse_us=3000 speed_us_per_s=100
+< ERR BAD_PARAM
+> servo move pan0 angle_deg=90 pulse_us=1500 speed_deg_per_s=60
+< ERR BAD_PARAM
+> servo move pan0 angle_deg=90 speed_deg_per_s=60 speed_us_per_s=100
+< ERR BAD_PARAM
+~ advance us=100000
+> servo state pan0
+< OK running=1 actual=1000.0
+
+# --- servo_set_cancels_a_move ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=1000
+< OK requested=1000 actual=1000.0 error=0.0
+> servo move pan0 pulse_us=2000 speed_us_per_s=1000
+< OK
+~ advance us=500000
+> servo set pan0 pulse_us=1200
+< OK requested=1200 actual=1200.0 error=0.0
+~ advance us=5000000
+> servo state pan0
+< OK running=1 actual=1200.0
+
+# --- servo_release_stops_the_pulse_and_rests_low ---
+# AC6: `release` drops the pad to Low; `stop` does the same but the servo's pulse is
+# remembered for `start`, `release` forgets where the servo is.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=1200
+< OK requested=1200 actual=1200.0 error=0.0
+> servo release pan0
+< OK
+~ expect_pwm pin=7 level=low running=0
+> servo state pan0
+< OK running=0 actual=1200.0
+> servo release ghost
+< ERR BAD_PARAM fn=ghost
+
+# --- servo_stop_keeps_the_pulse_and_start_resumes_it ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=1200
+< OK requested=1200 actual=1200.0 error=0.0
+> servo stop pan0
+< OK
+~ expect_pwm pin=7 level=low running=0
+> servo state pan0
+< OK running=0 actual=1200.0
+> servo start pan0
+< OK
+~ expect_pwm pin=7 level=pwm pulse_us=1200 running=1
+> servo start pan0
+< ERR BUSY
+> servo stop pan0,pan0
+< ERR BAD_PARAM
+
+# --- servo_eight_servos_run_independently ---
+# AC8 (pfn-s1 measured): eight servos on the eight slices at once, each with its own pulse; a
+# start of several is one cycle.
+> map stage count=2
+< OK
+> map stage row=0 of=2 data=version=3;[fn.s0];kind=servo;pin=GP0;;[fn.s1];kind=servo;pin=GP1;;[fn.s2];kind=servo;pin=GP2;;[fn.s3];kind=servo;pin=GP3
+< OK
+> map stage row=1 of=2 data=[fn.s4];kind=servo;pin=GP4;;[fn.s5];kind=servo;pin=GP5;;[fn.s6];kind=servo;pin=GP6;;[fn.s7];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=8
+<   fn=s0 state=added
+<   fn=s1 state=added
+<   fn=s2 state=added
+<   fn=s3 state=added
+<   fn=s4 state=added
+<   fn=s5 state=added
+<   fn=s6 state=added
+<   fn=s7 state=added
+> servo set s0 pulse_us=500
+< OK requested=500 actual=500.0 error=0.0
+> servo set s1 pulse_us=800
+< OK requested=800 actual=800.0 error=0.0
+> servo set s2 pulse_us=1100
+< OK requested=1100 actual=1100.0 error=0.0
+> servo set s3 pulse_us=1400
+< OK requested=1400 actual=1400.0 error=0.0
+> servo set s4 pulse_us=1700
+< OK requested=1700 actual=1700.0 error=0.0
+> servo set s5 pulse_us=2000
+< OK requested=2000 actual=2000.0 error=0.0
+> servo set s6 pulse_us=2300
+< OK requested=2300 actual=2300.0 error=0.0
+> servo set s7 pulse_us=2500
+< OK requested=2500 actual=2500.0 error=0.0
+# The odd pins are the second channel of a slice that already runs: their pulse starts with the
+# next period.
+~ advance us=20000
+~ expect_pwm pin=0 freq_hz=50 pulse_us=500
+~ expect_pwm pin=1 freq_hz=50 pulse_us=800
+~ expect_pwm pin=2 freq_hz=50 pulse_us=1100
+~ expect_pwm pin=3 freq_hz=50 pulse_us=1400
+~ expect_pwm pin=4 freq_hz=50 pulse_us=1700
+~ expect_pwm pin=5 freq_hz=50 pulse_us=2000
+~ expect_pwm pin=6 freq_hz=50 pulse_us=2300
+~ expect_pwm pin=7 freq_hz=50 pulse_us=2500
+> servo stop s0,s1,s2,s3,s4,s5,s6,s7
+< OK
+~ expect_pwm pin=3 level=low running=0
+> servo start s0,s1,s2,s3,s4,s5,s6,s7
+< OK
+~ expect_pwm_aligned pins=0,1,2,3,4,5,6,7
+~ expect_pwm pin=0 pulse_us=500
+~ expect_pwm pin=7 pulse_us=2500
+
+# --- servo_two_servos_on_one_slice_keep_their_own_pulse ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.a];kind=servo;pin=GP4;;[fn.b];kind=servo;pin=GP5
+< OK
+> map commit
+< OK count=2
+<   fn=a state=added
+<   fn=b state=added
+> servo set a pulse_us=1000
+< OK requested=1000 actual=1000.0 error=0.0
+> servo set b pulse_us=2000
+< OK requested=2000 actual=2000.0 error=0.0
+~ advance us=20000
+~ expect_pwm pin=4 pulse_us=1000
+~ expect_pwm pin=5 pulse_us=2000
+> servo release a
+< OK
+~ expect_pwm pin=4 level=low
+~ expect_pwm pin=5 pulse_us=2000
+
+# --- servo_map_check_refuses_a_slice_with_two_periods ---
+# The servos of one slice share the period (docs/20-pin-map.md section 7.3).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.a];kind=servo;pin=GP4;period_ns=20000000;;[fn.b];kind=servo;pin=GP5;period_ns=10000000
+< OK
+> map check
+< ERR BAD_MAP count=1
+<   fn=b code=PIN_GROUP reason=shared_frequency pin=5 sig=out
+
+# --- servo_unknown_instance_and_wrong_kind ---
+> servo set ghost pulse_us=1500
+< ERR BAD_PARAM fn=ghost
+> servo state ghost
+< ERR BAD_PARAM fn=ghost
+> servo
+< ERR UNKNOWN_CMD
+> servo bend pan0
+< ERR UNKNOWN_CMD
+> servo set
+< ERR BAD_PARAM
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.led0];kind=pwm;pin=GP5
+< OK
+> map commit
+< OK count=1
+<   fn=led0 state=added
+> servo set led0 pulse_us=1500
+< ERR BAD_PARAM fn=led0
+
+# --- servo_continuous_rotation_is_not_in_the_firmware ---
+# AC7 (docs/30 section 16.3) asks for the stop-point calibration of a continuous-rotation servo
+# (`speed_pct=`); it was never measured on a bench and is not implemented: the key is refused.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.fan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=fan0 state=added
+> servo set fan0 speed_pct=50
+< ERR BAD_PARAM
+
+# --- servo_failsafe_stops_the_pulses_and_refuses_new_ones ---
+# PFN-005 AC1/AC4: a failsafe trip drops the pad to Low (no pulse, the servo is not held), a command
+# that would put a pulse out is ERR FAILSAFE, and a move in progress is gone.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=1000
+< OK requested=1000 actual=1000.0 error=0.0
+> servo move pan0 pulse_us=2000 speed_us_per_s=1000
+< OK
+> wdog 100
+< OK
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+~ expect_pwm pin=7 level=low running=0
+> servo set pan0 pulse_us=1500
+< ERR FAILSAFE
+> servo move pan0 pulse_us=1500 speed_us_per_s=100
+< ERR FAILSAFE
+> servo start pan0
+< ERR FAILSAFE
+> servo state pan0
+< OK running=0 actual=1000.0
+> servo release pan0
+< OK
+> wdog 0
+< OK
+> failsafe clear
+< OK
+~ advance us=5000000
+~ expect_pwm pin=7 level=low
+
+# --- servo_outputs_reset_stops_the_pulses ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=pan0 state=added
+> servo set pan0 pulse_us=1000
+< OK requested=1000 actual=1000.0 error=0.0
+> outputs reset
+< OK
+~ expect_pwm pin=7 level=low running=0
+> servo state pan0
+< OK running=0 actual=1000.0
+
+# --- servo_no_pulse_after_a_restart_unless_the_map_says_autostart ---
+# AC9 / PFN-005 AC3: a servo that is not marked `autostart` puts out no pulse after a boot;
+# one that is starts at the middle of its range (the map carries no pulse).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[fn.pan0];kind=servo;pin=GP7;;[fn.pan1];kind=servo;pin=GP9;autostart=true
+< OK
+> map commit
+< OK count=2
+<   fn=pan0 state=added
+<   fn=pan1 state=added
+> servo set pan0 pulse_us=1000
+< OK requested=1000 actual=1000.0 error=0.0
+> map save
+< OK
+~ reboot cause=por
+~ expect_pwm pin=7 level=low running=0
+~ expect_pwm pin=9 level=pwm running=1 freq_hz=50 pulse_us=1500
+> servo state pan0
+< OK running=0 actual=1500.0
+> servo state pan1
+< OK running=1 actual=1500.0

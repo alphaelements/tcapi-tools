@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=b3b07c8
+# fw_commit=a1df163b03a1
 # Lines are counted without the terminator. `# len=N` states the byte length of the
 # request line that follows. Filler steps are `0x0:1` / `0x0:10` (valid under every map).
 
@@ -32,25 +32,53 @@
 
 # --- line length 300 bytes ending in reset: one error, the tail is discarded, the device does NOT reset ---
 # R-T1
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 # len=300
 > pattern add 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:10 reset
 < ERR LINE_TOO_LONG
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
 > ping 2
 < OK pong=2
 
 # --- 256 bytes followed directly by reset: the overflow is not executed as a command ---
 # R-T1
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=true,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=true,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 # len=261
 > pattern add 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:10 0x0:10 0x0:10 0x0:10 0x0:10reset
 < ERR LINE_TOO_LONG
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000005 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
 
 # --- two overlong lines in a row give one error each ---
 # R-T1
@@ -113,8 +141,24 @@
 
 # --- a pattern of 256 one-tick steps runs for 256*333 ns ---
 # R-PT5
-> map set flags=0x00 dir=0x00000003 pu=0x00000000 pd=0x0c7ffffc def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffffc
+> map stage count=7
 < OK
+> map stage row=0 of=7 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=in,pull=down,invert=false,edge=true;GP3=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=7 data=GP4=dir=in,pull=down,invert=false,edge=true;GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=7 data=GP8=dir=in,pull=down,invert=false,edge=true;GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=7 data=GP12=dir=in,pull=down,invert=false,edge=true;GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=7 data=GP16=dir=in,pull=down,invert=false,edge=true;GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=7 data=GP20=dir=in,pull=down,invert=false,edge=true;GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=6 of=7 data=GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > pattern add 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1
 < OK total=40
 > pattern add 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1 0x0:1
@@ -171,7 +215,7 @@
 # --- a counted response with count=0 has no continuation line ---
 > ts arm 0x1 both
 < OK
-> ts get 85
+> ts get 63
 < OK count=0 overflow=0
 > ping 5
 < OK pong=5
@@ -262,15 +306,16 @@
 # R-T5
 ~ send_hex 00 41 42 0d 0a 43
 
-# --- R-E3: the initial output form is text, events are text lines ---
+# --- R-E3: the initial output form is text, the stream's event blocks are text lines ---
 # R-E3
 > subscribe on
 < OK
 ~ advance us=5
 ~ in=0x00000001
-< ! INPUT in=0x00000001 t=5
+~ advance us=1995
+< ! TS EAAAAQAAAAAA7gUB
 
-# --- R-E3: after returning from a binary excursion events are text again ---
+# --- R-E3: after returning from a binary excursion the stream's lines are text again ---
 # R-E3
 # R-T5
 > subscribe on
@@ -279,13 +324,28 @@
 < ERR UNKNOWN_CMD
 ~ advance us=7
 ~ in=0x00000002
-< ! INPUT in=0x00000002 t=7
+~ advance us=1993
+< ! TS EAAAAQAAAAAAmggD
 
 # --- boundary_truncated_line_does_not_change_outputs ---
 # DD-9: a line cut short (host or transport fault) is answered with an error and changes nothing; the next line
 # is parsed normally. A truncation that is itself a valid command cannot be detected here (integrity relies on the USB CRC).
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=false,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > write 0x5 0xf
 < OK
 > write
@@ -293,8 +353,6 @@
 > write 0x1
 < ERR BAD_PARAM
 > pattern add 0x1:
-< ERR BAD_PARAM
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000008
 < ERR BAD_PARAM
 > excl set
 < ERR BAD_PARAM
@@ -304,13 +362,27 @@
 < OK in=0x00000000 out=0x00000005
 ~ expect_pins out=0x00000005
 > map get
-< OK v=2 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+< OK v=3 fn_count=0 flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
 
 # --- boundary_invalid_chars_rejected ---
 # DD-9: a byte outside printable ASCII inside a line is never skipped: it makes the token invalid. In a number it is
 # ERR BAD_PARAM, in the command name or as invalid UTF-8 it is ERR UNKNOWN_CMD; outputs do not change.
-> map set flags=0x00 dir=0x0000000f pu=0x00000000 pd=0x0c7ffff0 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ffff0
+> map stage count=6
 < OK
+> map stage row=0 of=6 data=version=3;[pins];GP0=dir=out,def=false,invert=false;GP1=dir=out,def=false,invert=false;GP2=dir=out,def=false,invert=false;GP3=dir=out,def=false,invert=false;GP4=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=1 of=6 data=GP5=dir=in,pull=down,invert=false,edge=true;GP6=dir=in,pull=down,invert=false,edge=true;GP7=dir=in,pull=down,invert=false,edge=true;GP8=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=2 of=6 data=GP9=dir=in,pull=down,invert=false,edge=true;GP10=dir=in,pull=down,invert=false,edge=true;GP11=dir=in,pull=down,invert=false,edge=true;GP12=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=3 of=6 data=GP13=dir=in,pull=down,invert=false,edge=true;GP14=dir=in,pull=down,invert=false,edge=true;GP15=dir=in,pull=down,invert=false,edge=true;GP16=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=4 of=6 data=GP17=dir=in,pull=down,invert=false,edge=true;GP18=dir=in,pull=down,invert=false,edge=true;GP19=dir=in,pull=down,invert=false,edge=true;GP20=dir=in,pull=down,invert=false,edge=true
+< OK
+> map stage row=5 of=6 data=GP21=dir=in,pull=down,invert=false,edge=true;GP22=dir=in,pull=down,invert=false,edge=true;GP26=dir=in,pull=down,invert=false,edge=true;GP27=dir=in,pull=down,invert=false,edge=true
+< OK
+> map commit
+< OK count=0
 > write 0x5 0xf
 < OK
 # "write 0x1 0x1" followed by 0x01

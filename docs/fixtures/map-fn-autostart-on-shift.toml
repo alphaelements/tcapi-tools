@@ -1,0 +1,9 @@
+# shift_in drives nothing continuously: autostart is an unknown key for it.
+# expected_error: unknown key "autostart" for kind "shift_in" in fn.s0
+# expected_line: 9
+version = 3
+
+[fn.s0]
+kind = "shift_in"
+clk = "GP8"
+autostart = true

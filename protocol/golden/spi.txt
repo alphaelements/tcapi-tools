@@ -1,0 +1,609 @@
+# proto=2
+# generated_by=hand
+# fw_commit=a1df163b03a1
+
+# SPI controller of a function instance of kind `spi` (VBUS-004,
+# docs/30-usb-protocol.md section 13.4): `spi caps`, `spi cfg`, `spi xfer`.
+# Written together with the firmware (vbus-fw-spi) and replayed against it.
+#
+# The instance `s0` comes from the map (`map stage` / `map commit`): SCK GP2,
+# MOSI GP3, MISO GP4, CS 0 = GP5, CS 1 = GP6. `spi cfg <id> key=value ...`
+# replaces the whole configuration (a key left out takes its default: mode 0,
+# 1 MHz, 8 bit words, MSB first, CS active low, no extra CS time, MISO sampled
+# late) and starts the instance; it answers the values it keeps. SCK is
+# `150 MHz / (4 * n)` for an integer n: a request is rounded to the nearest rate
+# at or below it. `cs_setup_ns` / `cs_hold_ns` are minimums: the answer says
+# what the program keeps (its own cycles grow with the divider).
+# `spi xfer <id> [cs=<n>] [tx=<hex>] [rx=<n>]` is one CS frame of
+# max(tx, rx) words: MOSI carries the tx words and then zeros, the first rx
+# received words come back (`len=` and `data=`; no `data=` when len is 0).
+# A word of n bits travels in ceil(n / 8) bytes, big endian, right-aligned.
+#
+# The harness gives the simulator's virtual targets (one per CS) with
+# `~ spi_target` and checks them with `~ expect_spi` (protocol/golden/README.md).
+# Without a directive a target accepts every configuration and loops MOSI back.
+# A target that cannot take a transfer (mode, SCK limit, CS polarity or CS time)
+# records a violation and MISO then reads high (0xff).
+
+# --- spi_caps_states_the_limits ---
+# SPEC-VBUS-SPI-002: range and sizes the controller enforces.
+> spi caps
+< OK freq_hz_min=1000 freq_hz_max=18750000 mode_max=3 bits_min=1 bits_max=32 cs_max=4 cs_delay_max_ns=1000000 xfer_max=256 sample_max=1
+> SPI CAPS
+< OK freq_hz_min=1000 freq_hz_max=18750000 mode_max=3 bits_min=1 bits_max=32 cs_max=4 cs_delay_max_ns=1000000 xfer_max=256 sample_max=1
+> spi caps now
+< ERR BAD_PARAM
+
+# --- spi_cfg_answers_the_actual_frequency ---
+# SPEC-VBUS-SPI-002: the answer is the frequency really set (the nearest
+# integer divider at or below the request) and the shortest half period.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 mode=0 hz=1000000
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi cfg s0 hz=9375000
+< OK hz=9375000 half_period_ns=54 cs_setup_ns=160 cs_hold_ns=54
+> spi cfg s0 hz=4000000
+< OK hz=3750000 half_period_ns=134 cs_setup_ns=400 cs_hold_ns=134
+
+# --- spi_cfg_clock_range_edges ---
+# SPEC-VBUS-SPI-002: 1 kHz and 18.75 MHz are in range, one Hz outside is
+# BAD_PARAM; a refused request keeps the setting that was running.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=1000
+< OK hz=1000 half_period_ns=500000 cs_setup_ns=1500000 cs_hold_ns=500000
+> spi cfg s0 hz=999
+< ERR BAD_PARAM
+> spi cfg s0 hz=0
+< ERR BAD_PARAM
+> spi xfer s0 tx=a5 rx=1
+< OK len=1 data=a5
+> spi cfg s0 hz=18750000
+< OK hz=18750000 half_period_ns=27 cs_setup_ns=80 cs_hold_ns=27
+> spi cfg s0 hz=18750001
+< ERR BAD_PARAM
+> spi cfg s0 hz=4294967295
+< ERR BAD_PARAM
+> spi cfg s0 hz=4294967296
+< ERR BAD_PARAM
+> spi xfer s0 tx=5a rx=1
+< OK len=1 data=5a
+
+# --- spi_cfg_rounds_to_the_rate_at_or_below_the_request ---
+# SPEC-VBUS-SPI-002: the rates are 150 MHz / (4 n); the controller never
+# runs faster than asked.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=9375000
+< OK hz=9375000 half_period_ns=54 cs_setup_ns=160 cs_hold_ns=54
+> spi cfg s0 hz=9375001
+< OK hz=9375000 half_period_ns=54 cs_setup_ns=160 cs_hold_ns=54
+> spi cfg s0 hz=9374999
+< OK hz=7500000 half_period_ns=67 cs_setup_ns=200 cs_hold_ns=67
+> spi cfg s0 hz=9000000
+< OK hz=7500000 half_period_ns=67 cs_setup_ns=200 cs_hold_ns=67
+> spi cfg s0 hz=0x7a120
+< OK hz=500000 half_period_ns=1000 cs_setup_ns=3000 cs_hold_ns=1000
+
+# --- spi_mode_0_transfers_and_the_target_sees_the_same_bytes ---
+# SPEC-VBUS-SPI-001: mode 0 (CPOL 0, CPHA 0).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 mode=0
+> spi cfg s0 mode=0 hz=1000000
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 cs=0 tx=a55a9f rx=3
+< OK len=3 data=a55a9f
+~ expect_spi cs=0 rx=a55a9f violations=0
+
+# --- spi_mode_1_transfers_and_the_target_sees_the_same_bytes ---
+# SPEC-VBUS-SPI-001: mode 1 (CPOL 0, CPHA 1).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 mode=1
+> spi cfg s0 mode=1 hz=1000000
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1014 cs_hold_ns=760
+> spi xfer s0 cs=0 tx=a55a9f rx=3
+< OK len=3 data=a55a9f
+~ expect_spi cs=0 rx=a55a9f violations=0
+
+# --- spi_mode_2_transfers_and_the_target_sees_the_same_bytes ---
+# SPEC-VBUS-SPI-001: mode 2 (CPOL 1, CPHA 0).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 mode=2
+> spi cfg s0 mode=2 hz=1000000
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 cs=0 tx=a55a9f rx=3
+< OK len=3 data=a55a9f
+~ expect_spi cs=0 rx=a55a9f violations=0
+
+# --- spi_mode_3_transfers_and_the_target_sees_the_same_bytes ---
+# SPEC-VBUS-SPI-001: mode 3 (CPOL 1, CPHA 1).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 mode=3
+> spi cfg s0 mode=3 hz=1000000
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1014 cs_hold_ns=760
+> spi xfer s0 cs=0 tx=a55a9f rx=3
+< OK len=3 data=a55a9f
+~ expect_spi cs=0 rx=a55a9f violations=0
+
+# --- spi_mode_above_3_is_refused ---
+# SPEC-VBUS-SPI-001
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 mode=4
+< ERR BAD_PARAM
+> spi cfg s0 mode=-1
+< ERR BAD_PARAM
+> spi cfg s0 mode=x
+< ERR BAD_PARAM
+
+# --- spi_mode_the_target_is_not_set_to_is_recorded ---
+# SPEC-VBUS-SPI-001: a target set to mode 3 does not answer a mode 0
+# controller; configured as mode 3 it does.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 mode=3 reply=c0de
+> spi cfg s0 mode=0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 rx=2
+< OK len=2 data=ffff
+~ expect_spi cs=0 violations=1
+> spi cfg s0 mode=3
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1014 cs_hold_ns=760
+> spi xfer s0 rx=2
+< OK len=2 data=c0de
+~ expect_spi cs=0 violations=1
+
+# --- spi_bit_order_msb_and_lsb ---
+# SPEC-VBUS-SPI-001: a target that shifts LSB first answers 0x01 with the bit
+# that goes first being bit 0; an MSB first controller reads it reversed, an LSB first one
+# reads it as sent.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 order=lsb reply=01
+> spi cfg s0 order=msb
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=01 rx=1
+< OK len=1 data=80
+~ expect_spi cs=0 rx=80
+> spi cfg s0 order=lsb
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=01 rx=1
+< OK len=1 data=01
+~ expect_spi cs=0 rx=01
+> spi cfg s0 order=middle
+< ERR BAD_PARAM
+
+# --- spi_word_length_packs_whole_bytes ---
+# SPEC-VBUS-SPI-001: a 12 bit word travels in 2 bytes, right-aligned; bits
+# above the word length are refused, never cut; 1 and 32 bit words are the ends of the range.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 bits=12
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=0abc055a rx=4
+< OK len=4 data=0abc055a
+> spi xfer s0 tx=1abc
+< ERR BAD_PARAM
+> spi xfer s0 tx=0a
+< ERR BAD_PARAM
+> spi xfer s0 rx=3
+< ERR BAD_PARAM
+> spi cfg s0 bits=12 order=lsb
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=0abc rx=2
+< OK len=2 data=0abc
+> spi cfg s0 bits=1
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=010001 rx=3
+< OK len=3 data=010001
+> spi xfer s0 tx=02
+< ERR BAD_PARAM
+> spi cfg s0 bits=32
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=deadbeef rx=4
+< OK len=4 data=deadbeef
+> spi cfg s0 bits=0
+< ERR BAD_PARAM
+> spi cfg s0 bits=33
+< ERR BAD_PARAM
+> spi cfg s0 bits=256
+< ERR BAD_PARAM
+
+# --- spi_transmit_only_receive_only_and_full_duplex ---
+# SPEC-VBUS-SPI-005: one frame of max(tx, rx) words. Transmit only returns
+# no data; receive only sends zeros; the target answers from its first clock.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 reply=beef
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=9f
+< OK len=0
+~ expect_spi cs=0 rx=9f
+> spi xfer s0 rx=2
+< OK len=2 data=beef
+~ expect_spi cs=0 rx=0000
+> spi xfer s0 tx=01 rx=3
+< OK len=3 data=beef00
+~ expect_spi cs=0 rx=010000
+> spi xfer s0 tx=0102 rx=2
+< OK len=2 data=beef
+~ expect_spi cs=0 rx=0102
+> spi xfer s0
+< ERR BAD_PARAM
+> spi xfer s0 tx=
+< ERR BAD_PARAM
+> spi xfer s0 rx=0
+< ERR BAD_PARAM
+
+# --- spi_transfer_size_limit ---
+# SPEC-VBUS-TXN-003: 256 bytes in either direction.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=9375000
+< OK hz=9375000 half_period_ns=54 cs_setup_ns=160 cs_hold_ns=54
+> spi xfer s0 tx=00 rx=257
+< ERR TOO_LONG
+> spi xfer s0 rx=65535
+< ERR TOO_LONG
+> spi xfer s0 rx=65536
+< ERR BAD_PARAM
+
+# --- spi_the_selected_cs_alone_is_used ---
+# SPEC-VBUS-SPI-003: each transfer selects the CS it names; the other
+# targets see no frame. CS 2 does not exist on a bus with two CS pins.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 reply=a0
+~ spi_target cs=1 reply=b1
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 cs=1 rx=1
+< OK len=1 data=b1
+~ expect_spi cs=0 transfers=0
+~ expect_spi cs=1 transfers=1
+> spi xfer s0 cs=0 rx=1
+< OK len=1 data=a0
+> spi xfer s0 rx=1
+< OK len=1 data=a0
+~ expect_spi cs=0 transfers=2
+~ expect_spi cs=1 transfers=1
+> spi xfer s0 cs=2 rx=1
+< ERR BAD_PARAM
+> spi xfer s0 cs=255 rx=1
+< ERR BAD_PARAM
+~ expect_spi cs=0 transfers=2
+~ expect_spi cs=1 transfers=1
+
+# --- spi_three_chip_selects ---
+# SPEC-VBUS-SPI-003, SPEC-VBUS-OWN-001: all three CS pins belong to the instance.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6,GP7
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=2 reply=c2
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 cs=2 rx=1
+< OK len=1 data=c2
+> spi xfer s0 cs=3 rx=1
+< ERR BAD_PARAM
+
+# --- spi_cs_polarity ---
+# SPEC-VBUS-SPI-004: a target selected by a high CS is never selected by an
+# active-low controller (it saw no frame and the line reads high).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 cs_pol=high reply=5a
+> spi cfg s0 cs_pol=low
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 rx=1
+< OK len=1 data=ff
+~ expect_spi cs=0 transfers=0 violations=1
+> spi cfg s0 cs_pol=high
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 rx=1
+< OK len=1 data=5a
+~ expect_spi cs=0 transfers=1 violations=1
+> spi cfg s0 cs_pol=up
+< ERR BAD_PARAM
+
+# --- spi_cs_setup_and_hold_times ---
+# SPEC-VBUS-SPI-004: the controller keeps at least the requested CS setup
+# and hold; what the program keeps by itself is answered, a longer request is added around the
+# frame. A target that needs more than the controller kept records it.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 min_cs_setup_ns=5000 min_cs_hold_ns=2000 reply=7e
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 rx=1
+< OK len=1 data=ff
+~ expect_spi cs=0 violations=2
+> spi cfg s0 cs_setup_ns=5000 cs_hold_ns=2000
+< OK hz=986842 half_period_ns=507 cs_setup_ns=5000 cs_hold_ns=2000
+> spi xfer s0 rx=1
+< OK len=1 data=7e
+~ expect_spi cs=0 violations=2
+> spi cfg s0 cs_setup_ns=1000000 cs_hold_ns=1000000
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1000000 cs_hold_ns=1000000
+> spi cfg s0 cs_setup_ns=1000001
+< ERR BAD_PARAM
+> spi cfg s0 cs_hold_ns=1000001
+< ERR BAD_PARAM
+
+# --- spi_target_clock_limit ---
+# SPEC-VBUS-SPI-002: a target that accepts 5 MHz does not take 9.375 MHz.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+~ spi_target cs=0 max_hz=5000000 reply=33
+> spi cfg s0 hz=9375000
+< OK hz=9375000 half_period_ns=54 cs_setup_ns=160 cs_hold_ns=54
+> spi xfer s0 rx=1
+< OK len=1 data=ff
+~ expect_spi cs=0 violations=1
+> spi cfg s0 hz=5000000
+< OK hz=4687500 half_period_ns=107 cs_setup_ns=320 cs_hold_ns=107
+> spi xfer s0 rx=1
+< OK len=1 data=33
+~ expect_spi cs=0 violations=1
+
+# --- spi_sample_position ---
+# SPEC-VBUS-SPI-006: 0 samples at the edge, 1 one PIO cycle later (the default).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 sample=0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi cfg s0 sample=1
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi cfg s0 sample=2
+< ERR BAD_PARAM
+> spi cfg s0 sample=-1
+< ERR BAD_PARAM
+
+# --- spi_cfg_rejects_malformed_requests ---
+# 
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 bogus=1
+< ERR BAD_PARAM
+> spi cfg s0 mode=0 mode=1
+< ERR BAD_PARAM
+> spi cfg s0 hz
+< ERR BAD_PARAM
+> spi cfg s0 hz=1.5
+< ERR BAD_PARAM
+> spi cfg
+< ERR BAD_PARAM
+> spi
+< ERR UNKNOWN_CMD
+> spi off s0
+< ERR UNKNOWN_CMD
+> spi xfer
+< ERR BAD_PARAM
+> spi xfer s0 tx=zz
+< ERR BAD_PARAM
+> spi xfer s0 tx=9
+< ERR BAD_PARAM
+> spi xfer s0 rx=1 rx=2
+< ERR BAD_PARAM
+> spi xfer s0 junk=1
+< ERR BAD_PARAM
+
+# --- spi_unknown_and_non_spi_instances_are_named ---
+# 
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg ghost hz=1000000
+< ERR BAD_PARAM fn=ghost
+> spi xfer ghost rx=1
+< ERR BAD_PARAM fn=ghost
+
+# --- spi_without_an_spi_instance_in_the_map ---
+> spi cfg s0 hz=1000000
+< ERR BAD_PARAM fn=s0
+> spi xfer s0 rx=1
+< ERR BAD_PARAM fn=s0
+> spi caps
+< OK freq_hz_min=1000 freq_hz_max=18750000 mode_max=3 bits_min=1 bits_max=32 cs_max=4 cs_delay_max_ns=1000000 xfer_max=256 sample_max=1
+
+# --- spi_a_pwm_instance_is_not_a_bus ---
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.p0];kind=pwm;pin=GP7
+< OK
+> map commit
+< OK count=1
+<   fn=p0 state=added
+> spi cfg p0 hz=1000000
+< ERR BAD_PARAM fn=p0
+
+# --- spi_transfer_needs_a_configured_instance ---
+# 
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi xfer s0 tx=01 rx=1
+< ERR NOT_RUNNING
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=01 rx=1
+< OK len=1 data=01
+
+# --- spi_reconfigure_while_running ---
+# 
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0 hz=1000000 mode=1
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1014 cs_hold_ns=760
+> spi xfer s0 tx=11 rx=1
+< OK len=1 data=11
+> spi cfg s0 hz=2000000
+< OK hz=1973684 half_period_ns=254 cs_setup_ns=760 cs_hold_ns=254
+> spi xfer s0 tx=22 rx=1
+< OK len=1 data=22
+
+# --- spi_outputs_reset_puts_the_bus_in_its_safe_state ---
+# SPEC-VBUS-SAFE-001: `outputs reset` releases CS and stops the bus; the
+# instance has to be configured again.
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> outputs reset
+< OK
+> spi xfer s0 tx=01 rx=1
+< ERR NOT_RUNNING
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> spi xfer s0 tx=01 rx=1
+< OK len=1 data=01
+
+# --- spi_failsafe_refuses_the_bus_commands ---
+# VBUS-017 AC3: while the failsafe latch is set `spi cfg` and `spi xfer`
+# answer ERR FAILSAFE (`spi caps` is information and still answers).
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6
+< OK
+> map commit
+< OK count=1
+<   fn=s0 state=added
+> spi cfg s0
+< OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507
+> wdog 100
+< OK
+~ advance us=100000
+< ! FAILSAFE cause=wdog
+> spi xfer s0 tx=01 rx=1
+< ERR FAILSAFE
+> spi cfg s0
+< ERR FAILSAFE
+> spi caps
+< OK freq_hz_min=1000 freq_hz_max=18750000 mode_max=3 bits_min=1 bits_max=32 cs_max=4 cs_delay_max_ns=1000000 xfer_max=256 sample_max=1
+> failsafe clear
+< OK
+> spi xfer s0 tx=01 rx=1
+< ERR NOT_RUNNING
