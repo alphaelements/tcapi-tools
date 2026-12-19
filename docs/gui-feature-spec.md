@@ -196,7 +196,7 @@ The features needed for the first usable release.
 | Feature | Component | Description |
 |---|---|---|
 | Timestamp capture | TimestampViewer | Arm, capture, display with ns precision |
-| Time-kind display | TimestampViewer | Show the time kind (local / global / holdover) of each timestamp |
+| Reconcile display | TimestampViewer | Show raw vs. reconciled timestamps |
 | Multi-device view | DevicePanel | Manage multiple connected devices |
 | Sync controls | SyncPanel | Master/slave setup, sync start/stop |
 | Waveform zoom/pan | WaveformViewer | Time axis zoom, scroll, cursor readout |
@@ -306,9 +306,15 @@ fn subscribe(enable: bool) -> Result<(), String>
 
 **Tauri Events** (backend to frontend):
 ```rust
-// `inputs` is the logical input word, bit = GP pin
-app.emit("tcapi://input", json!({ "inputs": inputs, "ticks": ticks }));
+// One `! TS` block of input changes; `inputs` is the logical input word
+// after each edge (bit = GP pin), `ticks` the time on the block's time base.
+// Source of truth: gui/src-tauri/src/events.rs `route`.
+app.emit("tcapi://input-events", json!({
+    "seq": seq, "lost": lost, "stall": stall, "end": end, "timeKind": kind,
+    "events": [{ "ticks": ticks, "inputs": inputs }],
+}));
 ```
+The full event list is in "Backend → Frontend Events" below.
 
 ### OutputControl
 
@@ -520,10 +526,10 @@ interface LogEntry {
 **Purpose**: Display captured timestamp events with nanosecond precision.
 
 **Visual Design**:
-- Table view: columns for index, input snapshot (hex), ticks, time kind
-  (local / global / holdover), computed timestamp (ns).
+- Table view: columns for index, input snapshot (hex), raw count, raw
+  phase, sync active, computed timestamp (ns), reconciled flag.
 - Sortable columns.
-- Highlight rows by time kind.
+- Highlight rows where reconcile adjusted the timestamp.
 - Summary stats: event count, time span, min/max interval.
 - Export to CSV/JSON buttons.
 
@@ -592,7 +598,8 @@ receives no safety command.
 2. Device sends: "! TS <base64>\r\n" (a block of input changes)
 3. tcapi-sdk background reader receives the line
 4. Rust backend receives the decoded block (`PushEvent::Events`)
-5. Backend calls: app.emit("tcapi://input", { inputs, ticks })
+5. Backend calls: app.emit("tcapi://input-events", { seq, lost, stall, end,
+   timeKind, events: [{ ticks, inputs }] })   (gui/src-tauri/src/events.rs)
 6. Frontend listener receives the event
 7. The global store is updated
 8. GpioMonitor + WaveformViewer re-render
@@ -783,7 +790,7 @@ fn ts_arm(mask: u32, mode: EdgeMode) -> Result<(), String>
 #[tauri::command]
 fn ts_get(max_events: u16) -> Result<TsResultPayload, String>
 
-// struct TsRow { inputs, ticks, kind, timestamp_ns }
+// struct TsRow { inputs, ticks, time_kind, timestamp_ns }
 // struct TsResultPayload { events: Vec<TsRow>, overflow: bool }
 // overflow mirrors the FW's `overflow=` field (capture ring overrun);
 // the TimestampViewer shows a red OVERFLOW banner and the JSON export
@@ -832,13 +839,17 @@ fn write_text_file(path: String, contents: String) -> Result<(), String>
 | Event | Payload | Source |
 |---|---|---|
 | `tcapi://log` | `{ direction: "sent"\|"received"\|"event"\|"error", line }` | SDK traffic hook (every wire line) + scan probe failures |
-| `tcapi://input` | `{ inputs, ticks }` | `! TS` push (one event per input change of a block) |
+| `tcapi://input-events` | `{ seq, lost, stall, end, timeKind, events: [{ ticks, inputs }] }` | `! TS` push (one event per block of input changes) |
+| `tcapi://stream-loss` | the SDK `StreamLoss` object | events the host found missing (block-number gap, undecodable block, full queue) |
 | `tcapi://pattern-done` | `{ loops }` | `! PATTERN_DONE` push |
 | `tcapi://pattern-timeout` | `{ loops }` | `! PATTERN_TIMEOUT` push |
+| `tcapi://failsafe` | `{ cause }` | failsafe push |
+| `tcapi://function-event` | the SDK `PushEvent` in its tagged JSON form | push events of function instances (shift, clock, servo, sequence, UART, burst) |
 | `tcapi://unknown-event` | `{ raw }` | unrecognized push lines |
 
 `inputs` is the logical input word, bit = GP pin. The wire has no sync push
-event (the older `SyncDone` / `tcapi://sync-done` are gone).
+event (the older `SyncDone` / `tcapi://sync-done` are gone). The routing is
+`gui/src-tauri/src/events.rs` (`route`); this table follows it.
 
 ### Wire types seen by the frontend
 
@@ -887,9 +898,8 @@ fn start_event_listener(app: tauri::AppHandle, rx: mpsc::Receiver<PushEvent>) {
         while let Ok(event) = rx.recv() {
             match event {
                 PushEvent::Events(block) => {
-                    for e in &block.events {
-                        app.emit("tcapi://input", json!({ "inputs": e.inputs, "ticks": e.ticks })).ok();
-                    }
+                    // the real payload is built in events.rs `route`
+                    app.emit("tcapi://input-events", json!({ "seq": block.seq, "events": block.events })).ok();
                 }
                 PushEvent::PatternDone { loops } => {
                     app.emit("tcapi://pattern-done", json!({ "loops": loops })).ok();

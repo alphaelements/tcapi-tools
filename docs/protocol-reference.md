@@ -408,9 +408,11 @@ Response fields, in this order: `v=3` (the map version; any other value is an
 error for the host), `fn_count=<n>` (the number of function instances), and
 the eight digital I/O values of the table below. The answer is always one
 line. The pins an instance owns are 0 in every mask. The eight values are
-**display only**: they cannot be pasted back into any command. A host that
-needs the instances reads them with the commands of their kind (for example
-`servo state <id>`) and `map usage`.
+**display only**: they cannot be pasted back into any command. No command
+lists the instances (their names, kinds and pins): a host reads the state of
+an instance whose name it already knows with the commands of its kind (for
+example `servo state <id>`), and `map usage` gives the resources left per
+kind, not the contents of each instance.
 
 | Key | Field | Meaning |
 |---|---|---|

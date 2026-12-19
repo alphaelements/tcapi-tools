@@ -161,7 +161,7 @@
   <text x="808" y="244" class="mono text-high" font-size="12" font-weight="bold">100%</text>
 
   <line x1="672" y1="256" x2="880" y2="256" stroke="#3a3a4e" stroke-width="0.5"/>
-  <text x="680" y="276" class="sans text-secondary" font-size="10">Phase 9.6 layout (earlier count/phase wire, not current)</text>
+  <text x="680" y="276" class="sans text-secondary" font-size="10">Phase 9.6 host-side reconcile</text>
 
   <!-- ==================== Diff Distribution Bar Chart ==================== -->
   <!-- Component: <DiffDistribution diffs={diffs} /> -->
