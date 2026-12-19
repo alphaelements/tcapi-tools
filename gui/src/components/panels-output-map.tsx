@@ -1,7 +1,7 @@
 // ============================================================
 // panels-output-map.tsx — OutputControl + PinMapEditor
 // Ported from design-reference panels-output-map.jsx (mechanical
-// ESM/TSX conversion). The v2 map is per channel: the editor is a 25-row
+// ESM/TSX conversion). The map is per channel: the editor is a 25-row
 // table (ch0-ch24, labelled `GPn (chm)`) with the direction, pull, def,
 // opol, ipol and edge key of every channel; `flags` is shown read-only.
 // "Load TOML…" opens a real file dialog and evaluates the file through the
@@ -14,6 +14,7 @@ import type { ChannelFlag, PullDir } from "../lib/pinmap";
 import { chBit, pinLabel } from "../lib/pins";
 import { tauriAvailable } from "../lib/tauri";
 import { NUM_PINS, TcapiStore, useStore } from "../store/store";
+import { MapResult } from "./panels-functions";
 import { OutputsDefaultButton } from "./panels-safety";
 
 // ---------------- OutputControl ----------------
@@ -125,6 +126,7 @@ export function PinMapEditor() {
   const connected = S.connStatus === "connected";
   const outCount = TcapiStore.outputChannels().length;
   const channels = Array.from({ length: NUM_PINS }, (_, ch) => ch);
+  const [force, setForce] = useState(false);
 
   async function loadToml() {
     if (!tauriAvailable) {
@@ -154,13 +156,25 @@ export function PinMapEditor() {
       </div>
 
       <span className="mono dim" data-testid="map-flags" style={{ fontSize: 10 }}>flags 0x{S.map.flags.toString(16).padStart(2, "0")} (reserved)</span>
+      <span className="mono" data-testid="map-fn-count" style={{ fontSize: 10.5 }}>fn_count {S.fnCount}</span>
+      {S.fnCount > 0 && (
+        <span className="mono" data-testid="map-fn-warning" style={{ fontSize: 10, color: "var(--warn)" }}>
+          Apply replaces the whole map: the {S.fnCount} function instances on the device are removed.
+          Use Apply map.toml… in the Functions tab to keep them.
+        </span>
+      )}
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-        <button className="btn primary sm" style={{ justifyContent: "center" }} onClick={() => void TcapiStore.applyMap()}>Apply</button>
+        <button className="btn primary sm" data-testid="map-apply" style={{ justifyContent: "center" }} onClick={() => void TcapiStore.applyMap(force)}>Apply</button>
         <button className="btn sm" style={{ justifyContent: "center" }} onClick={() => void TcapiStore.saveMap()}>Save to Flash</button>
         <button className="btn sm" style={{ justifyContent: "center" }} onClick={() => void TcapiStore.defaultMap()}>Reset Default</button>
         <button className="btn sm" style={{ justifyContent: "center" }} onClick={() => void loadToml()}>Load TOML…</button>
       </div>
+      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 10.5, color: "var(--text-secondary)" }} title="Let the commit change a running function instance (map commit force)">
+        <input type="checkbox" data-testid="map-apply-force" checked={force} onChange={(e) => setForce(e.target.checked)} />
+        force (running function instances)
+      </label>
+      <MapResult />
     </div>
   );
 }

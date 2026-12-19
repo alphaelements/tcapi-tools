@@ -165,3 +165,46 @@ export function withChannelFlag(
   }
   return { ...map, [flag]: setBit(map[flag], bit, on) };
 }
+
+/// Most bytes of the data of one `map stage` row (the SDK's row size, which
+/// the firmware's own transcripts use too).
+const STAGE_ROW_DATA_BYTES = 200;
+
+/// The `map stage` lines (the `count=` line, then the rows) for the draft
+/// `items` (`version=3`, `[pins]`, `GP0=...`, an empty item between sections):
+/// packed greedily into rows of at most 200 bytes with no item split across
+/// rows. A twin of the SDK's `stage_lines`.
+export function stageLines(items: readonly string[]): string[] {
+  const rows: string[] = [];
+  for (const item of items) {
+    const last = rows.length - 1;
+    if (last >= 0 && rows[last].length + 1 + item.length <= STAGE_ROW_DATA_BYTES) {
+      rows[last] += ";" + item;
+    } else {
+      rows.push(item);
+    }
+  }
+  return [
+    `map stage count=${rows.length}`,
+    ...rows.map((data, i) => `map stage row=${i} of=${rows.length} data=${data}`),
+  ];
+}
+
+/// The `map stage` lines that replace the device's map with `map`: the draft
+/// `version=3;[pins];GP0=...` stating every DIO pin and no function instance.
+/// A twin of the SDK's `PinMap::to_stage_commands`.
+export function mapStageLines(map: WirePinMap): string[] {
+  const items = ["version=3", "[pins]"];
+  for (let gp = 0; gp < 32; gp++) {
+    const bit = (1 << gp) >>> 0;
+    if ((VALID_DIO_MASK & bit) === 0) continue;
+    const on = (mask: number) => (mask & bit) !== 0;
+    if (on(map.direction)) {
+      items.push(`GP${gp}=dir=out,def=${on(map.out_default)},invert=${on(map.out_polarity)}`);
+    } else {
+      const pull = on(map.pull_up) ? "up" : on(map.pull_down) ? "down" : "none";
+      items.push(`GP${gp}=dir=in,pull=${pull},invert=${on(map.in_polarity)},edge=${on(map.edge)}`);
+    }
+  }
+  return stageLines(items);
+}

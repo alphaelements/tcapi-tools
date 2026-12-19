@@ -1,13 +1,23 @@
 import { expect, test, type Page } from "@playwright/test";
-import { connect, dockTab, mockState, outputSwitch, pinCell, pinTip } from "./helpers";
+import { connect, dockTab, mockSent, mockState, outputSwitch, pinCell, pinTip } from "./helpers";
 
-// The v2 map is per channel (eight GP-bit masks); the editor is a 25-row
-// table, one row per channel ch0-ch24 labelled `GPn (chm)`.
+// The map is per channel (eight GP-bit masks); the editor is a 25-row table,
+// one row per channel ch0-ch24 labelled `GPn (chm)`. Apply sends the map as a
+// v3 draft: `map stage`, `map check`, `map commit` (there is no `map set`).
 
 // Rig map: GP0-GP11 outputs, GP12-GP22 + GP26/GP27 inputs with pull-down and
 // edge events.
-const RIG_MAP_SET =
-  "map set v=2 flags=0x00 dir=0x00000fff pu=0x00000000 pd=0x0c7ff000 def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ff000";
+
+/** The `map stage` rows (their data) the mock device was sent for the last Apply. */
+async function lastDraft(page: Page): Promise<string> {
+  const sent = await mockSent(page);
+  const from = sent.lastIndexOf(sent.filter((c) => c.startsWith("map stage count=")).at(-1) ?? "");
+  return sent
+    .slice(from)
+    .filter((c) => c.startsWith("map stage row="))
+    .map((c) => c.slice(c.indexOf("data=") + "data=".length))
+    .join(";");
+}
 
 const row = (page: Page, ch: number) => page.getByTestId(`map-row-${ch}`);
 
@@ -35,33 +45,45 @@ test("pin map editor is a 25-row table labelled GPn (chm)", async ({ page }) => 
   await expect(page.getByTestId("map-out_default-0")).not.toBeChecked();
 });
 
-test("Apply sends the unchanged map as a v2 map set line", async ({ page }) => {
+test("Apply sends the unchanged map as map stage, map check and map commit, never map set", async ({ page }) => {
   await connect(page);
   await dockTab(page, "Pin Map");
   await page.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText(RIG_MAP_SET, { exact: true })).toBeVisible();
+  await expect(page.getByText("map commit", { exact: true }).last()).toBeVisible();
+  const sent = await mockSent(page);
+  const stage = sent.findIndex((c) => c.startsWith("map stage count="));
+  const commit = sent.lastIndexOf("map commit");
+  // stage ... check, commit: in this order, nothing between check and commit.
+  expect(sent[commit - 1]).toBe("map check");
+  expect(stage).toBeGreaterThanOrEqual(0);
+  expect(stage).toBeLessThan(commit - 1);
+  expect(sent.some((c) => c.startsWith("map set"))).toBe(false);
+  const draft = await lastDraft(page);
+  expect(draft).toContain("version=3;[pins];GP0=dir=out,def=false,invert=false");
+  expect(draft).toContain("GP12=dir=in,pull=down,invert=false,edge=true");
+  // The device keeps what was applied and reports no function instance.
+  await expect(page.getByTestId("map-fn-count")).toHaveText("fn_count 0");
 });
 
-test("per-channel pull change + Apply sends map set with only that pin's pu/pd moved", async ({ page }) => {
+test("per-channel pull change + Apply moves only that pin's pull in the draft", async ({ page }) => {
   await connect(page);
   await dockTab(page, "Pin Map");
   await page.getByTestId("map-pull-12").selectOption("up");
   await page.getByRole("button", { name: "Apply" }).click();
-  await expect(
-    page.getByText(RIG_MAP_SET.replace("pu=0x00000000 pd=0x0c7ff000", "pu=0x00001000 pd=0x0c7fe000"), {
-      exact: true,
-    }),
-  ).toBeVisible();
+  await expect.poll(async () => (await lastDraft(page)).includes("GP12=dir=in,pull=up,invert=false,edge=true")).toBe(true);
+  const draft = await lastDraft(page);
+  expect(draft).toContain("GP13=dir=in,pull=down,invert=false,edge=true");
+  // The device read it back: GP12 now has the pull-up.
+  await expect(page.getByText("pu=0x00001000").last()).toBeVisible();
 });
 
-test("per-channel edge off + Apply clears only that pin's edge bit", async ({ page }) => {
+test("per-channel edge off + Apply clears only that pin's edge", async ({ page }) => {
   await connect(page);
   await dockTab(page, "Pin Map");
   await page.getByTestId("map-edge-13").uncheck();
   await page.getByRole("button", { name: "Apply" }).click();
-  await expect(
-    page.getByText(RIG_MAP_SET.replace("edge=0x0c7ff000", "edge=0x0c7fd000"), { exact: true }),
-  ).toBeVisible();
+  await expect.poll(async () => (await lastDraft(page)).includes("GP13=dir=in,pull=down,invert=false,edge=false")).toBe(true);
+  expect(await lastDraft(page)).toContain("GP12=dir=in,pull=down,invert=false,edge=true");
 });
 
 test("ch23 operations act on bit 26 (GP26)", async ({ page }) => {
@@ -73,14 +95,8 @@ test("ch23 operations act on bit 26 (GP26)", async ({ page }) => {
   await expect(page.getByTestId("map-pull-23")).toHaveCount(0);
   await expect(page.getByText("13 out / 12 in")).toBeVisible();
   await page.getByRole("button", { name: "Apply" }).click();
-  await expect(
-    page.getByText(
-      RIG_MAP_SET.replace("dir=0x00000fff", "dir=0x04000fff")
-        .replace("pd=0x0c7ff000", "pd=0x087ff000")
-        .replace("edge=0x0c7ff000", "edge=0x087ff000"),
-      { exact: true },
-    ),
-  ).toBeVisible();
+  await expect.poll(async () => (await lastDraft(page)).includes("GP26=dir=out,def=false,invert=false")).toBe(true);
+  expect(await lastDraft(page)).toContain("GP27=dir=in,pull=down,invert=false,edge=true");
   // Driving it from the Output tab writes bit 26.
   await dockTab(page, "Output");
   await outputSwitch(page, 12).click();
@@ -98,10 +114,11 @@ test("all eight map keys round-trip through the editor and the device", async ({
   await page.getByTestId("map-edge-14").uncheck(); // edge  bit 14
   await page.getByTestId("map-role-23").click(); // dir   bit 26
   await page.getByRole("button", { name: "Apply" }).click();
+  // The device read the map back (`map get` after the commit).
   const line =
-    "map set v=2 flags=0x00 dir=0x04000fff pu=0x00001000 pd=0x087fe000 " +
+    "OK v=3 fn_count=0 flags=0x00 dir=0x04000fff pu=0x00001000 pd=0x087fe000 " +
     "def=0x00000001 opol=0x00000001 ipol=0x00002000 edge=0x087fb000";
-  await expect(page.getByText(line, { exact: true })).toBeVisible();
+  await expect(page.getByText(line, { exact: true }).last()).toBeVisible();
 
   // Save to flash (a reconnect power-cycles the RAM map), then reconnect:
   // the editor is rebuilt from `map get` and shows every key.
@@ -122,9 +139,10 @@ test("all eight map keys round-trip through the editor and the device", async ({
   await expect(page.getByTestId("map-edge-14")).not.toBeChecked();
   await expect(page.getByTestId("map-edge-15")).toBeChecked();
   await expect(page.getByTestId("map-flags")).toHaveText("flags 0x00 (reserved)");
-  // Applying the read-back map reproduces the same line (log now has two).
+  // Applying the read-back map reproduces the same line: the log now has it
+  // after the first Apply, after the reconnect and after this Apply.
   await page.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText(line, { exact: true })).toHaveCount(2);
+  await expect(page.getByText(line, { exact: true })).toHaveCount(3);
 });
 
 test("Load TOML applies a new split (8 out / 17 in)", async ({ page }) => {

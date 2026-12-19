@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { MockDeviceCore } from "./mock-device-core";
-import { PIN_MAP_DEFAULT, type WirePinMap } from "./pinmap";
+import { PIN_MAP_DEFAULT, mapStageLines, type WirePinMap } from "./pinmap";
 import { VALID_DIO_MASK } from "./pins";
+import { decodeTsLine } from "./ts-block";
 
 // Rig map: GP0-GP11 outputs, the rest inputs with pull-down and edge events.
 const RIG: WirePinMap = {
@@ -46,24 +47,46 @@ describe("rig loopback", () => {
     expect(dev.inputs).toBe(0);
   });
 
-  it("raises ! INPUT events for loopback edges only after subscribe on", () => {
+  it("pushes ! TS blocks for loopback edges only after subscribe on", () => {
     const dev = rig();
     dev.execute("write 0x1 0x1");
+    dev.advance(3_000_000);
     expect(dev.takeEvents()).toEqual([]);
     expect(dev.execute("subscribe on")).toEqual(["OK"]);
+    dev.advance(100_000);
     dev.execute("write 0x0 0x1");
-    expect(dev.takeEvents()).toEqual(["! INPUT in=0x00000000 t=0"]);
+    // The block leaves with the 2 ms timer, counted from the subscribe.
+    dev.advance(1_900_000);
+    const [line, ...rest] = dev.takeEvents();
+    expect(rest).toEqual([]);
+    expect(decodeTsLine(line)).toMatchObject({
+      seq: 0,
+      end: false,
+      kind: 0,
+      // The reference is the instant of the subscribe: 3 ms = 450000 ticks.
+      time0: 450_000n,
+      pins0: 0x1000,
+      events: [{ ticks: 465_000n, inputs: 0 }],
+    });
   });
 
-  it("captures timestamps for loopback edges while armed", () => {
+  it("captures timestamps for loopback edges while armed, in ticks", () => {
     const dev = rig();
     expect(dev.execute("ts arm 0x1000 rising")).toEqual(["OK"]);
     dev.advance(5000);
     dev.execute("write 0x1 0x1");
+    // 5 us at 150 MHz are 750 ticks of the device's own counter.
     expect(dev.execute("ts get 10")).toEqual([
       "OK count=1 overflow=0",
-      "  in=0x00001000 c=5 p=0 s=0",
+      "  in=0x00001000 t=750 k=0",
     ]);
+  });
+
+  it("keeps a ts get at 63 events, the largest the protocol answers", () => {
+    const dev = rig();
+    dev.execute("ts arm 0x1000 both");
+    expect(dev.execute("ts get 64")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("ts get 63")[0]).toBe("OK count=0 overflow=0");
   });
 });
 
@@ -103,22 +126,87 @@ describe("hooks and unsupported verbs", () => {
     expect(dev.execute("sync start")).toEqual(["ERR SYNC_STATE"]);
   });
 
-  it("syncEdge() starts a slave clock only once armed", () => {
+  it("answers sync count as the removed command it is", () => {
+    expect(rig().execute("sync count")).toEqual(["ERR UNKNOWN_CMD"]);
+  });
+
+  it("a slave locks on the train an external master sends, and events carry global time", () => {
+    const dev = rig();
+    dev.execute("sync arm");
+    dev.syncTrain(150_000);
+    dev.advance(20_000_000);
+    expect(dev.execute("sync status")[0]).toContain("state=acquiring gen=1");
+    dev.advance(40_000_000);
+    expect(dev.execute("sync status")[0]).toBe(
+      "OK state=locked gen=1 freq_ppm=+0.0000 residual_tick=+0 holdover_ms=0 period_tick=150000 seen_tick=150000 start=idle",
+    );
+    dev.execute("ts arm 0x1000 rising");
+    dev.advance(1_000_000);
+    dev.execute("write 0x1 0x1");
+    // 61 ms after the marker: 61 * 150000 ticks on the master's time base.
+    expect(dev.execute("ts get 1")).toEqual(["OK count=1 overflow=0", "  in=0x00001000 t=9150000 k=1"]);
+  });
+
+  it("holds over when the train stops and is unsynced past the guarantee", () => {
+    const dev = rig();
+    dev.execute("sync arm");
+    dev.syncTrain(150_000);
+    dev.advance(60_000_000);
+    dev.stopSyncTrain();
+    dev.advance(10_000_000);
+    expect(dev.execute("sync status")[0]).toContain("state=holdover");
+    dev.advance(300_000_000);
+    expect(dev.execute("sync status")[0]).toContain("state=unsynced");
+  });
+
+  it("locks on the 33rd pulse: the marker anchors and the firmware needs 32 updates after it", () => {
+    const dev = rig();
+    dev.execute("sync arm");
+    dev.syncTrain(150_000);
+    // Pulse n rises at n ms and is complete 20 ticks (40 for the marker) later: pulse 31 is the 32nd.
+    dev.advance(31_001_000);
+    expect(dev.execute("sync status")[0]).toContain("state=acquiring");
+    dev.advance(1_000_000);
+    expect(dev.execute("sync status")[0]).toContain("state=locked");
+  });
+
+  it("stays locked for 4 silent periods after the last pulse, then holds over", () => {
+    const dev = rig();
+    dev.execute("sync arm");
+    dev.syncTrain(150_000);
+    dev.advance(60_000_000);
+    // The pulse that would rise at the stop instant (60 ms) is not sent: the last one rose at 59 ms.
+    dev.stopSyncTrain();
+    dev.advance(2_500_000); // 3.5 periods of silence
+    expect(dev.execute("sync status")[0]).toContain("state=locked");
+    dev.advance(1_000_000); // 4.5 periods
+    expect(dev.execute("sync status")[0]).toContain("state=holdover");
+  });
+
+  it("syncEdge() alone gives a slave no interval to estimate from", () => {
     const dev = rig();
     dev.syncEdge();
-    expect(dev.execute("sync count")).toEqual(["ERR SYNC_STATE"]);
-    expect(dev.execute("sync arm")).toEqual(["OK"]);
-    dev.advance(5_000);
+    dev.execute("sync arm");
     dev.syncEdge();
-    expect(dev.execute("sync count")).toEqual(["OK clocks=0"]);
-    dev.advance(3_000);
-    expect(dev.execute("sync count")).toEqual(["OK clocks=3"]);
+    dev.advance(5_000_000);
+    expect(dev.execute("sync status")[0]).toContain("state=acquiring gen=1");
+    expect(dev.execute("sync status")[0]).toContain("seen_tick=0");
   });
 
   it("keeps flash state (saved map, device number) over reset and drops RAM state", () => {
     const dev = new MockDeviceCore();
     dev.execute("devnum 7");
-    dev.execute("map set flags=0 dir=1 pu=0 pd=0xc7ffffe def=1 opol=0 ipol=0 edge=0xc7ffffe");
+    const saved = {
+      ...PIN_MAP_DEFAULT,
+      direction: 1,
+      pull_down: 0xc7ffffe,
+      out_default: 1,
+      edge: 0xc7ffffe,
+    };
+    for (const line of mapStageLines(saved)) expect(dev.execute(line)).toEqual(["OK"]);
+    expect(dev.execute("map commit")).toEqual(["OK count=0"]);
+    expect(dev.currentMap).toEqual(saved);
+    expect(dev.execute("map set flags=0")).toEqual(["ERR UNKNOWN_CMD"]);
     dev.execute("reset");
     expect(dev.deviceNumber).toBe(7);
     expect(dev.currentMap).toEqual(PIN_MAP_DEFAULT);
@@ -185,6 +273,7 @@ describe("feature bits", () => {
   it("answers caps with the configured word and refuses commands whose bit is missing", () => {
     const dev = new MockDeviceCore({ features: 0x03 });
     expect(dev.execute("caps")[0]).toContain("feat=0x00000003");
+    expect(new MockDeviceCore().execute("caps")[0]).toContain("feat=0x000001ff");
     for (const line of ["wdog 0", "safety", "failsafe clear", "outputs reset", "excl get", "usbsafe on", "rstinfo", "pads"]) {
       expect(dev.execute(line), line).toEqual(["ERR UNKNOWN_CMD"]);
     }
@@ -195,5 +284,56 @@ describe("feature bits", () => {
     const dev = new MockDeviceCore({ features: 0x08 });
     expect(dev.execute("excl get")).toEqual(["OK count=0"]);
     expect(dev.execute("wdog 0")).toEqual(["ERR UNKNOWN_CMD"]);
+  });
+});
+
+describe("function instances in a map (beyond the golden transcripts)", () => {
+  function stage(dev: MockDeviceCore, draft: string) {
+    expect(dev.execute("map stage count=1")).toEqual(["OK"]);
+    expect(dev.execute(`map stage row=0 of=1 data=${draft}`)).toEqual(["OK"]);
+  }
+
+  it("sets, starts, reads and stops a pwm instance of the map", () => {
+    const dev = new MockDeviceCore();
+    stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP7");
+    expect(dev.execute("map commit")).toEqual(["OK count=1", "  fn=pwm0 state=added"]);
+    expect(dev.fnCount).toBe(1);
+    expect(dev.execute("pwm state pwm0")).toEqual(["OK running=0 actual=0"]);
+    expect(dev.execute("pwm set pwm0 freq_hz=1000 duty_pct=25")[0]).toMatch(
+      /^OK requested=25 actual=25 error=0 steps=\d+ step_ns=\d+ freq_hz=1000$/,
+    );
+    expect(dev.execute("pwm start pwm0")).toEqual(["OK"]);
+    expect(dev.execute("pwm state pwm0")).toEqual(["OK running=1 actual=25"]);
+    expect(dev.execute("pwm stop pwm0")).toEqual(["OK"]);
+    expect(dev.execute("pwm state pwm0")).toEqual(["OK running=0 actual=25"]);
+  });
+
+  it("refuses an instance that is not in the map, or of another kind", () => {
+    const dev = new MockDeviceCore();
+    stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP7");
+    dev.execute("map commit");
+    expect(dev.execute("pwm start nope")).toEqual(["ERR BAD_PARAM fn=nope"]);
+    expect(dev.execute("servo start pwm0")).toEqual(["ERR BAD_PARAM fn=pwm0"]);
+  });
+
+  it("keeps an instance's run state over a commit that leaves it unchanged", () => {
+    const dev = new MockDeviceCore();
+    stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP7");
+    dev.execute("map commit");
+    dev.execute("pwm start pwm0");
+    stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP7");
+    // A running instance the draft leaves alone is not refused.
+    expect(dev.execute("map commit")).toEqual(["OK count=1", "  fn=pwm0 state=unchanged"]);
+    expect(dev.execute("pwm state pwm0")[0]).toBe("OK running=1 actual=0");
+    // Changing it is refused without force, and allowed with it.
+    stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP8");
+    expect(dev.execute("map commit")).toEqual(["ERR BUSY fn=pwm0"]);
+    expect(dev.execute("map commit force")).toEqual(["OK count=1", "  fn=pwm0 state=changed"]);
+  });
+
+  it("refuses a kind that needs the firmware's allocator as not modelled", () => {
+    const dev = new MockDeviceCore();
+    stage(dev, "version=3;[fn.u0];kind=uart;tx=GP9;rx=GP10");
+    expect(() => dev.execute("map commit")).toThrow(/not modelled/);
   });
 });

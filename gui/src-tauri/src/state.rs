@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use tcapi_sdk::{Connection, DeviceInfo};
 
@@ -15,6 +16,11 @@ pub struct AppInner {
     /// subscribed. Dropping the forwarder's receiver is how the SDK learns
     /// that the device subscription is no longer needed.
     pub event_stop: Option<Arc<AtomicBool>>,
+    /// The forwarder's thread. `stop_events` waits for it: the thread owns
+    /// the SDK's event receiver, and only once that is dropped does the SDK
+    /// send `subscribe off`, which a following `ts arm` needs (the event
+    /// stream owns the timestamp engine).
+    pub event_thread: Option<JoinHandle<()>>,
     /// Stop flag of the watchdog heartbeat monitor; present once a heartbeat
     /// was started for the current connection. The monitor also sets it
     /// when the heartbeat ends on its own.
@@ -22,10 +28,15 @@ pub struct AppInner {
 }
 
 impl AppInner {
-    /// Stop forwarding push events (no-op when not subscribed).
+    /// Stop forwarding push events (no-op when not subscribed) and wait until
+    /// the forwarder has dropped its receiver.
     pub fn stop_events(&mut self) {
         if let Some(stop) = self.event_stop.take() {
             stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(thread) = self.event_thread.take() {
+            // A forwarder that panicked has dropped its receiver all the same.
+            drop(thread.join());
         }
     }
 
@@ -108,6 +119,32 @@ mod tests {
         let mut inner = AppInner::default();
         inner.stop_heartbeat();
         assert!(inner.heartbeat_stop.is_none());
+    }
+
+    #[test]
+    fn stop_events_returns_only_after_the_forwarder_thread_ended() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            let ended = Arc::clone(&ended);
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // The receiver would be dropped here, a moment after the flag.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                ended.store(true, Ordering::Relaxed);
+            }
+        });
+        let mut inner = AppInner {
+            event_stop: Some(stop),
+            event_thread: Some(thread),
+            ..AppInner::default()
+        };
+        inner.stop_events();
+        assert!(ended.load(Ordering::Relaxed));
+        assert!(inner.event_stop.is_none() && inner.event_thread.is_none());
     }
 
     #[test]

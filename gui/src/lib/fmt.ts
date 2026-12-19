@@ -8,6 +8,13 @@ export const fmt = {
     return Math.round(t) + " µs";
   },
   ns: (t: number): string => Math.round(t).toLocaleString() + " ns",
+  /// A frequency in Hz in the unit that keeps it short (`150 MHz`, `2.5 MHz`).
+  hz: (f: number): string => {
+    const scaled = (v: number, unit: string) => `${Number(v.toFixed(3))} ${unit}`;
+    if (f >= 1_000_000) return scaled(f / 1_000_000, "MHz");
+    if (f >= 1_000) return scaled(f / 1_000, "kHz");
+    return scaled(f, "Hz");
+  },
   time: (d: Date): string => {
     const p = (n: number, l = 2) => String(n).padStart(l, "0");
     return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;

@@ -7,17 +7,46 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
+use tcapi_sdk::config::MapDocument;
 use tcapi_sdk::{
-    config, Capabilities, Connection, DeviceInfo, EdgeMode, Feature, IoState, PatternMode,
-    PatternStatus, PatternStep, PinMap, SafetyConfig, SafetyState, SyncStatus, TimeKind,
-    TimestampResult, VersionInfo, TS_GET_MAX,
+    config, Capabilities, ClkMode, ClkSet, ClkSetResult, Connection, DeviceInfo, EdgeMode,
+    ErrorDetail, Feature, FnCaps, IoState, KindUsage, MapChange, MapView, PatternMode,
+    PatternStatus, PatternStep, PinMap, PwmLevel, PwmSet, PwmSetResult, RunState, SafetyConfig,
+    SafetyState, SdkError, ServoSetResult, ServoTarget, SyncStatus, TimeKind, TimestampResult,
+    VersionInfo, TS_GET_MAX,
 };
 
 use crate::events::{self, LogPayload};
 use crate::state::{with_state, AppInner, SharedState};
 
-fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+/// The text of a continuation line of a counted `ERR` (`ERR BAD_MAP count=2`
+/// and its `pin=7 owner=fn.pwm0` lines): the pairs as the device wrote them,
+/// indented under the message.
+fn detail_line(detail: &ErrorDetail) -> String {
+    let pairs: Vec<String> = detail
+        .fields
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    format!("  {}", pairs.join(" "))
+}
+
+/// The message the frontend shows for a failed command. A device refusal that
+/// carries continuation lines (`ERR BAD_MAP count=N`, `ERR NO_RESOURCE
+/// count=N`) lists every one of them, in the order the device sent them, one
+/// per line under the SDK's own message.
+fn err<E: std::error::Error + 'static>(e: E) -> String {
+    let mut text = e.to_string();
+    let any: &(dyn std::error::Error + 'static) = &e;
+    let details: &[ErrorDetail] = match any.downcast_ref::<SdkError>() {
+        Some(SdkError::BadMap { details, .. } | SdkError::NoResource { details }) => details,
+        _ => &[],
+    };
+    for detail in details {
+        text.push('\n');
+        text.push_str(&detail_line(detail));
+    }
+    text
 }
 
 // --- discovery and connection ---
@@ -187,7 +216,9 @@ pub async fn subscribe(
             return Ok(());
         }
         let rx = inner.conn()?.subscribe_events().map_err(err)?;
-        inner.event_stop = Some(events::spawn_forwarder(app, rx));
+        let (stop, thread) = events::spawn_forwarder(app, rx);
+        inner.event_stop = Some(stop);
+        inner.event_thread = Some(thread);
         Ok(())
     })
     .await
@@ -195,24 +226,80 @@ pub async fn subscribe(
 
 // --- pin map ---
 
+/// `map get`: the digital I/O map and the number of function instances
+/// (`v=3 fn_count=<n>`).
 #[tauri::command]
-pub async fn map_get(state: State<'_, SharedState>) -> Result<PinMap, String> {
+pub async fn map_get(state: State<'_, SharedState>) -> Result<MapView, String> {
     let shared = state.inner().clone();
-    // The frontend works with the digital I/O part; the function-instance
-    // count (`MapView::fn_count`) is for the new map views.
-    with_state(shared, |inner| {
-        inner.conn()?.map_get().map(|view| view.pins).map_err(err)
+    with_state(shared, |inner| inner.conn()?.map_get().map_err(err)).await
+}
+
+/// A map document that states the digital I/O part only: no function
+/// instance, no wiring. Applying it replaces the device's whole map, so the
+/// instances the device runs are removed (a running one refuses it with
+/// `ERR BUSY fn=<id>` unless forced).
+fn pins_only_document(pins: PinMap) -> MapDocument {
+    MapDocument {
+        pins,
+        functions: Vec::new(),
+        targets: Vec::new(),
+    }
+}
+
+/// Apply the edited pin map the way the SDK applies a `map.toml` (R-095):
+/// `map stage`, `map check`, then `map commit`; a draft the check refuses is
+/// never committed, and the refusal's continuation lines come back in the
+/// error text. `force` goes to `map commit` only.
+fn apply_pin_map(
+    conn: &mut Connection,
+    map: PinMap,
+    force: bool,
+) -> Result<Vec<MapChange>, String> {
+    conn.apply_map(&pins_only_document(map), force).map_err(err)
+}
+
+/// See [`apply_pin_map`].
+#[tauri::command]
+pub async fn map_set(
+    state: State<'_, SharedState>,
+    map: PinMap,
+    force: bool,
+) -> Result<Vec<MapChange>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        apply_pin_map(inner.conn()?, map, force)
     })
     .await
 }
 
+/// Read a `map.toml` (schema v3, function instances included) and apply it:
+/// `map stage`, `map check`, `map commit`. A `version = 2` file is refused
+/// before anything is sent.
 #[tauri::command]
-pub async fn map_set(state: State<'_, SharedState>, map: PinMap) -> Result<(), String> {
+pub async fn map_apply_file(
+    state: State<'_, SharedState>,
+    path: String,
+    force: bool,
+) -> Result<Vec<MapChange>, String> {
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        inner.conn()?.map_set(&map).map_err(err)
+        inner.conn()?.map_load(Path::new(&path), force).map_err(err)
     })
     .await
+}
+
+/// `map usage`: what is left of each function kind next to the current map.
+#[tauri::command]
+pub async fn map_usage(state: State<'_, SharedState>) -> Result<Vec<KindUsage>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, |inner| inner.conn()?.map_usage().map_err(err)).await
+}
+
+/// `caps fn`: the function kinds the device offers and their limits.
+#[tauri::command]
+pub async fn caps_fn(state: State<'_, SharedState>) -> Result<Vec<FnCaps>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, |inner| inner.conn()?.caps_fn().map_err(err)).await
 }
 
 #[tauri::command]
@@ -697,10 +784,204 @@ pub async fn sync_status(state: State<'_, SharedState>) -> Result<SyncStatus, St
     with_state(shared, |inner| inner.conn()?.sync_status().map_err(err)).await
 }
 
+/// `sync period` reads the pulse period the device expects, in ticks;
+/// with `period_tick` it sets it (only while unsynced).
+#[tauri::command]
+pub async fn sync_period(
+    state: State<'_, SharedState>,
+    period_tick: Option<u32>,
+) -> Result<u32, String> {
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let conn = inner.conn()?;
+        match period_tick {
+            Some(p) => conn.sync_set_period(p),
+            None => conn.sync_period(),
+        }
+        .map_err(err)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn sync_disarm(state: State<'_, SharedState>) -> Result<(), String> {
     let shared = state.inner().clone();
     with_state(shared, |inner| inner.conn()?.sync_disarm().map_err(err)).await
+}
+
+// --- function instances ---
+
+/// The function kinds the GUI starts, stops and reads: the ones with a
+/// `<kind> start|stop|state` command set (`clk_count` is driven by `clk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlKind {
+    Pwm,
+    Servo,
+    Clk,
+}
+
+fn parse_control_kind(kind: &str) -> Result<ControlKind, String> {
+    match kind {
+        "pwm" => Ok(ControlKind::Pwm),
+        "servo" => Ok(ControlKind::Servo),
+        "clk" | "clk_count" => Ok(ControlKind::Clk),
+        other => Err(format!(
+            "the GUI drives pwm, servo and clk instances; kind {other} has no controls"
+        )),
+    }
+}
+
+/// `pwm set` arguments: a frequency and/or one level; `duty_pct` and
+/// `pulse_us` are exclusive.
+fn pwm_args(
+    freq_hz: Option<u32>,
+    duty_pct: Option<f64>,
+    pulse_us: Option<f64>,
+) -> Result<PwmSet, String> {
+    let level = match (duty_pct, pulse_us) {
+        (Some(_), Some(_)) => {
+            return Err("duty_pct and pulse_us are exclusive: give one".to_string())
+        }
+        (Some(d), None) => Some(PwmLevel::DutyPct(d)),
+        (None, Some(p)) => Some(PwmLevel::PulseUs(p)),
+        (None, None) => None,
+    };
+    if freq_hz.is_none() && level.is_none() {
+        return Err("pwm set needs at least one of freq_hz, duty_pct and pulse_us".to_string());
+    }
+    Ok(PwmSet { freq_hz, level })
+}
+
+/// `servo set` target: a pulse width or an angle, not both.
+fn servo_target(pulse_us: Option<f64>, angle_deg: Option<f64>) -> Result<ServoTarget, String> {
+    match (pulse_us, angle_deg) {
+        (Some(p), None) => Ok(ServoTarget::PulseUs(p)),
+        (None, Some(a)) => Ok(ServoTarget::AngleDeg(a)),
+        (Some(_), Some(_)) => Err("pulse_us and angle_deg are exclusive: give one".to_string()),
+        (None, None) => Err("servo set needs pulse_us or angle_deg".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn pwm_set(
+    state: State<'_, SharedState>,
+    id: String,
+    freq_hz: Option<u32>,
+    duty_pct: Option<f64>,
+    pulse_us: Option<f64>,
+) -> Result<PwmSetResult, String> {
+    let set = pwm_args(freq_hz, duty_pct, pulse_us)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner.conn()?.pwm_set(&id, &set).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn servo_set(
+    state: State<'_, SharedState>,
+    id: String,
+    pulse_us: Option<f64>,
+    angle_deg: Option<f64>,
+) -> Result<ServoSetResult, String> {
+    let target = servo_target(pulse_us, angle_deg)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner.conn()?.servo_set(&id, target).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clk_set(
+    state: State<'_, SharedState>,
+    id: String,
+    freq_hz: Option<f64>,
+    duty_pct: Option<f64>,
+    mode: Option<ClkMode>,
+) -> Result<ClkSetResult, String> {
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner
+            .conn()?
+            .clk_set(
+                &id,
+                &ClkSet {
+                    freq_hz,
+                    duty_pct,
+                    mode,
+                },
+            )
+            .map_err(err)
+    })
+    .await
+}
+
+/// Start the instances `ids` of `kind` together (`pwm start`, `servo start`,
+/// `clk start`).
+#[tauri::command]
+pub async fn fn_start(
+    state: State<'_, SharedState>,
+    kind: String,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let kind = parse_control_kind(&kind)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let conn = inner.conn()?;
+        match kind {
+            ControlKind::Pwm => conn.pwm_start(&ids),
+            ControlKind::Servo => conn.servo_start(&ids),
+            ControlKind::Clk => conn.clk_start(&ids, &tcapi_sdk::ClkStart::default()),
+        }
+        .map_err(err)
+    })
+    .await
+}
+
+/// Stop the instances `ids` of `kind` (`pwm stop`, `servo stop`, `clk stop`).
+#[tauri::command]
+pub async fn fn_stop(
+    state: State<'_, SharedState>,
+    kind: String,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let kind = parse_control_kind(&kind)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let conn = inner.conn()?;
+        match kind {
+            ControlKind::Pwm => conn.pwm_stop(&ids),
+            ControlKind::Servo => conn.servo_stop(&ids),
+            ControlKind::Clk => conn.clk_stop(&ids),
+        }
+        .map_err(err)
+    })
+    .await
+}
+
+/// `<kind> state <id>`: running or not, and the value in effect.
+#[tauri::command]
+pub async fn fn_state(
+    state: State<'_, SharedState>,
+    kind: String,
+    id: String,
+) -> Result<RunState, String> {
+    let kind = parse_control_kind(&kind)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        let conn = inner.conn()?;
+        match kind {
+            ControlKind::Pwm => conn.pwm_state(&id),
+            ControlKind::Servo => conn.servo_state(&id),
+            ControlKind::Clk => conn.clk_state(&id),
+        }
+        .map_err(err)
+    })
+    .await
 }
 
 // --- utility ---
@@ -871,7 +1152,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result.events.len(), 200);
-        // 63 + 63 + 63 + 11: the last call comes back short, which ends the drain.
+        // Four calls of 63 bring 63 + 63 + 63 + 11 events: the fourth comes back
+        // short, which ends the drain before the remaining 512 - 252 are asked.
         assert_eq!(asked, vec![63, 63, 63, 63]);
     }
 
@@ -971,6 +1253,193 @@ mod tests {
             overflow: true,
         };
         assert!(rows(&none, TICK_HZ).unwrap().is_empty());
+    }
+
+    // --- the JSON the frontend reads ---
+
+    #[test]
+    fn a_timestamp_row_serializes_ticks_kind_and_nanoseconds_only() {
+        let row = TsRow {
+            inputs: 1,
+            ticks: 9_000_000,
+            time_kind: TimeKind::Global,
+            timestamp_ns: 60_000_000,
+        };
+        let v = serde_json::to_value(row).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["inputs", "ticks", "time_kind", "timestamp_ns"]);
+        assert_eq!(v["time_kind"], "global");
+    }
+
+    #[test]
+    fn sync_status_serializes_every_item_the_panel_shows() {
+        use tcapi_sdk::{StartDropReason, SyncServo, SyncStart};
+        let status = SyncStatus {
+            state: SyncServo::Locked,
+            generation: 2,
+            freq_ppm: 1.2,
+            residual_tick: -3,
+            holdover_ms: 0,
+            period_tick: 150_000,
+            seen_tick: 150_001,
+            start: SyncStart::Started,
+        };
+        let v = serde_json::to_value(status).unwrap();
+        assert_eq!(v["state"], "locked");
+        assert_eq!(v["generation"], 2);
+        assert_eq!(v["residual_tick"], -3);
+        assert_eq!(v["period_tick"], 150_000);
+        assert_eq!(v["seen_tick"], 150_001);
+        assert_eq!(v["start"]["state"], "started");
+        assert!(v["start"].get("reason").is_none(), "{v}");
+        let dropped = SyncStatus {
+            start: SyncStart::Dropped(StartDropReason::NotLocked),
+            ..status
+        };
+        let v = serde_json::to_value(dropped).unwrap();
+        assert_eq!(v["start"]["state"], "dropped");
+        assert_eq!(v["start"]["reason"], "not_locked");
+    }
+
+    #[test]
+    fn capabilities_and_map_view_serialize_the_new_names() {
+        let caps = Capabilities {
+            dio: 25,
+            out: 12,
+            r#in: 13,
+            tick_hz: 150_000_000,
+            pattern_tick_hz: 5_000_000,
+            pattern_max: 256,
+            ring: 16384,
+            sync_period_min: 1000,
+            sync_period_max: 1_500_000_000,
+            features: 0x1ff,
+            evbuf: 16384,
+            warp_max: 1_500_000_000,
+        };
+        let v = serde_json::to_value(caps).unwrap();
+        assert_eq!(v["tick_hz"], 150_000_000);
+        assert_eq!(v["pattern_tick_hz"], 5_000_000);
+        assert!(
+            v.get("ts_res_ns").is_none() && v.get("tick_ns").is_none(),
+            "{v}"
+        );
+        let view = MapView {
+            pins: PinMap::default(),
+            fn_count: 2,
+        };
+        let v = serde_json::to_value(view).unwrap();
+        assert_eq!(v["fn_count"], 2);
+        assert_eq!(v["pins"]["direction"], 0);
+    }
+
+    // --- device errors with continuation lines ---
+
+    fn detail(line: &str) -> ErrorDetail {
+        ErrorDetail::parse(line).unwrap()
+    }
+
+    #[test]
+    fn err_lists_the_continuation_lines_of_a_bad_map_in_order() {
+        let e = SdkError::BadMap {
+            word: None,
+            details: vec![detail("pin=7 owner=fn.pwm0"), detail("pin=8 owner=fn.pwm1")],
+        };
+        assert_eq!(
+            err(e),
+            "device error: BAD_MAP (map validation failed)\n  pin=7 owner=fn.pwm0\n  pin=8 owner=fn.pwm1"
+        );
+    }
+
+    #[test]
+    fn err_lists_every_continuation_line_of_no_resource() {
+        let e = SdkError::NoResource {
+            details: vec![
+                detail("fn=uart1 resource=engine need=4 have=1 reason=no_engine"),
+                detail("fn=spi0 resource=dma need=2 have=0 reason=no_dma"),
+            ],
+        };
+        let text = err(e);
+        assert!(text.starts_with("device error: NO_RESOURCE"), "{text}");
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("\n  fn=uart1 resource=engine need=4 have=1 reason=no_engine"));
+        assert!(text.contains("\n  fn=spi0 resource=dma need=2 have=0 reason=no_dma"));
+    }
+
+    #[test]
+    fn err_keeps_the_reason_word_of_a_bad_map_and_other_errors_plain() {
+        let word = SdkError::BadMap {
+            word: Some("version".to_string()),
+            details: vec![],
+        };
+        assert_eq!(
+            err(word),
+            "device error: BAD_MAP (map validation failed): version"
+        );
+        assert_eq!(
+            err(SdkError::NotArmed),
+            "device error: NOT_ARMED (timestamp not armed)"
+        );
+    }
+
+    // --- applying a pin map ---
+
+    #[test]
+    fn a_pin_map_applies_as_a_document_without_instances() {
+        let pins = PinMap {
+            direction: 0x3,
+            ..PinMap::default()
+        };
+        let doc = pins_only_document(pins);
+        assert_eq!(doc.pins, pins);
+        assert!(doc.functions.is_empty());
+        assert!(doc.targets.is_empty());
+    }
+
+    // --- function instance arguments ---
+
+    #[test]
+    fn pwm_arguments_take_a_duty_or_a_pulse_but_not_both() {
+        assert_eq!(
+            pwm_args(Some(1000), Some(25.5), None).unwrap(),
+            PwmSet {
+                freq_hz: Some(1000),
+                level: Some(PwmLevel::DutyPct(25.5))
+            }
+        );
+        assert_eq!(
+            pwm_args(None, None, Some(1500.0)).unwrap().level,
+            Some(PwmLevel::PulseUs(1500.0))
+        );
+        let e = pwm_args(Some(1000), Some(50.0), Some(1500.0)).unwrap_err();
+        assert!(e.contains("exclusive"), "{e}");
+        let e = pwm_args(None, None, None).unwrap_err();
+        assert!(e.contains("at least one"), "{e}");
+    }
+
+    #[test]
+    fn servo_target_takes_a_pulse_or_an_angle_but_not_both() {
+        assert_eq!(
+            servo_target(Some(1500.0), None).unwrap(),
+            ServoTarget::PulseUs(1500.0)
+        );
+        assert_eq!(
+            servo_target(None, Some(90.0)).unwrap(),
+            ServoTarget::AngleDeg(90.0)
+        );
+        assert!(servo_target(Some(1500.0), Some(90.0)).is_err());
+        assert!(servo_target(None, None).is_err());
+    }
+
+    #[test]
+    fn control_kind_knows_the_driven_kinds_and_refuses_the_rest() {
+        assert_eq!(parse_control_kind("pwm").unwrap(), ControlKind::Pwm);
+        assert_eq!(parse_control_kind("servo").unwrap(), ControlKind::Servo);
+        assert_eq!(parse_control_kind("clk").unwrap(), ControlKind::Clk);
+        assert_eq!(parse_control_kind("clk_count").unwrap(), ControlKind::Clk);
+        let e = parse_control_kind("spi").unwrap_err();
+        assert!(e.contains("spi"), "{e}");
     }
 }
 
@@ -1490,5 +1959,236 @@ mod safety_flow_tests {
             port: "fake".to_string(),
             version: Some("0.1.3".to_string()),
         }
+    }
+}
+
+/// Applying a map against a scripted device on a PTY: which commands the
+/// device is sent (R-095: `map stage`, `map check`, `map commit`, never the
+/// removed single-line replacement), what happens when the check or the commit is refused, and what
+/// the error text carries.
+#[cfg(all(test, unix))]
+mod map_flow_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use serialport::{SerialPort, TTYPort};
+
+    /// The device's answer to a command line (without CR/LF): its lines.
+    type Answer = Box<dyn FnMut(&str) -> Vec<String> + Send>;
+
+    struct ScriptedDevice {
+        log: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl ScriptedDevice {
+        /// Every command the connection sent after the handshake.
+        fn commands(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for ScriptedDevice {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                drop(t.join());
+            }
+        }
+    }
+
+    fn open(mut answer: Answer) -> (Connection, ScriptedDevice) {
+        // `TTYPort::pair` goes through the thread-unsafe `ptsname`.
+        static PAIR_LOCK: Mutex<()> = Mutex::new(());
+        let (mut master, slave) = {
+            let _guard = PAIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            TTYPort::pair().expect("PTY pair")
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let log = Arc::clone(&log);
+            let stop = Arc::clone(&stop);
+            move || {
+                master
+                    .set_timeout(Duration::from_millis(20))
+                    .expect("set_timeout");
+                let mut acc: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 256];
+                while !stop.load(Ordering::Relaxed) {
+                    match master.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            acc.extend_from_slice(&chunk[..n]);
+                            while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+                                let line: Vec<u8> = acc.drain(..=pos).collect();
+                                let cmd = String::from_utf8_lossy(&line)
+                                    .trim_end_matches(['\r', '\n'])
+                                    .to_string();
+                                if cmd.is_empty() {
+                                    continue;
+                                }
+                                let lines = if cmd == "version" {
+                                    vec!["OK fw=0.1.3 proto=2".to_string()]
+                                } else {
+                                    log.lock().unwrap().push(cmd.clone());
+                                    answer(&cmd)
+                                };
+                                let wire: String =
+                                    lines.iter().map(|l| format!("{l}\r\n")).collect();
+                                master.write_all(wire.as_bytes()).expect("device write");
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        let mut conn = Connection::from_port(Box::new(slave)).expect("connect");
+        conn.set_timeout(Duration::from_millis(500));
+        (
+            conn,
+            ScriptedDevice {
+                log,
+                stop,
+                thread: Some(thread),
+            },
+        )
+    }
+
+    fn ok(_: &str) -> Vec<String> {
+        vec!["OK".to_string()]
+    }
+
+    fn apply(conn: &mut Connection, map: &PinMap, force: bool) -> Result<Vec<MapChange>, String> {
+        apply_pin_map(conn, *map, force)
+    }
+
+    fn two_outputs() -> PinMap {
+        PinMap {
+            direction: 0x3,
+            pull_down: 0x0c7f_fffc,
+            edge: 0x0c7f_fffc,
+            ..PinMap::default()
+        }
+    }
+
+    #[test]
+    fn a_pin_map_goes_out_as_stage_check_commit_and_never_as_map_set() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd == "map check" || cmd == "map commit" {
+                vec!["OK count=0".to_string()]
+            } else {
+                ok(cmd)
+            }
+        }));
+        let changes = apply(&mut conn, &two_outputs(), false).unwrap();
+        assert!(changes.is_empty());
+        let commands = device.commands();
+        assert!(commands[0].starts_with("map stage count="), "{commands:?}");
+        let n_rows = commands
+            .iter()
+            .filter(|c| c.starts_with("map stage row="))
+            .count();
+        let count: usize = commands[0]
+            .trim_start_matches("map stage count=")
+            .parse()
+            .unwrap();
+        assert_eq!(n_rows, count);
+        assert_eq!(
+            &commands[commands.len() - 2..],
+            ["map check".to_string(), "map commit".to_string()]
+        );
+        assert!(commands.iter().all(|c| !c.starts_with("map set")));
+        // The `map stage` rows state every DIO pin, as the golden does.
+        assert!(commands.iter().any(|c| c.contains("GP0=dir=out")));
+    }
+
+    #[test]
+    fn a_refused_check_is_not_committed_and_lists_its_lines_in_order() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd == "map check" {
+                vec![
+                    "ERR BAD_MAP count=2".to_string(),
+                    "  pin=7 owner=fn.pwm0".to_string(),
+                    "  pin=8 owner=fn.pwm1".to_string(),
+                ]
+            } else {
+                ok(cmd)
+            }
+        }));
+        let text = apply(&mut conn, &two_outputs(), false).unwrap_err();
+        assert!(text.contains("BAD_MAP"), "{text}");
+        let pin7 = text.find("pin=7 owner=fn.pwm0").expect("first line");
+        let pin8 = text.find("pin=8 owner=fn.pwm1").expect("second line");
+        assert!(pin7 < pin8, "{text}");
+        let commands = device.commands();
+        assert_eq!(commands.last().map(String::as_str), Some("map check"));
+        assert!(!commands.iter().any(|c| c.starts_with("map commit")));
+    }
+
+    #[test]
+    fn a_commit_that_runs_out_of_resources_lists_every_line() {
+        let (mut conn, _device) = open(Box::new(|cmd| {
+            if cmd == "map check" {
+                vec!["OK count=0".to_string()]
+            } else if cmd == "map commit" {
+                vec![
+                    "ERR NO_RESOURCE count=2".to_string(),
+                    "  fn=uart1 resource=engine need=4 have=1 reason=no_engine".to_string(),
+                    "  fn=spi0 resource=dma need=2 have=0 reason=no_dma".to_string(),
+                ]
+            } else {
+                ok(cmd)
+            }
+        }));
+        let text = apply(&mut conn, &two_outputs(), false).unwrap_err();
+        assert!(text.contains("NO_RESOURCE"), "{text}");
+        assert!(text.contains("fn=uart1 resource=engine need=4 have=1 reason=no_engine"));
+        assert!(text.contains("fn=spi0 resource=dma need=2 have=0 reason=no_dma"));
+    }
+
+    #[test]
+    fn force_reaches_map_commit_only_when_asked_for() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd == "map check" || cmd.starts_with("map commit") {
+                vec!["OK count=0".to_string()]
+            } else {
+                ok(cmd)
+            }
+        }));
+        apply(&mut conn, &two_outputs(), false).unwrap();
+        apply(&mut conn, &two_outputs(), true).unwrap();
+        let commits: Vec<String> = device
+            .commands()
+            .into_iter()
+            .filter(|c| c.starts_with("map commit"))
+            .collect();
+        assert_eq!(commits, ["map commit", "map commit force"]);
+    }
+
+    #[test]
+    fn a_function_instance_is_started_stopped_and_read_through_the_sdk() {
+        let (mut conn, device) = open(Box::new(|cmd| {
+            if cmd.starts_with("pwm state") {
+                vec!["OK running=1 actual=25.0".to_string()]
+            } else {
+                ok(cmd)
+            }
+        }));
+        conn.pwm_start(&["pwm0"]).unwrap();
+        let state = conn.pwm_state("pwm0").unwrap();
+        assert!(state.running);
+        conn.pwm_stop(&["pwm0"]).unwrap();
+        assert_eq!(
+            device.commands(),
+            ["pwm start pwm0", "pwm state pwm0", "pwm stop pwm0"]
+        );
     }
 }

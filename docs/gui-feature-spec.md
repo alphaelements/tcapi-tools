@@ -51,47 +51,62 @@ The application is configured in `gui/src-tauri/tauri.conf.json`:
 ### Testing
 
 - **Unit (frontend)**: vitest, `npm test` — scoped to `src/**/*.test.ts`:
-  channel/GP helpers (`pins.ts`), the v2 map editor helpers (`pinmap.ts`),
-  pattern tick conversion (`pattern.ts`), and the mock device conformance
-  test (below).
+  channel/GP helpers (`pins.ts`), the map editor helpers (`pinmap.ts`, with
+  the `map stage` lines checked against the golden), pattern tick conversion
+  in Hz (`pattern.ts`), the `! TS` block codec against the vectors of
+  `xfer-events.txt` (`ts-block.ts`), the timestamp export columns
+  (`tsexport.ts`), the sync panel items (`sync.ts`), the store against a
+  scripted backend (`store.wire.test.ts`, `store.safety.test.ts`) and the
+  mock device conformance test (below).
 - **Unit (backend)**: `cargo test -p tcapi-gui` — event routing, timestamp
-  rows, `ts get` draining, TOML loading through the SDK config parsers,
-  state.
+  rows (ticks and time kind), `ts get` draining, TOML loading through the SDK
+  config parsers, error text with continuation lines, map apply (stage,
+  check, commit) against a scripted device on a PTY, state.
 - **Mock device conformance (golden)**: the browser-only virtual device is
-  `src/lib/mock-device-core.ts`, a v2 text-protocol model (`execute("map
-  get")` returns the wire lines a firmware answers). `mock-device-golden
-  .test.ts` replays every golden case of `protocol/golden/*.txt` whose
-  requests and directives the model implements (map, io, pattern incl.
-  timing, timestamp, events, errors, reset, sync — a few hundred cases) and
-  compares the emitted lines byte for byte. `sync.txt` is fully replayed:
-  the model runs the `sync arm/master/start/stop/disarm/status` state
-  machine and reports `ts get` times in ticks with the time kind
-  (`t=<ticks> k=<0-2>`, global time once locked); `syncEdge()` stands in for a bus edge
-  from whichever unit is master, since the model is one device, not a bus.
-  Cases that need fault injection, binary framing or the pattern timeout
-  are excluded with a stated reason; floors on the replayed count keep the
-  filter from silently dropping the corpus. The mock must therefore be
-  updated whenever the golden transcripts are revised.
+  `src/lib/mock-device-core.ts`, a model of the dio main wire (`execute("map
+  get")` returns the wire lines a firmware answers: times in ticks of the
+  150 MHz time base, `ts get` rows `in= t= k=`, `! TS` event blocks, `map
+  stage` / `check` / `commit`, `sync status`). `mock-device-golden.test.ts`
+  loads every file of `protocol/golden/*.txt` (the codec vectors of
+  `xfer-events.txt` included) and replays every case whose requests and
+  directives the model implements (map v3, io, pattern incl. timing,
+  timestamp, events, stream, errors, reset, safety, sync and the injected
+  `map_*` faults — a few hundred cases), comparing the emitted lines byte
+  for byte. The sync servo runs against an ideal clock (`~ sync_train`
+  stands in for a master elsewhere on the bus; the model is one device, not
+  a bus). Cases that need what the model deliberately lacks are excluded
+  with a stated reason: the engines of function instances (pwm, servo, clk
+  arithmetic, shift, spi, i2c, uart, bus, seq, burst: the model carries
+  pwm/servo/clk instances in a map with ideal answers only), the firmware's
+  allocator, clock offsets and pulse widths of the servo, the PIO-latched
+  `sync start_at`, loss injection, flash faults and binary framing. Floors
+  on the replayed count keep the filter from silently dropping the corpus.
+  The mock must therefore be updated whenever the golden transcripts are
+  revised.
 - **E2E**: Playwright, `npm run test:e2e` — runs the full UI against the
   virtual device (`src/lib/mock-device.ts`, activated with `/?mock` on
   the dev server). `mock-device.ts` is the browser-side counterpart of the
   Rust backend: it turns each Tauri command into the wire line(s) the SDK
-  sends (so the command log shows real v2 lines), parses the response, and
-  forwards `! TS` / `! PATTERN_DONE` as `tcapi://*` events. It mirrors
+  sends (so the command log shows the real wire lines), parses the response,
+  and decodes the `! TS` blocks it pushes into `tcapi://input-events` (and
+  forwards `! PATTERN_DONE`) the way the Rust SDK does. It mirrors
   the rig's loopback wiring (the k-th output pin drives the k-th input pin:
   GP0 → GP12 … GP11 → GP26) and boots with a saved map of GP0-GP11 as
   outputs. `window.__TCAPI_MOCK__` offers test hooks (forced ts overflow,
-  saved-file capture, direct edge injection, an external `syncEdge()` bus
-  edge). The mock device list has two healthy units (`#42`, `#43`) plus one
+  saved-file capture, direct edge injection, an external master's pulse
+  train `syncTrain()`, injected `map check` / `map commit` errors, a frozen
+  virtual clock with `advanceMs()`, a stream loss). The mock device list has two healthy units (`#42`, `#43`) plus one
   rejected for old firmware, so a multi-device scenario can connect to each
   in turn; the app itself holds one serial connection at a time (see
   `src-tauri/src/state.rs`), so `sync.spec.ts` covers "multi-device" as
   two devices connected one after another rather than two simultaneous
-  connections — there is no on-screen tab for `sync *` yet, so it is
-  exercised through the command-log console, the same path a user has
-  today.
-- **Hardware**: manual pass driven over Xvfb + xdotool (see
-  `tmp/` handoffs); requires a connected Tcapi-DIO.
+  connections. The Sync tab (`sync.spec.ts`) shows every item of `sync
+  status`; `functions.spec.ts` covers map v3 (applying a file with
+  instances, the continuation lines of a refusal, set / start / stop /
+  state), `stream.spec.ts` the event stream and its loss notice.
+- **Hardware**: manual pass on a Mac with a connected Tcapi-DIO, following
+  `docs/gui-hw-verify-mac.md`; done only when the user says the device is OK
+  to use.
 
 ## 3. Color Palette
 
@@ -196,9 +211,10 @@ The features needed for the first usable release.
 | Feature | Component | Description |
 |---|---|---|
 | Timestamp capture | TimestampViewer | Arm, capture, display with ns precision |
-| Reconcile display | TimestampViewer | Show raw vs. reconciled timestamps |
+| Time kinds | TimestampViewer | Show the time in ticks and which time base (local, global, holdover) each event is on |
 | Multi-device view | DevicePanel | Manage multiple connected devices |
-| Sync controls | SyncPanel | Master/slave setup, sync start/stop |
+| Sync controls | SyncPanel | Master/slave setup, sync start/stop, every item of `sync status` |
+| Pin functions | FunctionsPanel | `caps fn` / `map usage`, applying a map file with function instances, set/start/stop/state of pwm, servo and clk instances |
 | Waveform zoom/pan | WaveformViewer | Time axis zoom, scroll, cursor readout |
 | Waveform measurement | WaveformViewer | Delta-T cursors, frequency measurement |
 | Pattern visual editor | PatternEditor | Drag-to-edit waveform pattern builder |
@@ -298,7 +314,7 @@ interface PinState {
 fn read_state() -> Result<IoState, String>
 
 #[tauri::command]
-fn map_get() -> Result<PinMap, String>
+fn map_get() -> Result<MapView, String>
 
 #[tauri::command]
 fn subscribe(enable: bool) -> Result<(), String>
@@ -306,15 +322,22 @@ fn subscribe(enable: bool) -> Result<(), String>
 
 **Tauri Events** (backend to frontend):
 ```rust
-// One `! TS` block of input changes; `inputs` is the logical input word
-// after each edge (bit = GP pin), `ticks` the time on the block's time base.
-// Source of truth: gui/src-tauri/src/events.rs `route`.
+// One block of input changes (`! TS`): device times in ticks of the time
+// base named by `timeKind`; `inputs` is the logical input word after each
+// change (bit = GP pin) of the pins in the map's edge mask.
 app.emit("tcapi://input-events", json!({
-    "seq": seq, "lost": lost, "stall": stall, "end": end, "timeKind": kind,
-    "events": [{ "ticks": ticks, "inputs": inputs }],
+    "seq": .., "lost": .., "stall": .., "end": .., "timeKind": "local",
+    "events": [{ "ticks": .., "inputs": .. }],
 }));
+// Events the host found missing (a gap in the block numbers, a block that
+// did not decode, a full queue); the SDK's `StreamLoss`, tagged by `kind`.
+app.emit("tcapi://stream-loss", json!({ "kind": "seq_gap", .. }));
 ```
-The full event list is in "Backend → Frontend Events" below.
+
+The event stream owns the timestamp engine: while `subscribe on` runs,
+`ts arm`, `ts disarm` and `ts get` answer `ERR BUSY`. The frontend stops the
+stream before it arms the engine and turns it back on at disarm; the live
+waveform pauses meanwhile. Losses are shown in a banner until dismissed.
 
 ### OutputControl
 
@@ -366,7 +389,7 @@ interface OutputPin {
   turning an input into an output clears its pull / `ipol` / `edge`.
 - `flags` is reserved and always 0; it is shown read-only under the table
   and round-trips unchanged.
-- "Apply" button sends the map as a draft (`map stage`, `map commit`), "Save to Flash" sends `map save`.
+- "Apply" button runs `map stage` → `check` → `commit`, "Save to Flash" sends `map save`.
 - "Reset to Default" sends `map default` (every pin an input, pull-down,
   edge events on).
 - "Load TOML" opens a file dialog; the file is evaluated by the SDK config
@@ -395,7 +418,7 @@ interface PinMapEditorState {
 **Editable surface**:
 The v2 map is per channel: it holds the eight map values `flags`
 (reserved, always 0), `dir`, `pu`, `pd`, `def`, `opol`, `ipol` and `edge`
-(see `protocol-reference.md`, "Pin Map"). The store keeps the whole map as
+(see `protocol-reference.md`, `map stage`). The store keeps the whole map as
 sent by the device (`WirePinMap`, serde field names of the SDK `PinMap`);
 the table edits it one channel at a time through `src/lib/pinmap.ts`
 (`channelConfig`, `withChannelRole`, `withChannelPull`, `withChannelFlag`),
@@ -405,7 +428,7 @@ only through `src/lib/pins.ts` (`chToGp`, `gpToCh`, `chBit`, word packers —
 the TypeScript twin of the SDK helpers `ch_to_gp` / `gp_to_ch` /
 `VALID_DIO_MASK`). Validation mirrors the device: a channel cannot be both
 output and input, pull-up and pull-down are exclusive and inputs only, and
-`def`/`opol` apply to outputs only; the SDK re-validates before it sends the map.
+`def`/`opol` apply to outputs only; the SDK re-validates on `map stage`.
 
 ### PatternEditor
 
@@ -415,7 +438,7 @@ output and input, pull-up and pull-down are exclusive and inputs only, and
 - Step table: rows of (output bits, hold time). Editable cells. One bit
   button per output channel (channel order, titled `GPn (chm)`); the hold
   is edited in pattern ticks and shown as `N ticks (M ns)` (the tick is
-  the `caps pattern_tick_hz`, 5000000 Hz = 200 ns). The hold field also takes `ns` / `us` / `ms`
+  1 / `caps pattern_tick_hz`, 200 ns at 5 MHz). The hold field also takes `ns` / `us` / `ms`
   suffixes (`2us` = 10 ticks). A time that is not a whole number of ticks,
   or a zero hold, is flagged and rejected at upload with an error in the
   log, never rounded (`src/lib/pattern.ts`, the TypeScript twin of the SDK
@@ -526,10 +549,10 @@ interface LogEntry {
 **Purpose**: Display captured timestamp events with nanosecond precision.
 
 **Visual Design**:
-- Table view: columns for index, input snapshot (hex), raw count, raw
-  phase, sync active, computed timestamp (ns), reconciled flag.
-- Sortable columns.
-- Highlight rows where reconcile adjusted the timestamp.
+- Table view: columns for index, input snapshot (hex), time in ticks
+  (`time_ticks`), time kind (`time_kind`: local, global or holdover) and the
+  same time in ns (`timestamp_ns`) on that time base.
+- Rows on the master's time base (global, holdover) are tinted.
 - Summary stats: event count, time span, min/max interval.
 - Export to CSV/JSON buttons.
 
@@ -595,11 +618,10 @@ receives no safety command.
 
 ```
 1. Device detects input change
-2. Device sends: "! TS <base64>\r\n" (a block of input changes)
-3. tcapi-sdk background reader receives the line
-4. Rust backend receives the decoded block (`PushEvent::Events`)
-5. Backend calls: app.emit("tcapi://input-events", { seq, lost, stall, end,
-   timeKind, events: [{ ticks, inputs }] })   (gui/src-tauri/src/events.rs)
+2. Device sends a block: "! TS <base64>\r\n" (at most every 2 ms, or at 128 events)
+3. tcapi-sdk background reader receives the line and decodes the block
+4. Rust backend routes the push event
+5. Backend calls: app.emit("tcapi://input-events", { seq, lost, timeKind, events })
 6. Frontend listener receives the event
 7. The global store is updated
 8. GpioMonitor + WaveformViewer re-render
@@ -660,7 +682,7 @@ the full application.
 | `docs/mockups/waveform-viewer.svg` | Waveform viewer with cursors |
 | `docs/mockups/pattern-editor.svg` | Pattern editor with step table |
 | `docs/mockups/pin-map-editor.svg` | Pin map editor with drag boundary |
-| `docs/mockups/timestamp-viewer.svg` | Timestamp table (mockup of the earlier count/phase layout; not updated) |
+| `docs/mockups/timestamp-viewer.svg` | Timestamp table with reconcile |
 
 ## 9. Tauri Command Reference
 
@@ -715,11 +737,30 @@ fn subscribe(enable: bool) -> Result<(), String>
 ### Pin Map
 
 ```rust
+/// `map get`: the digital I/O map (`pins`) and `fn_count`, the number of
+/// function instances (`v=3 fn_count=<n>`).
 #[tauri::command]
-fn map_get() -> Result<PinMap, String>
+fn map_get() -> Result<MapView, String>
+
+/// Replace the whole map with the edited pin map: `map stage`, `map check`,
+/// then `map commit [force]` (R-095; there is no `map set`). A refused check
+/// is never committed. The map holds no function instance, so the commit
+/// removes the ones the device runs (a running one is `ERR BUSY fn=<id>`
+/// unless `force`). Returns what the commit did to each instance.
+#[tauri::command]
+fn map_set(map: PinMap, force: bool) -> Result<Vec<MapChange>, String>
+
+/// Read a `map.toml` (schema v3, instances included) and apply it the same
+/// way (`Connection::map_load`). A `version = 2` file is refused before
+/// anything is sent.
+#[tauri::command]
+fn map_apply_file(path: String, force: bool) -> Result<Vec<MapChange>, String>
 
 #[tauri::command]
-fn map_set(map: PinMap) -> Result<(), String>
+fn map_usage() -> Result<Vec<KindUsage>, String>
+
+#[tauri::command]
+fn caps_fn() -> Result<Vec<FnCaps>, String>
 
 #[tauri::command]
 fn map_save() -> Result<(), String>
@@ -729,7 +770,8 @@ fn map_default() -> Result<(), String>
 
 /// Evaluates a map.toml (schema v3, docs/config-files.md) with the SDK
 /// config parser (`tcapi_sdk::config::load_map`) and returns the map
-/// without touching the device; the frontend applies it via `map_set`.
+/// without touching the device; the frontend applies it via `map_set`
+(a file with instances goes through `map_apply_file`).
 /// A file with `[fn.*]` or `[target.*]` is refused (the editor handles
 /// `[pins]` only). Errors read `<path>:<line>: <message>`.
 #[tauri::command]
@@ -783,13 +825,13 @@ fn pattern_status() -> Result<PatternStatus, String>
 #[tauri::command]
 fn ts_arm(mask: u32, mode: EdgeMode) -> Result<(), String>
 
-/// One `ts get` answers at most 63 events (TS_GET_MAX), so the backend
-/// drains `max_events` in protocol-sized calls and stops at the first short
-/// answer; the overflow flag of any call is kept. `ns` is computed from the
-/// event's ticks with the device's `caps.tick_hz`.
+/// Rows carry the device's time as it is: `ticks` of the time base named by
+/// `time_kind` (local, global or holdover). One `ts get` answers at most 63
+/// events (TS_GET_MAX), so the backend drains `max_events` in protocol-sized
+/// calls and stops at the first short answer; the overflow flag of any call
+/// is kept. `timestamp_ns` is `ticks` at the device's `caps.tick_hz`.
 #[tauri::command]
 fn ts_get(max_events: u16) -> Result<TsResultPayload, String>
-
 // struct TsRow { inputs, ticks, time_kind, timestamp_ns }
 // struct TsResultPayload { events: Vec<TsRow>, overflow: bool }
 // overflow mirrors the FW's `overflow=` field (capture ring overrun);
@@ -806,6 +848,7 @@ fn ts_disarm() -> Result<(), String>
 #[tauri::command]
 fn sync_arm() -> Result<(), String>
 
+/// `sync master [period_tick]`; without a period the device's default.
 #[tauri::command]
 fn sync_master(period_tick: Option<u32>) -> Result<(), String>
 
@@ -815,12 +858,43 @@ fn sync_start() -> Result<(), String>
 #[tauri::command]
 fn sync_stop() -> Result<(), String>
 
+/// Every item of `sync status`: state, generation, freq_ppm, residual_tick,
+/// holdover_ms, period_tick, seen_tick, and `start` (`{ state, reason? }`).
 #[tauri::command]
 fn sync_status() -> Result<SyncStatus, String>
+
+/// `sync period` reads the expected pulse period in ticks; with a value it
+/// sets it (only while unsynced).
+#[tauri::command]
+fn sync_period(period_tick: Option<u32>) -> Result<u32, String>
 
 #[tauri::command]
 fn sync_disarm() -> Result<(), String>
 ```
+
+### Function instances
+
+```rust
+#[tauri::command]
+fn pwm_set(id: String, freq_hz: Option<u32>, duty_pct: Option<f64>, pulse_us: Option<f64>) -> Result<PwmSetResult, String>
+#[tauri::command]
+fn servo_set(id: String, pulse_us: Option<f64>, angle_deg: Option<f64>) -> Result<ServoSetResult, String>
+#[tauri::command]
+fn clk_set(id: String, freq_hz: Option<f64>, duty_pct: Option<f64>, mode: Option<ClkMode>) -> Result<ClkSetResult, String>
+
+/// `kind` is pwm, servo, clk or clk_count; the instances start / stop
+/// together.
+#[tauri::command]
+fn fn_start(kind: String, ids: Vec<String>) -> Result<(), String>
+#[tauri::command]
+fn fn_stop(kind: String, ids: Vec<String>) -> Result<(), String>
+#[tauri::command]
+fn fn_state(kind: String, id: String) -> Result<RunState, String>
+```
+
+A refusal that carries continuation lines (`ERR BAD_MAP count=N`,
+`ERR NO_RESOURCE count=N`) comes back as the SDK's message followed by every
+line, one per line, in the order the device sent them.
 
 ### Utility
 
@@ -839,17 +913,17 @@ fn write_text_file(path: String, contents: String) -> Result<(), String>
 | Event | Payload | Source |
 |---|---|---|
 | `tcapi://log` | `{ direction: "sent"\|"received"\|"event"\|"error", line }` | SDK traffic hook (every wire line) + scan probe failures |
-| `tcapi://input-events` | `{ seq, lost, stall, end, timeKind, events: [{ ticks, inputs }] }` | `! TS` push (one event per block of input changes) |
-| `tcapi://stream-loss` | the SDK `StreamLoss` object | events the host found missing (block-number gap, undecodable block, full queue) |
+| `tcapi://input-events` | `{ seq, lost, stall, end, timeKind, events: [{ ticks, inputs }] }` | `! TS` event block (`subscribe on`) |
+| `tcapi://stream-loss` | the SDK's `StreamLoss` (`kind`: `seq_gap`, `corrupt`, `overflow`) | events the host found missing |
+| `tcapi://function-event` | the SDK's tagged push event | events of function instances (no screen yet) |
+| `tcapi://failsafe`, `tcapi://heartbeat-failed` | see the safety panel | `! FAILSAFE`, the host heartbeat |
 | `tcapi://pattern-done` | `{ loops }` | `! PATTERN_DONE` push |
 | `tcapi://pattern-timeout` | `{ loops }` | `! PATTERN_TIMEOUT` push |
-| `tcapi://failsafe` | `{ cause }` | failsafe push |
-| `tcapi://function-event` | the SDK `PushEvent` in its tagged JSON form | push events of function instances (shift, clock, servo, sequence, UART, burst) |
 | `tcapi://unknown-event` | `{ raw }` | unrecognized push lines |
 
-`inputs` is the logical input word, bit = GP pin. The wire has no sync push
-event (the older `SyncDone` / `tcapi://sync-done` are gone). The routing is
-`gui/src-tauri/src/events.rs` (`route`); this table follows it.
+`inputs` is the logical input word of the pins in the map's edge mask, bit =
+GP pin. There is no sync push event (the v1 `SyncDone` / `tcapi://sync-done`
+are gone).
 
 ### Wire types seen by the frontend
 
@@ -859,7 +933,10 @@ in `src/store/store.ts` / `src/lib/pinmap.ts` / `src/lib/pattern.ts`:
 | Type | Fields |
 |---|---|
 | `VersionInfo` | `major, minor, patch, protocol_version` (2) |
-| `Capabilities` | `dio` (25), `out`, `in`, `tick_hz` (150000000), `pattern_tick_hz` (5000000), `pattern_max`, `ring`, `sync_period_min`, `sync_period_max`, `features` (bit 0 sync, bit 1 reset, ...), `evbuf`, `warp_max` |
+| `Capabilities` | `dio` (25), `out`, `in`, `tick_hz` (150000000), `pattern_tick_hz` (5000000), `pattern_max`, `ring`, `sync_period_min`, `sync_period_max`, `features` (bit 0 sync, bit 1 reset, ... bit 8 start_at), `evbuf`, `warp_max` |
+| `MapView` | `pins` (a `PinMap`), `fn_count` |
+| `SyncStatus` | `state` (unsynced, acquiring, locked, holdover), `generation`, `freq_ppm`, `residual_tick`, `holdover_ms`, `period_tick`, `seen_tick`, `start` (`{ state: idle\|scheduled\|armed\|started\|dropped, reason? }`) |
+| `TsRow` | `inputs`, `ticks`, `time_kind` (local, global, holdover), `timestamp_ns` |
 | `IoState` | `inputs, outputs` (GP-bit words) |
 | `PinMap` | `flags, direction, pull_up, pull_down, out_default, out_polarity, in_polarity, edge` |
 | `PatternStep` | `out_bits` (GP bits), `hold_ticks` |
@@ -898,13 +975,12 @@ fn start_event_listener(app: tauri::AppHandle, rx: mpsc::Receiver<PushEvent>) {
         while let Ok(event) = rx.recv() {
             match event {
                 PushEvent::Events(block) => {
-                    // the real payload is built in events.rs `route`
-                    app.emit("tcapi://input-events", json!({ "seq": block.seq, "events": block.events })).ok();
+                    app.emit("tcapi://input-events", json!({ "seq": block.seq, "timeKind": block.kind, .. })).ok();
                 }
                 PushEvent::PatternDone { loops } => {
                     app.emit("tcapi://pattern-done", json!({ "loops": loops })).ok();
                 }
-                // PatternTimeout, Loss, Failsafe, ... ; there is no sync event
+                // Loss, PatternTimeout, Unknown ...; there is no sync event
             }
         }
     });

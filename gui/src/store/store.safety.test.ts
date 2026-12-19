@@ -40,7 +40,9 @@ const SAFE_OFF = {
 
 function caps(features: number) {
   return {
-    dio: 25, out: 12, in: 13, ts_res_ns: 40, tick_ns: 200, pattern_max: 256, ring: 256, features,
+    dio: 25, out: 12, in: 13, tick_hz: 150_000_000, pattern_tick_hz: 5_000_000, pattern_max: 256,
+    ring: 16384, sync_period_min: 1000, sync_period_max: 1_500_000_000, features, evbuf: 16384,
+    warp_max: 1_500_000_000,
   };
 }
 
@@ -52,8 +54,11 @@ function healthy(features: number, overrides: Record<string, Handler> = {}) {
     get_version: () => ({ major: 0, minor: 1, patch: 3, protocol_version: 2 }),
     get_caps: () => caps(features),
     map_get: () => ({
-      flags: 0, direction: 0xfff, pull_up: 0, pull_down: 0x0c7ff000,
-      out_default: 0, out_polarity: 0, in_polarity: 0, edge: 0x0c7ff000,
+      pins: {
+        flags: 0, direction: 0xfff, pull_up: 0, pull_down: 0x0c7ff000,
+        out_default: 0, out_polarity: 0, in_polarity: 0, edge: 0x0c7ff000,
+      },
+      fn_count: 0,
     }),
     subscribe: () => null,
     read_state: () => ({ inputs: 0, outputs: 0 }),

@@ -48,3 +48,13 @@ describe("parseHexInput", () => {
     expect(parseHexInput("ffffffff")).toBe(0xffffffff);
   });
 });
+
+describe("fmt.hz", () => {
+  it("shows a frequency in the unit that keeps it short", () => {
+    expect(fmt.hz(150_000_000)).toBe("150 MHz");
+    expect(fmt.hz(5_000_000)).toBe("5 MHz");
+    expect(fmt.hz(2_500_000)).toBe("2.5 MHz");
+    expect(fmt.hz(48_000)).toBe("48 kHz");
+    expect(fmt.hz(440)).toBe("440 Hz");
+  });
+});

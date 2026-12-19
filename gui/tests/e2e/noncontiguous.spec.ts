@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { connect, dockTab, mockState, outputSwitch, pinCell, pinTip } from "./helpers";
+import { connect, dockTab, mockSent, mockState, outputSwitch, pinCell, pinTip } from "./helpers";
 
 // Every panel must follow a non-contiguous map: outputs ch1, ch5 and ch23
 // (GP1, GP5 and GP26 = bit 26), everything else an input. Nothing may assume
@@ -15,7 +15,9 @@ async function applyScatteredMap(page: import("@playwright/test").Page) {
   for (const ch of [1, 5, 23]) await page.getByTestId(`map-role-${ch}`).click();
   await expect(page.getByText("3 out / 22 in")).toBeVisible();
   await page.getByRole("button", { name: "Apply" }).click();
-  await expect(page.getByText(/^map set v=2 flags=0x00 dir=0x04000022 /)).toBeVisible();
+  // The map goes out as map stage / check / commit, and the device holds it.
+  await expect(page.getByText("map commit", { exact: true }).last()).toBeVisible();
+  await expect.poll(async () => (await mockSent(page)).filter((c) => c === "map commit").length).toBe(1);
 }
 
 test("Output tab lists exactly the scattered outputs and writes physical GP bits", async ({ page }) => {

@@ -10,6 +10,8 @@
 
 import { useSyncExternalStore } from "react";
 import { fmt } from "../lib/fmt";
+import { ticksToNs } from "../lib/pattern";
+import type { TimeKindName } from "../lib/tsexport";
 import { EdgeHistory } from "../lib/ring";
 import { invoke, listen, tauriAvailable } from "../lib/tauri";
 import {
@@ -28,7 +30,7 @@ import {
   type WirePinMap,
 } from "../lib/pinmap";
 import {
-  PATTERN_TICK_NS,
+  PATTERN_TICK_HZ,
   stepsFromWire,
   stepsToWire,
   type PatternStepUi,
@@ -47,6 +49,9 @@ import {
 
 export type { PatternStepUi } from "../lib/pattern";
 export type { ExclusiveViolation, SafetyConfig, SafetyState } from "../lib/safety";
+
+/// Most loss notices kept on screen.
+const MAX_LOSS_NOTICES = 20;
 
 /// Number of DIO channels shown by the UI (ch0-ch24).
 export const NUM_PINS = DIO_CHANNELS;
@@ -72,12 +77,69 @@ interface WireCapabilities {
   dio: number;
   out: number;
   in: number;
-  ts_res_ns: number;
-  tick_ns: number;
+  /// Frequency of the device time base (every time on the wire is in ticks).
+  tick_hz: number;
+  /// Frequency of the pattern step clock (the unit of a step's hold).
+  pattern_tick_hz: number;
   pattern_max: number;
   ring: number;
+  sync_period_min: number;
+  sync_period_max: number;
   features: number;
+  evbuf: number;
+  warp_max: number;
 }
+/// `map get`: the digital I/O map and the number of function instances.
+interface WireMapView {
+  pins: WirePinMap;
+  fn_count: number;
+}
+interface WireMapChange {
+  function: string;
+  change: "added" | "changed" | "unchanged" | "removed";
+}
+interface WireKindUsage {
+  kind: string;
+  left: number;
+  buf_used: number;
+  buf_total: number;
+}
+interface WireFnCaps {
+  kind: string;
+  version: number;
+  signals: string[];
+  pins: number;
+  limits: [string, string][];
+}
+interface WireRunState {
+  running: boolean;
+  actual: number;
+}
+interface WireSyncStatus {
+  state: "unsynced" | "acquiring" | "locked" | "holdover";
+  generation: number;
+  freq_ppm: number;
+  residual_tick: number;
+  holdover_ms: number;
+  period_tick: number;
+  seen_tick: number;
+  start: { state: "idle" | "scheduled" | "armed" | "started" | "dropped"; reason?: string };
+}
+/// `tcapi://input-events`: one block of input changes (`! TS`).
+interface WireInputEvents {
+  seq: number;
+  lost: number;
+  stall: boolean;
+  end: boolean;
+  timeKind: TimeKindName;
+  events: { ticks: number; inputs: number }[];
+}
+/// `tcapi://stream-loss`: events the host found missing (the SDK's
+/// `StreamLoss`, tagged by `kind`).
+type WireStreamLoss =
+  | { kind: "seq_gap"; stream: string; expected: number; got: number; missing: number }
+  | { kind: "corrupt"; stream: string | null; reason: string }
+  | { kind: "overflow"; pushes: number; events: number };
 interface WireIoState {
   inputs: number;
   outputs: number;
@@ -90,15 +152,14 @@ interface WirePatternStatus {
 }
 interface WireTsRow {
   inputs: number;
-  raw_count: number;
-  raw_phase: number;
-  sync_active: boolean;
+  /// Time in ticks of the device time base.
+  ticks: number;
+  time_kind: TimeKindName;
+  /// The same time in nanoseconds on that time base.
   timestamp_ns: number;
-  reconciled: boolean;
 }
 interface WireTsResult {
   events: WireTsRow[];
-  reconciled: boolean;
   overflow: boolean;
 }
 interface WirePatternTomlPayload {
@@ -127,11 +188,70 @@ export interface PinMeta {
 export interface TsRowUi {
   idx: number;
   inputs: number;
-  rawCount: number;
-  rawPhase: number;
-  syncActive: boolean;
+  /// Time in ticks of the device time base.
+  ticks: number;
+  timeKind: TimeKindName;
   computedNs: number;
-  reconciled: boolean;
+}
+
+/// `sync status` as the panel shows it, every item of the answer.
+export interface SyncStatusUi {
+  state: WireSyncStatus["state"];
+  generation: number;
+  freqPpm: number;
+  residualTick: number;
+  holdoverMs: number;
+  periodTick: number;
+  seenTick: number;
+  start: WireSyncStatus["start"]["state"];
+  /// Why the last `sync start_at` was dropped; null unless `start` is `dropped`.
+  startReason: string | null;
+}
+export interface SyncUiState {
+  status: SyncStatusUi | null;
+  /// Refusal of the last sync command, as the device wrote it.
+  error: string | null;
+}
+
+export interface MapChangeUi {
+  function: string;
+  change: WireMapChange["change"];
+}
+/// What the last map apply did, or why it was refused.
+export interface MapResultUi {
+  changes: MapChangeUi[];
+  /// The refusal with its continuation lines, one per line, in order.
+  error: string | null;
+}
+
+export interface FnKindUi {
+  kind: string;
+  version: number;
+  signals: string[];
+  pins: number;
+  limits: [string, string][];
+}
+export interface KindUsageUi {
+  kind: string;
+  left: number;
+  bufUsed: number;
+  bufTotal: number;
+}
+export interface FunctionsUiState {
+  kinds: FnKindUi[];
+  usage: KindUsageUi[];
+  /// Last `<kind> state` read, by instance id.
+  states: Record<string, { running: boolean; actual: number }>;
+  /// What the last `set` answered (requested, actual, ...), as `key=value`.
+  lastSet: string | null;
+  error: string | null;
+}
+
+/// Events the stream lost, as the user is told.
+export interface StreamLossUi {
+  /// Input events the device counted as lost (the `lost` of blocks).
+  events: number;
+  notices: string[];
 }
 export interface LogEntry {
   id: string;
@@ -149,6 +269,7 @@ export type VersionKey =
   | "map"
   | "sim"
   | "ui"
+  | "sync"
   | "safety";
 
 /// State of the host heartbeat that keeps an enabled watchdog fed.
@@ -183,6 +304,10 @@ function freshSafety(): SafetyUiState {
   };
 }
 
+function freshFunctions(): FunctionsUiState {
+  return { kinds: [], usage: [], states: {}, lastSet: null, error: null };
+}
+
 interface StoreState {
   // connection
   connStatus: ConnStatus;
@@ -195,16 +320,30 @@ interface StoreState {
     pins: number;
     maxPattern: number;
     tsDepth: number;
-    /// Pattern tick (`caps tick_ns`): the unit of every step hold.
-    tickNs: number;
-    /// Timestamp phase step (`caps ts_res_ns`).
-    tsResNs: number;
+    /// Frequency of the device time base (`caps tick_hz`): the unit of every
+    /// time on the wire.
+    tickHz: number;
+    /// Frequency of the pattern step clock (`caps pattern_tick_hz`): the unit
+    /// of every step hold.
+    patternTickHz: number;
+    /// Range of the sync period in ticks (`caps sync_period_min/max`).
+    syncPeriodMin: number;
+    syncPeriodMax: number;
     sync: boolean;
     reset: boolean;
     /// `caps feat=` word; gates the safety UI (lib/features.ts).
     features: number;
   } | null;
   subscribed: boolean;
+  /// The time base of the last block of input events (null before one).
+  streamKind: TimeKindName | null;
+  /// Function instances in the active map (`map get fn_count`).
+  fnCount: number;
+  /// What the last map apply did or why it was refused.
+  mapResult: MapResultUi;
+  streamLoss: StreamLossUi;
+  sync: SyncUiState;
+  functions: FunctionsUiState;
 
   // safety
   safety: SafetyUiState;
@@ -241,7 +380,6 @@ interface StoreState {
     edge: "rising" | "falling" | "both";
     result: {
       rows: TsRowUi[];
-      reconciled: boolean;
       overflow: boolean;
       span: number;
     } | null;
@@ -270,6 +408,7 @@ function createStore() {
     map: 0,
     sim: 0,
     ui: 0,
+    sync: 0,
     safety: 0,
   };
   const subs = new Set<() => void>();
@@ -298,6 +437,12 @@ function createStore() {
     version: null,
     capabilities: null,
     subscribed: true,
+    streamKind: null,
+    fnCount: 0,
+    mapResult: { changes: [], error: null },
+    streamLoss: { events: 0, notices: [] },
+    sync: { status: null, error: null },
+    functions: freshFunctions(),
     safety: freshSafety(),
 
     map: { ...PIN_MAP_DEFAULT },
@@ -393,6 +538,51 @@ function createStore() {
     }
   }
 
+  /// Like `applyPinValues` for the input pins in `watch` only: a block of
+  /// events carries the pins of the map's edge mask, so a pin outside it says
+  /// nothing about that pin.
+  function applyWatchedInputs(word: number, watch: number, t: number) {
+    for (const ch of inputChannels(S.map)) {
+      if ((watch & chMask(ch)) === 0) continue;
+      const v = chBit(word, ch);
+      const m = S.pinMeta[ch];
+      if (v !== m.value) {
+        m.value = v;
+        m.lastChangeMs = t;
+        m.edges++;
+        history[ch].push(t, v);
+      }
+    }
+  }
+
+  /// Tell the user events were lost, once per notice.
+  function noteStreamLoss(notice: string, events = 0) {
+    S.streamLoss.events += events;
+    S.streamLoss.notices.push(notice);
+    if (S.streamLoss.notices.length > MAX_LOSS_NOTICES) {
+      S.streamLoss.notices.splice(0, S.streamLoss.notices.length - MAX_LOSS_NOTICES);
+    }
+    log("error", `event stream: ${notice}`);
+    bump("pins");
+  }
+
+  function describeLoss(loss: WireStreamLoss): { text: string; events: number } {
+    switch (loss.kind) {
+      case "seq_gap":
+        return {
+          text: `${loss.missing} blocks of ${loss.stream} events are missing (expected #${loss.expected}, got #${loss.got})`,
+          events: 0,
+        };
+      case "corrupt":
+        return { text: `a block could not be decoded (${loss.reason})`, events: 0 };
+      case "overflow":
+        return {
+          text: `the host fell behind: ${loss.events} input events dropped (${loss.pushes} pushes)`,
+          events: loss.events,
+        };
+    }
+  }
+
   // ---- push event handling (Tauri events from the backend) ----
 
   let listenersInstalled = false;
@@ -405,21 +595,42 @@ function createStore() {
       (p) => log(p.direction, p.line),
     );
 
-    void listen<{ inputs: number; timestampUs: number }>(
-      "tcapi://input",
-      (p) => {
-        if (S.connStatus !== "connected") return;
-        // Lock device time to the stream clock at the first event, then
-        // keep inter-event spacing from the device timestamps.
-        if (S._tsOffset === null) S._tsOffset = nowStreamT() - p.timestampUs;
-        const t = Math.min(p.timestampUs + S._tsOffset, nowStreamT());
+    // One block of input changes (`! TS`): device times in ticks, the input
+    // word after each edge, and what the device counted as lost.
+    void listen<WireInputEvents>("tcapi://input-events", (p) => {
+      if (S.connStatus !== "connected") return;
+      const tickHz = S.capabilities?.tickHz ?? 0;
+      if (p.lost > 0) noteStreamLoss(`the device lost ${p.lost} input events`, p.lost);
+      if (p.stall) noteStreamLoss("the device capture stalled: an unknown number of events is lost");
+      if (tickHz === 0) return;
+      // A switch of time base (the servo locked, or let go) moves the time
+      // axis: the events that follow are anchored to the stream clock anew.
+      if (S.streamKind !== p.timeKind) {
+        S.streamKind = p.timeKind;
+        S._tsOffset = null;
+        bump("pins");
+      }
+      const watch = S.map.edge >>> 0;
+      for (const e of p.events) {
+        const us = (e.ticks / tickHz) * 1e6;
+        // Lock device time to the stream clock at the first event, then keep
+        // inter-event spacing from the device times.
+        if (S._tsOffset === null) S._tsOffset = nowStreamT() - us;
+        const t = Math.min(us + S._tsOffset, nowStreamT());
         if (S.ts.armed) S.ts.bufferEst++;
-        S.inputs = p.inputs >>> 0;
-        applyPinValues(S.inputs, "input", t);
+        S.inputs = ((S.inputs & ~watch) | (e.inputs & watch)) >>> 0;
+        applyWatchedInputs(e.inputs, watch, t);
+      }
+      if (p.events.length > 0) {
         bump("pins");
         if (S.ts.armed) bump("ts");
-      },
-    );
+      }
+    });
+
+    void listen<WireStreamLoss>("tcapi://stream-loss", (loss) => {
+      const { text, events } = describeLoss(loss);
+      noteStreamLoss(text, events);
+    });
 
     void listen<{ loops: number }>("tcapi://pattern-done", (p) => {
       S.pattern.playState = "done";
@@ -450,8 +661,10 @@ function createStore() {
       bump("safety");
     });
 
-    // sync has no GUI yet (not in the mock); surfaced via tcapi://log.
+    // Events of function instances and lines the SDK does not know have no
+    // screen yet; the traffic log shows them.
     void listen<{ raw: string }>("tcapi://unknown-event", () => {});
+    void listen<unknown>("tcapi://function-event", () => {});
   }
 
   /// Apply a `! FAILSAFE` push: show the latch at once, then read the real
@@ -518,6 +731,12 @@ function createStore() {
     S.connectedUid = null;
     S.version = null;
     S.capabilities = null;
+    S.fnCount = 0;
+    S.mapResult = { changes: [], error: null };
+    S.streamLoss = { events: 0, notices: [] };
+    S.sync = { status: null, error: null };
+    S.functions = freshFunctions();
+    S.streamKind = null;
     S.pattern.playState = "idle";
     S.outputs = 0;
     S.inputs = 0;
@@ -563,7 +782,7 @@ function createStore() {
     S.mapApplied = true;
   }
 
-  /// R-M5: a successful `map set` / `map default` returns the device's
+  /// R-M5: a successful `map commit` / `map default` returns the device's
   /// pattern engine to idle (steps erased, so the next run re-uploads) and
   /// disarms timestamp capture.
   function mapReplacedOnDevice() {
@@ -665,7 +884,8 @@ function createStore() {
         await invoke<WireDeviceInfo>("connect", { port: dev.port });
         const version = await invoke<WireVersionInfo>("get_version");
         const caps = await invoke<WireCapabilities>("get_caps");
-        const map = await invoke<WirePinMap>("map_get");
+        const view = await invoke<WireMapView>("map_get");
+        const map = view.pins;
         S.version = {
           fw: `${version.major}.${version.minor}.${version.patch}`,
           proto: String(version.protocol_version),
@@ -674,13 +894,16 @@ function createStore() {
           pins: caps.dio,
           maxPattern: caps.pattern_max,
           tsDepth: caps.ring,
-          tickNs: caps.tick_ns,
-          tsResNs: caps.ts_res_ns,
+          tickHz: caps.tick_hz,
+          patternTickHz: caps.pattern_tick_hz,
+          syncPeriodMin: caps.sync_period_min,
+          syncPeriodMax: caps.sync_period_max,
           sync: (caps.features & 0x1) !== 0,
           reset: (caps.features & 0x2) !== 0,
           features: caps.features,
         };
         applyWireMap(map);
+        S.fnCount = view.fn_count;
         S.connStatus = "connected";
         S.connectedUid = dev.uid;
         S._t0 = performance.now();
@@ -744,6 +967,13 @@ function createStore() {
     },
 
     async setSubscribe(on: boolean) {
+      // While the timestamp engine is armed the stream is off (it owns the
+      // engine); the choice is kept and applied at disarm.
+      if (S.ts.armed) {
+        S.subscribed = on;
+        bump("conn");
+        return;
+      }
       try {
         await invoke("subscribe", { enable: on });
         S.subscribed = on;
@@ -793,8 +1023,11 @@ function createStore() {
     inputChannels: () => inputChannels(S.map),
     /// Wire mask of the input pins (what `ts arm` takes for "all inputs").
     inputMask: () => inputMask(S.map),
-    /// Pattern tick of the connected device (the 200 ns default before connect).
-    tickNs: () => S.capabilities?.tickNs ?? PATTERN_TICK_NS,
+    /// Frequency of the pattern step clock of the connected device (5 MHz
+    /// before connect).
+    patternTickHz: () => S.capabilities?.patternTickHz ?? PATTERN_TICK_HZ,
+    /// A hold of `ticks` pattern ticks in nanoseconds.
+    holdNs: (ticks: number) => ticksToNs(ticks, S.capabilities?.patternTickHz ?? PATTERN_TICK_HZ),
     /// One editor row: everything the working map says about channel `ch`.
     channelConfig: (ch: number): ChannelConfig => channelConfig(S.map, ch),
     setChannelRole(ch: number, role: ChannelRole) {
@@ -812,15 +1045,51 @@ function createStore() {
       editMap(withChannelFlag(S.map, ch, flag, on));
       bump("map");
     },
-    async applyMap() {
+    /// Apply the working map: `map stage`, `map check`, `map commit` in the
+    /// backend. `force` lets the commit change a running instance. A refusal
+    /// keeps its continuation lines (`pin=7 owner=fn.pwm0`) and leaves the map
+    /// unapplied.
+    async applyMap(force = false) {
       try {
-        await invoke("map_set", { map: S.map });
+        const changes = await invoke<WireMapChange[]>("map_set", { map: S.map, force });
         S.mapApplied = true;
+        S.mapResult = { changes: changes.map((c) => ({ ...c })), error: null };
         mapReplacedOnDevice();
         bump("map", "pins", "pattern", "ts");
+        await actions.refreshMapView();
         await actions.readState();
       } catch (e) {
-        logError("map set", e);
+        S.mapResult = { changes: [], error: errorMessage(e) };
+        bump("map");
+        logError("map apply", e);
+      }
+    },
+    /// Read `map get` again: the pins and the number of function instances.
+    async refreshMapView() {
+      try {
+        const view = await invoke<WireMapView>("map_get");
+        applyWireMap(view.pins);
+        S.fnCount = view.fn_count;
+        bump("map");
+      } catch (e) {
+        logError("map get", e);
+      }
+    },
+    /// Read a `map.toml` (schema v3, instances included) and apply it:
+    /// `map stage`, `map check`, `map commit`. A version 2 file is refused.
+    async applyMapFile(path: string, force: boolean) {
+      try {
+        const changes = await invoke<WireMapChange[]>("map_apply_file", { path, force });
+        S.mapResult = { changes: changes.map((c) => ({ ...c })), error: null };
+        mapReplacedOnDevice();
+        await actions.refreshMapView();
+        bump("map", "pins", "pattern", "ts");
+        await actions.readState();
+        await actions.refreshFunctions();
+      } catch (e) {
+        S.mapResult = { changes: [], error: errorMessage(e) };
+        bump("map");
+        logError("map file", e);
       }
     },
     async saveMap() {
@@ -833,8 +1102,9 @@ function createStore() {
     async defaultMap() {
       try {
         await invoke("map_default");
-        const map = await invoke<WirePinMap>("map_get");
-        applyWireMap(map);
+        const view = await invoke<WireMapView>("map_get");
+        applyWireMap(view.pins);
+        S.fnCount = view.fn_count;
         mapReplacedOnDevice();
         bump("map", "pins", "pattern", "ts");
         await actions.readState();
@@ -1010,9 +1280,17 @@ function createStore() {
     },
 
     // timestamp
+    /// `ts arm`. The event stream owns the timestamp engine (`subscribe on`
+    /// makes `ts arm` answer BUSY), so a running stream is stopped first and
+    /// goes back on at `ts disarm`; the live waveform pauses meanwhile.
     async armTs(mask: number, edge: "rising" | "falling" | "both") {
+      let pausedStream = false;
       try {
         checkDioMask("ts arm mask", mask >>> 0);
+        if (S.subscribed) {
+          await invoke("subscribe", { enable: false });
+          pausedStream = true;
+        }
         await invoke("ts_arm", { mask: mask >>> 0, mode: edge });
         S.ts.armed = true;
         S.ts.mask = mask >>> 0;
@@ -1022,6 +1300,7 @@ function createStore() {
         bump("ts");
       } catch (e) {
         logError("ts arm", e);
+        if (pausedStream) await actions.resumeStreamAfterTs();
       }
     },
     async disarmTs() {
@@ -1031,26 +1310,32 @@ function createStore() {
         bump("ts");
       } catch (e) {
         logError("ts disarm", e);
+        return;
+      }
+      await actions.resumeStreamAfterTs();
+    },
+    /// Turn the event stream on again when the user wants it and the
+    /// timestamp engine no longer holds it.
+    async resumeStreamAfterTs() {
+      if (!S.subscribed) return;
+      try {
+        await invoke("subscribe", { enable: true });
+      } catch (e) {
+        logError("subscribe", e);
       }
     },
-    async captureTs(reconcile: boolean) {
+    async captureTs() {
       try {
-        const result = await invoke<WireTsResult>(
-          reconcile ? "ts_get_reconciled" : "ts_get",
-          { maxEvents: 512 },
-        );
+        const result = await invoke<WireTsResult>("ts_get", { maxEvents: 512 });
         const rows: TsRowUi[] = result.events.map((e, i) => ({
           idx: i,
           inputs: e.inputs,
-          rawCount: e.raw_count,
-          rawPhase: e.raw_phase,
-          syncActive: e.sync_active,
+          ticks: e.ticks,
+          timeKind: e.time_kind,
           computedNs: e.timestamp_ns,
-          reconciled: e.reconciled,
         }));
         S.ts.result = {
           rows,
-          reconciled: result.reconciled,
           overflow: result.overflow,
           span: rows.length
             ? rows[rows.length - 1].computedNs - rows[0].computedNs
@@ -1061,6 +1346,142 @@ function createStore() {
       } catch (e) {
         logError("ts get", e);
       }
+    },
+
+    // sync
+    /// `sync status`: every item the device reports.
+    async refreshSync() {
+      if (S.connStatus !== "connected") return;
+      try {
+        const st = await invoke<WireSyncStatus>("sync_status");
+        S.sync.status = {
+          state: st.state,
+          generation: st.generation,
+          freqPpm: st.freq_ppm,
+          residualTick: st.residual_tick,
+          holdoverMs: st.holdover_ms,
+          periodTick: st.period_tick,
+          seenTick: st.seen_tick,
+          start: st.start.state,
+          startReason: st.start.state === "dropped" ? (st.start.reason ?? null) : null,
+        };
+      } catch (e) {
+        logError("sync status", e);
+      }
+      bump("sync");
+    },
+    /// Run one sync command, show its refusal as the device wrote it, and
+    /// read the status again either way.
+    async syncCommand(name: string, cmd: string, args?: Record<string, unknown>) {
+      S.sync.error = null;
+      try {
+        await invoke(cmd, args);
+      } catch (e) {
+        S.sync.error = errorMessage(e);
+        logError(name, e);
+      }
+      await actions.refreshSync();
+    },
+    syncArm: () => actions.syncCommand("sync arm", "sync_arm"),
+    syncMaster: (periodTick?: number) =>
+      actions.syncCommand("sync master", "sync_master", { periodTick: periodTick ?? null }),
+    syncStart: () => actions.syncCommand("sync start", "sync_start"),
+    syncStop: () => actions.syncCommand("sync stop", "sync_stop"),
+    syncDisarm: () => actions.syncCommand("sync disarm", "sync_disarm"),
+    syncSetPeriod: (periodTick: number) =>
+      actions.syncCommand("sync period", "sync_period", { periodTick }),
+
+    // function instances
+    /// `caps fn` and `map usage`.
+    async refreshFunctions() {
+      if (S.connStatus !== "connected") return;
+      try {
+        const kinds = await invoke<WireFnCaps[]>("caps_fn");
+        const usage = await invoke<WireKindUsage[]>("map_usage");
+        S.functions.kinds = kinds.map((k) => ({ ...k }));
+        S.functions.usage = usage.map((u) => ({
+          kind: u.kind,
+          left: u.left,
+          bufUsed: u.buf_used,
+          bufTotal: u.buf_total,
+        }));
+        S.functions.error = null;
+      } catch (e) {
+        S.functions.error = errorMessage(e);
+        logError("functions", e);
+      }
+      bump("map");
+    },
+    /// `pwm set` / `servo set` / `clk set` of one instance.
+    async fnSet(
+      kind: string,
+      id: string,
+      values: { freqHz?: number; dutyPct?: number; pulseUs?: number; angleDeg?: number },
+    ) {
+      S.functions.error = null;
+      try {
+        let answer: object;
+        if (kind === "pwm") {
+          answer = await invoke<object>("pwm_set", {
+            id,
+            freqHz: values.freqHz ?? null,
+            dutyPct: values.dutyPct ?? null,
+            pulseUs: values.pulseUs ?? null,
+          });
+        } else if (kind === "servo") {
+          answer = await invoke<object>("servo_set", {
+            id,
+            pulseUs: values.pulseUs ?? null,
+            angleDeg: values.angleDeg ?? null,
+          });
+        } else {
+          answer = await invoke<object>("clk_set", {
+            id,
+            freqHz: values.freqHz ?? null,
+            dutyPct: values.dutyPct ?? null,
+            mode: null,
+          });
+        }
+        S.functions.lastSet = `${id}: ` +
+          Object.entries(answer).map(([k, v]) => `${k}=${String(v)}`).join(" ");
+      } catch (e) {
+        S.functions.error = errorMessage(e);
+        logError(`${kind} set`, e);
+      }
+      bump("map");
+    },
+    async fnStart(kind: string, id: string) {
+      await actions.fnRun("start", "fn_start", kind, id);
+    },
+    async fnStop(kind: string, id: string) {
+      await actions.fnRun("stop", "fn_stop", kind, id);
+    },
+    async fnRun(verb: string, cmd: string, kind: string, id: string) {
+      S.functions.error = null;
+      try {
+        await invoke(cmd, { kind, ids: [id] });
+        await actions.fnState(kind, id);
+      } catch (e) {
+        S.functions.error = errorMessage(e);
+        logError(`${kind} ${verb}`, e);
+      }
+      bump("map");
+    },
+    async fnState(kind: string, id: string) {
+      try {
+        const st = await invoke<WireRunState>("fn_state", { kind, id });
+        S.functions.states[id] = { running: st.running, actual: st.actual };
+      } catch (e) {
+        S.functions.error = errorMessage(e);
+        logError(`${kind} state`, e);
+      }
+      bump("map");
+    },
+
+    /// Dismiss the stream-loss notices.
+    clearStreamLoss() {
+      S.streamLoss = { events: 0, notices: [] };
+      bump("pins");
     },
 
     // safety

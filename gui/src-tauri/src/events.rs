@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -102,10 +103,10 @@ const FORWARDER_POLL: Duration = Duration::from_millis(100);
 /// Forward push events to the webview until the connection (and with it the
 /// sending side of the channel) is dropped or the returned flag is set.
 /// Ending the forwarder drops `rx`, which tells the SDK this subscriber is
-/// gone.
-pub fn spawn_forwarder(app: AppHandle, rx: EventReceiver) -> Arc<AtomicBool> {
+/// gone; join the returned handle to know that has happened.
+pub fn spawn_forwarder(app: AppHandle, rx: EventReceiver) -> (Arc<AtomicBool>, JoinHandle<()>) {
     let stop = Arc::new(AtomicBool::new(false));
-    std::thread::spawn({
+    let thread = std::thread::spawn({
         let stop = Arc::clone(&stop);
         move || {
             while !stop.load(Ordering::Relaxed) {
@@ -120,7 +121,7 @@ pub fn spawn_forwarder(app: AppHandle, rx: EventReceiver) -> Arc<AtomicBool> {
             }
         }
     });
-    stop
+    (stop, thread)
 }
 
 /// How often the heartbeat monitor checks its stop flag and the heartbeat.
