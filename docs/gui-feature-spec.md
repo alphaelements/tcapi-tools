@@ -76,10 +76,17 @@ The application is configured in `gui/src-tauri/tauri.conf.json`:
   stands in for a master elsewhere on the bus; the model is one device, not
   a bus). Cases that need what the model deliberately lacks are excluded
   with a stated reason: the engines of function instances (pwm, servo, clk
-  arithmetic, shift, spi, i2c, uart, bus, seq, burst: the model carries
-  pwm/servo/clk instances in a map with ideal answers only), the firmware's
-  allocator, clock offsets and pulse widths of the servo, the PIO-latched
-  `sync start_at`, loss injection, flash faults and binary framing. Floors
+  arithmetic, spi, i2c, uart, bus, seq, burst: the model carries
+  pwm/servo/clk instances in a map with ideal answers only, and lists the
+  bus kinds in `map fn` without driving them), the firmware's allocator,
+  clock offsets and pulse widths of the servo, the PIO-latched
+  `sync start_at`, loss injection, flash faults and binary framing. The
+  shift registers (`shift cfg/get/set/update/start/stop/read`, `! SHIFT_CHANGE`,
+  `pfn-shift.txt` with its `~ shift_part` / `~ expect_shift` directives) are
+  modelled in `mock-shift.ts`, with the firmware's plan arithmetic ported;
+  only the cases that keep samples while `subscribe on` runs (the shift
+  blocks of the event stream) are excluded, and the mock says so
+  (`UnsupportedCommand`) when asked for one. Floors
   on the replayed count keep the filter from silently dropping the corpus.
   The mock must therefore be updated whenever the golden transcripts are
   revised.
@@ -214,7 +221,7 @@ The features needed for the first usable release.
 | Time kinds | TimestampViewer | Show the time in ticks and which time base (local, global, holdover) each event is on |
 | Multi-device view | DevicePanel | Manage multiple connected devices |
 | Sync controls | SyncPanel | Master/slave setup, sync start/stop, every item of `sync status` |
-| Pin functions | FunctionsPanel | `caps fn` / `map usage`, applying a map file with function instances, set/start/stop/state of pwm, servo and clk instances |
+| Pin functions | FunctionsPanel | `map fn` as a table (ID, KIND, SIGNALS, RUNNING, the columns of `tcapi map fn`) with Reload and a row that selects the instance in the controls below, `caps fn` / `map usage`, applying a map file with function instances, set/start/stop/state of pwm, servo, clk and shift register instances. Adding or editing instances and driving spi, i2c and uart are not in this version |
 | Waveform zoom/pan | WaveformViewer | Time axis zoom, scroll, cursor readout |
 | Waveform measurement | WaveformViewer | Delta-T cursors, frequency measurement |
 | Pattern visual editor | PatternEditor | Drag-to-edit waveform pattern builder |
@@ -759,6 +766,12 @@ fn map_apply_file(path: String, force: bool) -> Result<Vec<MapChange>, String>
 #[tauri::command]
 fn map_usage() -> Result<Vec<KindUsage>, String>
 
+/// `map fn`: the function instances of the map the device runs (id, kind, the
+/// pin of each signal, running), in the order of the map. A kind the SDK has no
+/// name for is serialized as `{ "unknown": "<name>" }`.
+#[tauri::command]
+fn map_fn() -> Result<Vec<FnInstance>, String>
+
 #[tauri::command]
 fn caps_fn() -> Result<Vec<FnCaps>, String>
 
@@ -883,13 +896,28 @@ fn servo_set(id: String, pulse_us: Option<f64>, angle_deg: Option<f64>) -> Resul
 fn clk_set(id: String, freq_hz: Option<f64>, duty_pct: Option<f64>, mode: Option<ClkMode>) -> Result<ClkSetResult, String>
 
 /// `kind` is pwm, servo, clk or clk_count; the instances start / stop
-/// together.
+/// together. For `shift` (or shift_in, shift_in_per, shift_out) there is no
+/// group start: the instances start one after the other and the first
+/// refusal ends the run.
 #[tauri::command]
 fn fn_start(kind: String, ids: Vec<String>) -> Result<(), String>
 #[tauri::command]
 fn fn_stop(kind: String, ids: Vec<String>) -> Result<(), String>
+/// Not for a shift register (it has no single value): `shift_state`.
 #[tauri::command]
 fn fn_state(kind: String, id: String) -> Result<RunState, String>
+
+/// `shift set <id> [bits=<n>] value=0x<hex>`: shift a value out of an output
+/// register and latch it (the output is enabled: it runs). `value` is `0x` and
+/// hex digits.
+#[tauri::command]
+fn shift_set(id: String, bits: Option<u16>, value: String) -> Result<(), String>
+
+/// Whether the shift register runs, and the value it holds (an output's
+/// shadow) or shows (an input, `shift get`). A running periodic capture owns
+/// the machine: `bits` and `value` are null then.
+#[tauri::command]
+fn shift_state(id: String) -> Result<ShiftStateView, String>
 ```
 
 A refusal that carries continuation lines (`ERR BAD_MAP count=N`,

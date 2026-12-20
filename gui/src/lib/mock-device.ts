@@ -196,6 +196,12 @@ export interface MockHandle {
   /// Make the next `map_apply_file` fail with this message (a `version = 2`
   /// file, a syntax error: the SDK's `file:line: message` shape), once.
   mapFileError: string | null;
+  /// The items of the map file the next `map_apply_file` applies instead of the canned sample
+  /// (`version=3`, `[pins]`, `[fn.<id>]`, ... one per entry), once.
+  mapFileDraft: readonly string[] | null;
+  /// What the parallel inputs of the shift register instance `id` hold, as `0x<hex>`: the mock
+  /// has no part on its wires.
+  driveShiftInput: (id: string, value: string) => void;
   /// Stop virtual time following the wall clock (`true`) so a test moves it
   /// itself with `advanceMs`; `false` lets it follow the wall clock again from
   /// where it stands. The servo and the stream timers run on virtual time, so
@@ -353,6 +359,14 @@ export function installMockDevice(): void {
       core.armMapFault(fault);
     },
     mapFileError: null,
+    mapFileDraft: null,
+    driveShiftInput: (id: string, value: string) => {
+      requireConnected();
+      tick();
+      core.driveShiftInput(id, value);
+      flushEvents();
+      syncHandle();
+    },
     freezeClock: (frozen: boolean) => {
       requireConnected();
       if (frozen) tick();
@@ -575,9 +589,11 @@ export function installMockDevice(): void {
       .join("");
   }
 
-  /// The command word of an instance kind (`clk_count` is driven by `clk`).
+  /// The command word of an instance kind (`clk_count` is driven by `clk`, the
+  /// shift register kinds by `shift`).
   function instanceVerb(kind: unknown): string {
-    return kind === "clk_count" ? "clk" : String(kind);
+    if (kind === "clk_count") return "clk";
+    return String(kind).startsWith("shift") ? "shift" : String(kind);
   }
 
   /// Apply a pin map the way the SDK does: `map stage` (the count line, the
@@ -736,7 +752,9 @@ export function installMockDevice(): void {
           handle.mapFileError = null;
           throw error;
         }
-        return applyDraft(stageLines(SAMPLE_FILE_DRAFT), Boolean(args.force));
+        const draft = handle.mapFileDraft ?? SAMPLE_FILE_DRAFT;
+        handle.mapFileDraft = null;
+        return applyDraft(stageLines(draft), Boolean(args.force));
       }
       case "map_usage": {
         const lines = run("map usage");
@@ -747,6 +765,16 @@ export function installMockDevice(): void {
           buf_total: num(f, "buf_total"),
         }));
       }
+      case "map_fn":
+        // `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`: what is neither the id, the kind nor the state is a signal.
+        return rows(run("map fn")).map((f) => ({
+          id: f.fn,
+          kind: f.kind,
+          signals: Object.entries(f)
+            .filter(([key]) => !["fn", "kind", "running"].includes(key))
+            .map(([signal, pin]) => ({ signal, pin: Number(pin.replace(/^GP/i, "")) })),
+          running: f.running === "1",
+        }));
       case "caps_fn":
         return capsFn();
 
@@ -779,12 +807,40 @@ export function installMockDevice(): void {
         };
       }
       case "fn_start":
-      case "fn_stop":
-        run(`${instanceVerb(args.kind)} ${cmd === "fn_start" ? "start" : "stop"} ${(args.ids as string[]).join(",")}`);
+      case "fn_stop": {
+        const verb = cmd === "fn_start" ? "start" : "stop";
+        const ids = args.ids as string[];
+        // A shift register has no group start: one command per instance, like the backend.
+        const lines =
+          instanceVerb(args.kind) === "shift"
+            ? ids.map((id) => `shift ${verb} ${id}`)
+            : [`${instanceVerb(args.kind)} ${verb} ${ids.join(",")}`];
+        for (const line of lines) run(line);
         return null;
+      }
       case "fn_state": {
+        if (instanceVerb(args.kind) === "shift") {
+          throw "a shift register has no single value to read: use shift_state";
+        }
         const f = runFields(`${instanceVerb(args.kind)} state ${args.id}`);
         return { running: f.running === "1", actual: Number(f.actual) };
+      }
+      case "shift_set":
+        run(`shift set ${args.id}${keyArgs({ bits: args.bits })} value=${args.value}`);
+        return null;
+      case "shift_state": {
+        // `map fn` for whether it runs, then `shift get` unless a periodic capture owns the machine.
+        const row = rows(run("map fn")).find((f) => f.fn === args.id);
+        if (row === undefined) throw `no function instance ${args.id} in the map`;
+        const running = row.running === "1";
+        if (row.kind === "shift_in_per" && running) {
+          return { running, bits: null, value: null, shadow: false };
+        }
+        if (!["shift_in", "shift_in_per", "shift_out"].includes(row.kind)) {
+          throw `${args.id} is a ${row.kind} instance, not a shift register`;
+        }
+        const f = runFields(`shift get ${args.id}`);
+        return { running, bits: num(f, "bits"), value: f.value, shadow: f.source === "shadow" };
       }
 
       // --- pattern ---

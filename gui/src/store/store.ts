@@ -39,6 +39,14 @@ import {
 import { DIO_CHANNELS, checkDioMask, chBit, chMask } from "../lib/pins";
 import { safetyFeatures } from "../lib/features";
 import {
+  normalizeHex,
+  shiftStateText,
+  toInstanceUi,
+  type FnInstanceUi,
+  type WireFnInstance,
+  type WireShiftState,
+} from "../lib/functions";
+import {
   isFailsafeError,
   parseExclusiveError,
   type ExclusiveViolation,
@@ -240,8 +248,11 @@ export interface KindUsageUi {
 export interface FunctionsUiState {
   kinds: FnKindUi[];
   usage: KindUsageUi[];
-  /// Last `<kind> state` read, by instance id.
-  states: Record<string, { running: boolean; actual: number }>;
+  /// The instances of the map (`map fn`), in the order of the map.
+  instances: FnInstanceUi[];
+  /// Last `<kind> state` read, by instance id. A shift register has no single
+  /// value: its state line says what it holds (`text`).
+  states: Record<string, { running: boolean; actual: number | null; text?: string }>;
   /// What the last `set` answered (requested, actual, ...), as `key=value`.
   lastSet: string | null;
   error: string | null;
@@ -305,7 +316,7 @@ function freshSafety(): SafetyUiState {
 }
 
 function freshFunctions(): FunctionsUiState {
-  return { kinds: [], usage: [], states: {}, lastSet: null, error: null };
+  return { kinds: [], usage: [], instances: [], states: {}, lastSet: null, error: null };
 }
 
 interface StoreState {
@@ -1392,9 +1403,23 @@ function createStore() {
       actions.syncCommand("sync period", "sync_period", { periodTick }),
 
     // function instances
-    /// `caps fn` and `map usage`.
+    /// `map fn`: the instances of the map the device runs.
+    async refreshInstances() {
+      if (S.connStatus !== "connected") return;
+      try {
+        const rows = await invoke<WireFnInstance[]>("map_fn");
+        S.functions.instances = rows.map(toInstanceUi);
+        S.functions.error = null;
+      } catch (e) {
+        S.functions.error = errorMessage(e);
+        logError("map fn", e);
+      }
+      bump("map");
+    },
+    /// `map fn`, `caps fn` and `map usage`.
     async refreshFunctions() {
       if (S.connStatus !== "connected") return;
+      await actions.refreshInstances();
       try {
         const kinds = await invoke<WireFnCaps[]>("caps_fn");
         const usage = await invoke<WireKindUsage[]>("map_usage");
@@ -1412,16 +1437,31 @@ function createStore() {
       }
       bump("map");
     },
-    /// `pwm set` / `servo set` / `clk set` of one instance.
+    /// `pwm set` / `servo set` / `clk set` / `shift set` of one instance.
     async fnSet(
       kind: string,
       id: string,
-      values: { freqHz?: number; dutyPct?: number; pulseUs?: number; angleDeg?: number },
+      values: {
+        freqHz?: number;
+        dutyPct?: number;
+        pulseUs?: number;
+        angleDeg?: number;
+        /// Shift register: the width (the configured one when left out) and the value, `0x` and hex digits.
+        shiftBits?: number;
+        shiftValue?: string;
+      },
     ) {
       S.functions.error = null;
       try {
         let answer: object;
-        if (kind === "pwm") {
+        if (kind === "shift") {
+          const value = normalizeHex(values.shiftValue ?? "");
+          if (value === null) throw new Error("shift set needs a value: 0x and hex digits");
+          await invoke("shift_set", { id, bits: values.shiftBits ?? null, value });
+          // `shift set` enables the outputs: the instance runs now.
+          answer = { value, ...(values.shiftBits === undefined ? {} : { bits: values.shiftBits }) };
+          await actions.refreshInstances();
+        } else if (kind === "pwm") {
           answer = await invoke<object>("pwm_set", {
             id,
             freqHz: values.freqHz ?? null,
@@ -1461,6 +1501,7 @@ function createStore() {
       try {
         await invoke(cmd, { kind, ids: [id] });
         await actions.fnState(kind, id);
+        await actions.refreshInstances();
       } catch (e) {
         S.functions.error = errorMessage(e);
         logError(`${kind} ${verb}`, e);
@@ -1469,8 +1510,13 @@ function createStore() {
     },
     async fnState(kind: string, id: string) {
       try {
-        const st = await invoke<WireRunState>("fn_state", { kind, id });
-        S.functions.states[id] = { running: st.running, actual: st.actual };
+        if (kind === "shift") {
+          const st = await invoke<WireShiftState>("shift_state", { id });
+          S.functions.states[id] = { running: st.running, actual: null, text: shiftStateText(id, st) };
+        } else {
+          const st = await invoke<WireRunState>("fn_state", { kind, id });
+          S.functions.states[id] = { running: st.running, actual: st.actual };
+        }
       } catch (e) {
         S.functions.error = errorMessage(e);
         logError(`${kind} state`, e);

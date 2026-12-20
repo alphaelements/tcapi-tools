@@ -1,5 +1,7 @@
 mod commands;
 mod events;
+#[cfg(all(test, unix))]
+mod fake_device;
 mod state;
 
 use std::sync::{Arc, Mutex};
@@ -29,6 +31,7 @@ pub fn run() {
             commands::map_replace,
             commands::map_apply_file,
             commands::map_usage,
+            commands::map_fn,
             commands::caps_fn,
             commands::pwm_set,
             commands::servo_set,
@@ -36,6 +39,8 @@ pub fn run() {
             commands::fn_start,
             commands::fn_stop,
             commands::fn_state,
+            commands::shift_set,
+            commands::shift_state,
             commands::map_save,
             commands::map_default,
             commands::map_load_toml,

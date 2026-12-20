@@ -428,6 +428,130 @@ describe("function instances", () => {
     expect(calls.find((c) => c.cmd === "fn_stop")?.args).toEqual({ kind: "pwm", ids: ["pwm0"] });
   });
 
+  it("lists the instances of the map as the table rows, kinds with controls and without", async () => {
+    healthy({
+      map_fn: () => [
+        { id: "pwm0", kind: "pwm", signals: [{ signal: "out", pin: 7 }], running: false },
+        {
+          id: "uart0", kind: "uart", running: false,
+          signals: [{ signal: "tx", pin: 9 }, { signal: "rx", pin: 10 }],
+        },
+        { id: "keyp", kind: "shift_in_per", signals: [{ signal: "clk", pin: 14 }], running: true },
+        { id: "f0", kind: { unknown: "x_future" }, signals: [], running: false },
+      ],
+      caps_fn: () => [],
+      map_usage: () => [],
+    });
+    const store = await connect();
+    await store.refreshFunctions();
+    expect(store.get().functions.instances).toEqual([
+      { id: "pwm0", kind: "pwm", signals: "out=GP7", running: false, control: "pwm" },
+      { id: "uart0", kind: "uart", signals: "tx=GP9 rx=GP10", running: false, control: null },
+      { id: "keyp", kind: "shift_in_per", signals: "clk=GP14", running: true, control: "shift" },
+      { id: "f0", kind: "x_future", signals: "", running: false, control: null },
+    ]);
+    expect(store.get().functions.error).toBeNull();
+  });
+
+  it("reloads the list on its own, without caps fn or map usage", async () => {
+    healthy({ map_fn: () => [] });
+    const store = await connect();
+    calls.length = 0;
+    await store.refreshInstances();
+    expect(calls.map((c) => c.cmd)).toEqual(["map_fn"]);
+  });
+
+  it("still lists the instances when caps fn or map usage fails", async () => {
+    healthy({
+      map_fn: () => [{ id: "pwm0", kind: "pwm", signals: [], running: false }],
+      caps_fn: () => {
+        throw "device error: BUSY (device is busy)";
+      },
+    });
+    const store = await connect();
+    await store.refreshFunctions();
+    expect(store.get().functions.instances.map((f) => f.id)).toEqual(["pwm0"]);
+    expect(store.get().functions.error).toContain("BUSY");
+  });
+
+  it("shows a refused map fn as the function error and keeps the old list out of date rather than empty", async () => {
+    healthy({
+      map_fn: () => [{ id: "pwm0", kind: "pwm", signals: [], running: false }],
+      caps_fn: () => [],
+      map_usage: () => [],
+    });
+    const store = await connect();
+    await store.refreshFunctions();
+    commands.map_fn = () => {
+      throw "device error: BUSY (device is busy)";
+    };
+    await store.refreshInstances();
+    expect(store.get().functions.error).toContain("BUSY");
+    expect(store.get().functions.instances.map((f) => f.id)).toEqual(["pwm0"]);
+  });
+
+  it("refreshes the list after a start, so the RUNNING column follows", async () => {
+    let running = false;
+    healthy({
+      fn_start: () => {
+        running = true;
+        return null;
+      },
+      fn_state: () => ({ running, actual: 25 }),
+      map_fn: () => [{ id: "pwm0", kind: "pwm", signals: [], running }],
+    });
+    const store = await connect();
+    await store.fnStart("pwm", "pwm0");
+    expect(store.get().functions.instances[0].running).toBe(true);
+  });
+
+  it("sets a shift output with a normalized value and reads its state as a line of text", async () => {
+    healthy({
+      shift_set: () => null,
+      shift_state: () => ({ running: true, bits: 16, value: "0xABCD", shadow: true }),
+      map_fn: () => [{ id: "leds0", kind: "shift_out", signals: [], running: true }],
+    });
+    const store = await connect();
+    await store.fnSet("shift", "leds0", { shiftBits: 16, shiftValue: "abcd" });
+    expect(calls.find((c) => c.cmd === "shift_set")?.args).toEqual({
+      id: "leds0", bits: 16, value: "0xabcd",
+    });
+    expect(store.get().functions.lastSet).toBe("leds0: value=0xabcd bits=16");
+    expect(store.get().functions.instances[0].running).toBe(true);
+    await store.fnState("shift", "leds0");
+    expect(calls.find((c) => c.cmd === "shift_state")?.args).toEqual({ id: "leds0" });
+    expect(store.get().functions.states["leds0"]).toEqual({
+      running: true,
+      actual: null,
+      text: "leds0: running · 0xABCD (16 bit, shadow)",
+    });
+  });
+
+  it("refuses a shift set without a value, or with one that is not hex, before it reaches the device", async () => {
+    healthy({ shift_set: () => null });
+    const store = await connect();
+    for (const bad of ["", "0xZZ"]) {
+      await store.fnSet("shift", "leds0", { shiftValue: bad });
+      expect(store.get().functions.error, bad).toContain("shift set needs a value");
+    }
+    expect(calls.some((c) => c.cmd === "shift_set")).toBe(false);
+  });
+
+  it("starts and stops a shift register through the same backend commands as the other kinds", async () => {
+    healthy({
+      fn_start: () => null,
+      fn_stop: () => null,
+      shift_state: () => ({ running: false, bits: 8, value: "0xA5", shadow: false }),
+      map_fn: () => [],
+    });
+    const store = await connect();
+    await store.fnStart("shift", "keys0");
+    expect(calls.find((c) => c.cmd === "fn_start")?.args).toEqual({ kind: "shift", ids: ["keys0"] });
+    await store.fnStop("shift", "keys0");
+    expect(calls.find((c) => c.cmd === "fn_stop")?.args).toEqual({ kind: "shift", ids: ["keys0"] });
+    expect(store.get().functions.states["keys0"].text).toBe("keys0: stopped · 0xA5 (8 bit)");
+  });
+
   it("shows an ERR with its code, its data and its continuation lines", async () => {
     healthy({
       fn_start: () => {

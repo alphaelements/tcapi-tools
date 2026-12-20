@@ -93,6 +93,28 @@ export async function injectMapFault(
   );
 }
 
+/**
+ * The map file the next Apply map.toml reads instead of the canned sample: one
+ * item per entry (`version=3`, `[fn.<id>]`, `kind=...`, `""` between sections).
+ */
+export async function setMapFileDraft(page: Page, draft: string[]): Promise<void> {
+  await page.evaluate(
+    (d) =>
+      ((window as unknown as { __TCAPI_MOCK__: { mapFileDraft: string[] } }).__TCAPI_MOCK__.mapFileDraft = d),
+    draft,
+  );
+}
+
+/** What the parallel inputs of a shift register instance hold (`0x<hex>`). */
+export async function driveShiftInput(page: Page, id: string, value: string): Promise<void> {
+  await page.evaluate(
+    ([i, v]) =>
+      (window as unknown as { __TCAPI_MOCK__: { driveShiftInput: (i: string, v: string) => void } })
+        .__TCAPI_MOCK__.driveShiftInput(i, v),
+    [id, value],
+  );
+}
+
 /** GPIO Monitor cell for one pin; its title carries the full pin state. */
 export function pinCell(page: Page, gp: number) {
   return page.locator(`[title^="GP${gp} (ch${gpToCh(gp)}) ·"]`).first();
