@@ -18,6 +18,14 @@
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
   </PropertyGroup>
 
+  <!-- aot-check.sh moves obj/ and bin/ out of this directory (Directory.Build.props), which
+       takes them out of the default exclusions: a bin/ or obj/ left here by a plain
+       `dotnet build` would be globbed in as sources and fail with CS0579 (duplicate
+       assembly attributes). They are never sources. -->
+  <ItemGroup>
+    <Compile Remove="bin/**;obj/**" />
+  </ItemGroup>
+
   <!-- The ILCompiler pack bundled with SDK 8.0.1xx (8.0.32) is flagged by NuGet
        audit (NU1903, GHSA-p3jp-9v83-76w9, fixed in 8.0.33). Take the patched
        pack instead of silencing the audit; drop this line once the installed

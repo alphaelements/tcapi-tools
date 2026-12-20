@@ -2,12 +2,18 @@
 # Run the SDKs against the firmware simulator `tcapi-dio-sim` (HOST-017).
 #
 # Usage: scripts/sim-e2e.sh [rust|python|typescript|csharp ...]   (default: all four)
+#        scripts/sim-e2e.sh --where    (print the simulator binary or source directory to be used)
 #
-# The simulator comes from TCAPI_DIO_SIM (path to the binary) or is built from a
-# sibling tcapi-dio checkout (`cd ../tcapi-dio/sim && cargo build --target <host triple>`;
-# `--target` is required). Without either this script FAILS and says how to build
-# it; only TCAPI_SKIP_SIM=1 skips, loudly, with a non-zero count of what was skipped
-# printed at the end.
+# The simulator comes from, in this order:
+#   1. TCAPI_DIO_SIM        path to a built simulator binary;
+#   2. TCAPI_DIO_DIR        a tcapi-dio checkout (its sim/ is built);
+#   3. the `tcapi-dio` module of the parent repository this checkout belongs to (found through
+#      the git directory, so a linked worktree of the tcapi-tools module works too);
+#   4. a `tcapi-dio` checkout next to this repository.
+# A source directory is built into target/ (the checkout itself is never written to):
+# `cargo build --locked --target <host triple>`; `--target` is required (the default is
+# the darwin target). Without any of them this script FAILS and says how to build it; only
+# TCAPI_SKIP_SIM=1 skips, loudly.
 #
 # One simulator per language (the device keeps its map between commands): the
 # script starts it, reads the pty path from its first line of output, hands the
@@ -24,6 +30,11 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root="$PWD"
 
+where=0
+if [ "${1:-}" = "--where" ]; then
+  where=1
+  shift
+fi
 langs=("$@")
 [ "${#langs[@]}" -gt 0 ] || langs=(rust python typescript csharp)
 
@@ -39,26 +50,65 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Exit status of sim_binary for "skipped on request" (a failure is any other non-zero status).
+skip_status=3
+
+# The tcapi-dio checkout to build the simulator from: TCAPI_DIO_DIR, the `tcapi-dio` module of
+# the parent repository (the git directory of a submodule checkout, or of a linked worktree of
+# one, is <parent>/.git/modules/<name>), or a checkout next to this repository. Prints the
+# directory of its sim crate; returns 1 when there is none.
+find_sim_dir() {
+  local candidates=() common parent
+  if [ -n "${TCAPI_DIO_DIR:-}" ]; then
+    candidates+=("$TCAPI_DIO_DIR")
+  else
+    common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    case "$common" in
+      */.git/modules/*)
+        parent="${common%%/.git/modules/*}"
+        candidates+=("$parent/tcapi-dio")
+        ;;
+    esac
+    candidates+=("$root/../tcapi-dio")
+  fi
+  local dir
+  for dir in "${candidates[@]}"; do
+    if [ -f "$dir/sim/Cargo.toml" ]; then
+      (cd "$dir/sim" && pwd)
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The simulator binary, or (with --where) what it comes from.
 sim_binary() {
   if [ -n "${TCAPI_DIO_SIM:-}" ]; then
     [ -f "$TCAPI_DIO_SIM" ] || { echo "TCAPI_DIO_SIM $TCAPI_DIO_SIM is not a file" >&2; exit 1; }
     echo "$TCAPI_DIO_SIM"
     return
   fi
-  local sim_dir="$root/../tcapi-dio/sim"
-  if [ ! -f "$sim_dir/Cargo.toml" ]; then
+  local sim_dir
+  if ! sim_dir="$(find_sim_dir)"; then
     if [ "${TCAPI_SKIP_SIM:-}" = "1" ]; then
       echo "SKIPPED: TCAPI_SKIP_SIM=1, no tcapi-dio-sim" >&2
-      return 1
+      return "$skip_status"
     fi
-    echo "no tcapi-dio-sim: set TCAPI_DIO_SIM=<binary>, or check out tcapi-dio next to this" >&2
-    echo "repository and build it with 'cd ../tcapi-dio/sim && cargo build --target <host triple>'" >&2
-    echo "(or set TCAPI_SKIP_SIM=1 to skip these checks)" >&2
+    echo "no tcapi-dio-sim found: set TCAPI_DIO_SIM=<binary>, or TCAPI_DIO_DIR=<tcapi-dio checkout>," >&2
+    echo "or build it in the tcapi-dio checkout (the tcapi-dio module of the parent repository," >&2
+    echo "or one next to this repository):" >&2
+    echo "  cd <tcapi-dio>/sim && cargo build --target x86_64-unknown-linux-gnu" >&2
+    echo "(--target is required: the default target is the darwin one). Or set TCAPI_SKIP_SIM=1" >&2
+    echo "to skip these checks." >&2
     exit 1
+  fi
+  if [ "$where" = "1" ]; then
+    echo "$sim_dir"
+    return
   fi
   local host
   host="$(rustc -vV | sed -n 's/^host: //p')"
-  cargo build --quiet --manifest-path "$sim_dir/Cargo.toml" --target "$host" \
+  cargo build --quiet --locked --manifest-path "$sim_dir/Cargo.toml" --target "$host" \
     --target-dir "$work/tcapi-dio-sim" >&2
   echo "$work/tcapi-dio-sim/$host/debug/tcapi-dio-sim"
 }
@@ -86,7 +136,15 @@ start_sim() {
   rm -f "$out"
 }
 
-sim="$(sim_binary)" || exit 0
+# A failure ends the script with its status; only the loud, asked-for skip ends it with 0.
+sim_status=0
+sim="$(sim_binary)" || sim_status=$?
+if [ "$sim_status" = "$skip_status" ]; then exit 0; fi
+if [ "$sim_status" != "0" ]; then exit "$sim_status"; fi
+if [ "$where" = "1" ]; then
+  echo "$sim"
+  exit 0
+fi
 build_shim
 status=0
 for lang in "${langs[@]}"; do
