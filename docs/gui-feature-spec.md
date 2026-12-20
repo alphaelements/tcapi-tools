@@ -683,13 +683,15 @@ the full application.
 
 | File | Description |
 |---|---|
-| `docs/mockups/full-layout.svg` | Complete application layout |
 | `docs/mockups/device-panel.svg` | Device panel in various states |
 | `docs/mockups/gpio-monitor.svg` | GPIO monitor with pin states |
 | `docs/mockups/waveform-viewer.svg` | Waveform viewer with cursors |
 | `docs/mockups/pattern-editor.svg` | Pattern editor with step table |
-| `docs/mockups/pin-map-editor.svg` | Pin map editor with drag boundary |
-| `docs/mockups/timestamp-viewer.svg` | Timestamp table with reconcile |
+| `docs/mockups/timestamp-viewer.svg` | Timestamp table: `t=` ticks and `k=` time base per event |
+
+There is no mockup of the complete application layout or of the pin map editor; the running GUI
+(`gui/src/App.tsx`, the Pin Map tab in `gui/src/components/panels-output-map.tsx`) is the reference
+for those.
 
 ## 9. Tauri Command Reference
 

@@ -7,6 +7,10 @@ USB device, and a real device is only used when the user says so. Every item
 is a check box; the pass is done when all are ticked, and a failed item gets
 the command log lines that show it.
 
+**Status: not run.** The real-device pass is managed by the handoff tasks `p4-hw-mac-gui`,
+`p4-hw-mac-vscode`, `p4-hw-raspi-host` and `p4-hw-reverify-dio`; the longer checklist with
+screen names and expected values is [hw-verify-mac-p4.md](hw-verify-mac-p4.md).
+
 Set-up: one Tcapi-DIO with the firmware of `protocol/golden` (`version` says
 `proto=2`), a second one for the sync items, jumper wires between outputs and
 inputs for the timestamp items. Start with `npm run tauri dev` (macOS), not
@@ -113,3 +117,10 @@ the browser mock.
       tick), Safety tab, Pin Map editing and Save to Flash work as before.
 - [ ] Disconnect and reconnect leave no stale state (sync status, functions,
       loss banner are cleared).
+
+## Old-wire words in docs
+
+A grep of `docs/` for the words of the old wire (`ts_res_ns`, `tick_ns`, `raw_count`, `raw_phase`,
+`sync_active`, `reconciled`, `reconcile`) must find nothing except the negative checks of this file and
+of [hw-verify-mac-p4.md](hw-verify-mac-p4.md), where the sentence says the word must **not** appear
+(for example "no line with `ts_res_ns`", "no `raw_phase`"). Those lines are intended; do not remove them.
