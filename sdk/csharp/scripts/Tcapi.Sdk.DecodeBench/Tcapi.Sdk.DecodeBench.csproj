@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Decode throughput of the `! TS` event block decoder (HOST-004 AC4). Not
+       part of Tcapi.Sdk.sln and not a shipped artifact; build it in Release
+       into a directory outside the source tree (bin/ and obj/ here would be
+       shared with the Mac host):
+         dotnet build -c Release -p:UseArtifactsOutput=true -p:ArtifactsPath=<dir> <this project>
+         <dir>/bin/Tcapi.Sdk.DecodeBench/release/Tcapi.Sdk.DecodeBench [xfer-events.txt] -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Tcapi.Sdk\Tcapi.Sdk.csproj" />
+  </ItemGroup>
+
+</Project>
