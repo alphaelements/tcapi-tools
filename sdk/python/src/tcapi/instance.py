@@ -1002,9 +1002,17 @@ def shift_start_command(fn_id: str, start: ShiftStart) -> str:
 
 def shift_set_command(fn_id: str, bits: int | None, value: bytes) -> str:
     cmd = f"shift set {check_fn_id(fn_id)}"
+    digits = hex_word("shift set value", value)[2:]
     if bits is not None:
         cmd += f" bits={check_uint('bits', bits, U16)}"
-    return f"{cmd} value={hex_word('shift set value', value)}"
+        # The device takes at most ceil(bits / 4) digits, and the bytes of a width that is
+        # not a multiple of 8 carry leading zero digits: drop them. A digit that is not zero
+        # stays, so a value wider than ``bits`` is refused by the device, not cut here.
+        want = max(-(-bits // 4), 1)
+        extra = max(len(digits) - want, 0)
+        zeros = len(digits[:extra]) - len(digits[:extra].lstrip("0"))
+        digits = digits[zeros:]
+    return f"{cmd} value=0x{digits}"
 
 
 @dataclass(frozen=True)

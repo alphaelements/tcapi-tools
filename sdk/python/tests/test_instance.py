@@ -5,6 +5,9 @@ Mirrors the unit tests of ``sdk/rust/src/instance.rs`` and ``error.rs``."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from tcapi.connection import Connection
@@ -71,6 +74,12 @@ SPI = (
     "kind=spi ver=1 signals=sck,mosi,miso,cs0 pins=0x0f safety=stop_low "
     "time=none freq_hz_min=1000 cs_max=3"
 )
+
+_SHIFT_SET_CASES = json.loads(
+    (Path(__file__).resolve().parents[2] / "conformance" / "shift-set.json").read_text(
+        encoding="utf-8"
+    )
+)["cases"]
 
 
 class TestFunctionIds:
@@ -413,10 +422,20 @@ class TestShiftRegisters:
             ActiveLevel.ACTIVE_HIGH,
         )
 
+    @pytest.mark.parametrize(
+        "case", _SHIFT_SET_CASES, ids=[c["name"] for c in _SHIFT_SET_CASES]
+    )
+    def test_shift_set_matches_the_cross_language_table(self, case):
+        # The table every SDK is tested against: sdk/conformance/shift-set.json.
+        assert (
+            shift_set_command("sh0", case["bits"], bytes.fromhex(case["value"]))
+            == case["command"]
+        )
+
     def test_values_starts_reads_and_change_events(self):
         assert (
             shift_set_command("k0", 12, bytes([0x0A, 0xBC]))
-            == "shift set k0 bits=12 value=0x0ABC"
+            == "shift set k0 bits=12 value=0xABC"
         )
         assert (
             shift_start_command(
