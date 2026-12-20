@@ -40,6 +40,11 @@ pre-commit:
       run: python3 scripts/check_license.py --policy apache-2.0 && python3 -m unittest tests/test_check_license.py
       fail_text: "License declarations are inconsistent with the Apache-2.0-only policy (ST-DCIT-018a)."
 
+    sim-e2e-script-test:
+      glob: "{scripts/sim-e2e.sh,tests/test_sim_e2e_script.py}"
+      run: python3 -m unittest tests/test_sim_e2e_script.py
+      fail_text: "scripts/sim-e2e.sh simulator lookup (--where) tests failed (HOST-017)."
+
     no-main-commit:
       run: |
         BRANCH=$(git branch --show-current)
@@ -112,6 +117,10 @@ pre-push:
     license-check:
       run: python3 scripts/check_license.py --policy apache-2.0 && python3 -m unittest tests/test_check_license.py
       fail_text: "License declarations are inconsistent with the Apache-2.0-only policy (ST-DCIT-018a)."
+
+    sim-e2e-script-test:
+      run: python3 -m unittest tests/test_sim_e2e_script.py
+      fail_text: "scripts/sim-e2e.sh simulator lookup (--where) tests failed (HOST-017)."
 
     full-test:
       run: cargo test --workspace
