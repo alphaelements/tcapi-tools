@@ -53,7 +53,6 @@ from .errors import (
     IoError,
     ParseError,
     TimeoutError_,
-    UnknownEventError,
 )
 from .protocol import (
     Response,
@@ -64,7 +63,7 @@ from .protocol import (
     parse_response,
 )
 from .stream import StreamMonitor
-from .types import CorruptLoss, EventBlock, PushEvent, ShiftBlock
+from .types import CorruptLoss, EventBlock, PushEvent, ShiftBlock, UnknownEvent
 
 logger = logging.getLogger("tcapi")
 
@@ -431,9 +430,6 @@ class Transport:
         events: list[PushEvent] = []
         try:
             event = parse_push_event(payload)
-        except UnknownEventError:
-            logger.error("discarding unknown event line: ! %s", payload)
-            return
         except ParseError as exc:
             trimmed = payload.strip()
             name = trimmed.split(" ", 1)[0]
@@ -457,6 +453,11 @@ class Transport:
                 )
                 return
         else:
+            if isinstance(event, UnknownEvent):
+                # Valid traffic of a newer device, not a loss (R-E2): logged
+                # with its text, neither delivered nor queued as a response.
+                logger.error("discarding unknown event line: ! %s", payload)
+                return
             loss = None
             if isinstance(event, EventBlock):
                 with self._monitor_lock:

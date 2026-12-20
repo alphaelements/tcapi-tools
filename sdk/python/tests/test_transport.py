@@ -592,6 +592,20 @@ class TestEvents:
             )
         assert events == []  # never delivered, never a response
 
+    def test_ts_block_of_another_version_is_logged_and_discarded(self, setup, caplog):
+        # Valid traffic of a newer device: the parser returns UnknownEvent, the
+        # transport drops it like any unknown event (no loss, no delivery).
+        transport, port = setup
+        events = []
+        transport.set_event_callback(events.append)
+        with caplog.at_level(logging.ERROR, logger="tcapi"):
+            port.on_command = lambda _: port.feed("! TS MAAAAAA=", *VERSION)
+            assert transport.command("version") == "fw=0.1.3 proto=2"
+            assert wait_for(
+                lambda: any("TS MAAAAAA=" in r.message for r in caplog.records)
+            )
+        assert events == []
+
     def test_malformed_known_event_is_logged_and_discarded(self, setup, caplog):
         # NEGATIVE: PATTERN_DONE without loops=
         transport, port = setup

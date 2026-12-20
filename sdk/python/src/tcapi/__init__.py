@@ -106,7 +106,6 @@ from .errors import (
     TransportNotSupportedError,
     UnknownCmdError,
     UnknownDeviceError,
-    UnknownEventError,
     UnsupportedFirmwareError,
 )
 from .heartbeat import Heartbeat, heartbeat_period
@@ -212,6 +211,7 @@ from .types import (
     TsStatus,
     UartRx,
     UartTxDoneEvent,
+    UnknownEvent,
     VersionInfo,
     ch_to_gp,
     check_dio_mask,
@@ -402,7 +402,7 @@ __all__ = [
     "UartTxDoneEvent",
     "UnknownCmdError",
     "UnknownDeviceError",
-    "UnknownEventError",
+    "UnknownEvent",
     "UnsupportedFirmwareError",
     "UntilAck",
     "UntilData",
