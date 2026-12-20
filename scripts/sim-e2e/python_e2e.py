@@ -13,6 +13,7 @@ import traceback
 
 from tcapi import (
     BadMapError,
+    BadParamError,
     BusyError,
     Connection,
     EdgeMode,
@@ -45,6 +46,7 @@ def main() -> None:
         identity_and_capabilities(conn)
         map_draft(conn)
         pwm(conn)
+        shift_width(conn)
         buses(conn)
         stream(conn)
     print(f"PASS python: {len(PASSED)} checks")
@@ -108,6 +110,23 @@ def pwm(conn: Connection) -> None:
     conn.pwm_stop(["pwm0"])
     check(not conn.pwm_state("pwm0").running, "pwm stopped")
     PASSED.append("pwm")
+
+
+def shift_width(conn: Connection) -> None:
+    # sdk/conformance/shift-set.json: 12 bits are three digits, not the four of two whole
+    # bytes; the firmware takes exactly the digits of the width.
+    conn.map_stage("version=3;[fn.sh0];kind=shift_out;data=GP16;clk=GP17;latch=GP18")
+    conn.map_commit(force=True)
+    conn.shift_set("sh0", 12, bytes([0x0A, 0xBC]))
+    got = conn.shift_get("sh0")
+    check((got.bits, got.value) == (12, bytes([0x0A, 0xBC])), f"shift get {got}")
+    try:
+        conn.shift_set("sh0", 12, bytes([0x1A, 0xBC]))
+    except BadParamError:
+        pass
+    else:
+        raise AssertionError("a bit above the width was accepted")
+    PASSED.append("shift_width")
 
 
 def buses(conn: Connection) -> None:

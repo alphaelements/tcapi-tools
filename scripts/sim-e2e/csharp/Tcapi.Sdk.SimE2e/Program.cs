@@ -15,6 +15,7 @@ try
     IdentityAndCapabilities(conn);
     MapDraft(conn);
     Pwm(conn);
+    ShiftWidth(conn);
     Buses(conn);
     Stream(conn);
     Console.WriteLine($"PASS csharp: {passed.Count} checks");
@@ -107,6 +108,27 @@ void Pwm(Connection conn)
     conn.PwmStop(["pwm0"]);
     Check(!conn.PwmState("pwm0").Running, "pwm stopped");
     passed.Add("pwm");
+}
+
+void ShiftWidth(Connection conn)
+{
+    // sdk/conformance/shift-set.json: 12 bits are three digits, not the four of two whole
+    // bytes; the firmware takes exactly the digits of the width.
+    conn.MapStage("version=3;[fn.sh0];kind=shift_out;data=GP16;clk=GP17;latch=GP18");
+    conn.MapCommit(force: true);
+    conn.ShiftSet("sh0", 12, [0x0A, 0xBC]);
+    var got = conn.ShiftGet("sh0");
+    Check(got.Bits == 12 && got.Value.SequenceEqual(new byte[] { 0x0A, 0xBC }), $"shift get {got}");
+    try
+    {
+        conn.ShiftSet("sh0", 12, [0x1A, 0xBC]);
+        throw new InvalidOperationException("a bit above the width was accepted");
+    }
+    catch (BadParamException)
+    {
+    }
+
+    passed.Add("shift_width");
 }
 
 void Buses(Connection conn)

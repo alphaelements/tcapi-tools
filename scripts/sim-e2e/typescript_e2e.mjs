@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import {
   BadMapError,
+  BadParamError,
   BusyError,
   Connection,
   NakError,
@@ -85,6 +86,19 @@ async function pwm(conn) {
   passed.push("pwm");
 }
 
+async function shiftWidth(conn) {
+  // sdk/conformance/shift-set.json: 12 bits are three digits, not the four of two whole
+  // bytes; the firmware takes exactly the digits of the width.
+  await conn.mapStage("version=3;[fn.sh0];kind=shift_out;data=GP16;clk=GP17;latch=GP18");
+  await conn.mapCommit(true);
+  await conn.shiftSet("sh0", 12, Uint8Array.of(0x0a, 0xbc));
+  const got = await conn.shiftGet("sh0");
+  assert.equal(got.bits, 12);
+  assert.deepEqual([...got.value], [0x0a, 0xbc]);
+  await assert.rejects(conn.shiftSet("sh0", 12, Uint8Array.of(0x1a, 0xbc)), BadParamError);
+  passed.push("shift_width");
+}
+
 async function buses(conn) {
   await conn.mapStage(
     "version=3;[pins];;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6",
@@ -145,6 +159,7 @@ try {
   await identityAndCapabilities(conn);
   await mapDraft(conn);
   await pwm(conn);
+  await shiftWidth(conn);
   await buses(conn);
   await stream(conn);
   console.log(`PASS typescript: ${passed.length} checks`);

@@ -33,6 +33,20 @@ project="$here/Tcapi.Sdk.AotSmoke/Tcapi.Sdk.AotSmoke.csproj"
 work="${TCAPI_AOT_WORK:-${TMPDIR:-/tmp}/tcapi-aot-check}"
 sysroot="${TCAPI_ARM64_SYSROOT:-/tmp/sysroot-arm64}"
 
+# The publish restores Tcapi.Sdk for each RID, and Tcapi.Sdk keeps a lock file
+# (RestorePackagesWithLockFile), so it adds a net8.0/<rid> section to the tracked
+# src/Tcapi.Sdk/packages.lock.json, which breaks the next `dotnet test --locked`. NuGet has
+# no switch for "restore for this RID without writing the lock" (turning the lock off for
+# one restore is NU1005 while the file exists), so the file is put back as it was.
+sdk_lock="$here/../src/Tcapi.Sdk/packages.lock.json"
+lock_backup="$(mktemp "${TMPDIR:-/tmp}/tcapi-sdk-lock.XXXXXX")"
+cp "$sdk_lock" "$lock_backup"
+restore_lock() {
+  cp "$lock_backup" "$sdk_lock"
+  rm -f "$lock_backup"
+}
+trap restore_lock EXIT
+
 host_rid() {
   local os arch
   case "$(uname -s)" in Linux) os=linux ;; Darwin) os=osx ;; *) os=win ;; esac
