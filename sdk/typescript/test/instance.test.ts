@@ -4,6 +4,7 @@
  * answers and events, and the typed `fn=` data of `BAD_PARAM` / `BUSY`.
  * Mirrors the unit tests of `sdk/rust/src/instance.rs` and `error.rs`.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { Connection } from "../src/connection.js";
 import {
@@ -338,8 +339,19 @@ describe("shift registers", () => {
     ]);
   });
 
+  it("shift set matches the cross-language table (sdk/conformance/shift-set.json)", () => {
+    const table = JSON.parse(
+      readFileSync(new URL("../../conformance/shift-set.json", import.meta.url), "utf8"),
+    ) as { cases: { name: string; bits: number | null; value: string; command: string }[] };
+    expect(table.cases.length).toBeGreaterThan(0);
+    for (const c of table.cases) {
+      const value = Uint8Array.from(c.value.match(/../g) ?? [], (h) => Number.parseInt(h, 16));
+      expect(shiftSetCommand("sh0", c.bits ?? undefined, value), c.name).toBe(c.command);
+    }
+  });
+
   it("values, starts, reads and change events", () => {
-    expect(shiftSetCommand("k0", 12, Uint8Array.of(0x0a, 0xbc))).toBe("shift set k0 bits=12 value=0x0ABC");
+    expect(shiftSetCommand("k0", 12, Uint8Array.of(0x0a, 0xbc))).toBe("shift set k0 bits=12 value=0xABC");
     expect(shiftStartCommand("k0", { periodUs: 1000, notifyOnChange: false, stableReads: 3 })).toBe(
       "shift start k0 period_us=1000 notify_on_change=false stable_reads=3",
     );

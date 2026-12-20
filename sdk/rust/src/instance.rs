@@ -2260,6 +2260,34 @@ mod tests {
     }
 
     #[test]
+    fn shift_set_matches_the_cross_language_table() {
+        // sdk/conformance/shift-set.json is shared with the TypeScript, C# and Python SDK
+        // tests: the same width and bytes make the same line.
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance/shift-set.json");
+        let table: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let bits = case["bits"]
+                .as_u64()
+                .map(|b| u16::try_from(b).expect("width fits u16"));
+            let hex = case["value"].as_str().unwrap();
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            assert_eq!(
+                shift_set_command("sh0", bits, &bytes).unwrap(),
+                case["command"].as_str().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
     fn shift_change_event() {
         let ev = parse_shift_change("fn=keyp value=0xABC9 changed=0x0004 t=900000").unwrap();
         assert_eq!(ev.function, "keyp");

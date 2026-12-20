@@ -836,8 +836,18 @@ export function shiftStartCommand(id: string, start: ShiftStart): string {
 
 export function shiftSetCommand(id: string, bits: number | undefined, value: Uint8Array): string {
   let cmd = `shift set ${checkFnId(id)}`;
-  if (bits !== undefined) cmd += ` bits=${checkUint("bits", bits, U16_MAX)}`;
-  return `${cmd} value=${hexWord("shift set value", value)}`;
+  let digits = hexWord("shift set value", value).slice(2);
+  if (bits !== undefined) {
+    cmd += ` bits=${checkUint("bits", bits, U16_MAX)}`;
+    // The device takes at most ceil(bits / 4) digits, and the bytes of a width that is not a
+    // multiple of 8 carry leading zero digits: drop them. A digit that is not zero stays, so a
+    // value wider than `bits` is refused by the device, not cut here.
+    const want = Math.max(Math.ceil(bits / 4), 1);
+    const extra = Math.max(digits.length - want, 0);
+    const zeros = /^0*/.exec(digits.slice(0, extra))?.[0].length ?? 0;
+    digits = digits.slice(zeros);
+  }
+  return `${cmd} value=0x${digits}`;
 }
 
 /** One sample of a periodic capture (`shift read` and the shift blocks of the event stream). */

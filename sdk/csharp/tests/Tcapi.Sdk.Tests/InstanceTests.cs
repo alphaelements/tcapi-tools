@@ -702,6 +702,28 @@ public class PinFunctionTests
     }
 
     [Fact]
+    public void ShiftSetMatchesTheCrossLanguageTable()
+    {
+        // sdk/conformance/shift-set.json is shared with the Rust, TypeScript and Python
+        // SDK tests: the same width and bytes make the same line.
+        var file = Path.GetFullPath(
+            Path.Combine(GoldenCorpus.Directory, "..", "..", "sdk", "conformance", "shift-set.json"));
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(file));
+        var cases = doc.RootElement.GetProperty("cases").EnumerateArray().ToList();
+        Assert.NotEmpty(cases);
+        foreach (var c in cases)
+        {
+            ushort? bits = c.GetProperty("bits").ValueKind == System.Text.Json.JsonValueKind.Null
+                ? null
+                : c.GetProperty("bits").GetUInt16();
+            var value = Convert.FromHexString(c.GetProperty("value").GetString()!);
+            Assert.Equal(
+                c.GetProperty("command").GetString(),
+                InstanceProtocol.ShiftSetCommand("sh0", bits, value));
+        }
+    }
+
+    [Fact]
     public void ShiftStartAndSetWriteOnlyWhatIsSet()
     {
         Assert.Equal(

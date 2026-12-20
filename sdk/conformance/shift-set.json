@@ -1,0 +1,15 @@
+{
+  "comment": "Every SDK (Rust, TypeScript, C#, Python) must build the same `shift set` line for the same width and bytes. Given a width the line carries exactly ceil(bits/4) digits (the leading zero digits of the caller's whole bytes are dropped; the device refuses more); a digit that is not zero stays, so a value wider than `bits` is refused by the device, not cut by the SDK. Without a width the digits are the caller's. `value` is the caller's bytes as lower-case hex. Tests: sdk/rust/src/instance.rs, sdk/typescript/test/instance.test.ts, sdk/csharp/tests/Tcapi.Sdk.Tests/InstanceTests.cs, sdk/python/tests/test_instance.py.",
+  "cases": [
+    { "name": "12 bits drop the padding digit", "bits": 12, "value": "0abc", "command": "shift set sh0 bits=12 value=0xABC" },
+    { "name": "1 bit", "bits": 1, "value": "01", "command": "shift set sh0 bits=1 value=0x1" },
+    { "name": "4 bits", "bits": 4, "value": "05", "command": "shift set sh0 bits=4 value=0x5" },
+    { "name": "9 bits", "bits": 9, "value": "01ff", "command": "shift set sh0 bits=9 value=0x1FF" },
+    { "name": "20 bits", "bits": 20, "value": "0abcde", "command": "shift set sh0 bits=20 value=0xABCDE" },
+    { "name": "8 bits drop a whole zero byte", "bits": 8, "value": "00ff", "command": "shift set sh0 bits=8 value=0xFF" },
+    { "name": "8 bits keep a zero byte as two digits", "bits": 8, "value": "00", "command": "shift set sh0 bits=8 value=0x00" },
+    { "name": "16 bits keep the leading zero digits", "bits": 16, "value": "000a", "command": "shift set sh0 bits=16 value=0x000A" },
+    { "name": "a value wider than the width is left to the device", "bits": 8, "value": "01ff", "command": "shift set sh0 bits=8 value=0x1FF" },
+    { "name": "no width keeps the caller's digits", "bits": null, "value": "0abc", "command": "shift set sh0 value=0x0ABC" }
+  ]
+}

@@ -1305,12 +1305,25 @@ public static class InstanceProtocol
     internal static string ShiftSetCommand(string id, ushort? bits, ReadOnlySpan<byte> value)
     {
         var command = new StringBuilder("shift set ").Append(CheckFnId(id));
+        var digits = HexWord("shift set value", value).AsSpan(2);
         if (bits is { } width)
         {
             command.Append(CultureInfo.InvariantCulture, $" bits={width}");
+            // The device takes at most ceil(bits / 4) digits, and the bytes of a width that is
+            // not a multiple of 8 carry leading zero digits: drop them. A digit that is not
+            // zero stays, so a value wider than `bits` is refused by the device, not cut here.
+            var want = Math.Max((width + 3) / 4, 1);
+            var extra = Math.Max(digits.Length - want, 0);
+            var zeros = 0;
+            while (zeros < extra && digits[zeros] == '0')
+            {
+                zeros++;
+            }
+
+            digits = digits[zeros..];
         }
 
-        return command.Append(" value=").Append(HexWord("shift set value", value)).ToString();
+        return command.Append(" value=0x").Append(digits).ToString();
     }
 
     /// <summary>Parse a <c>shift read</c> answer: the header data and its sample rows.</summary>
