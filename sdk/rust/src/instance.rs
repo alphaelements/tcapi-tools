@@ -1188,10 +1188,23 @@ pub(crate) fn shift_start_command(id: &str, start: &ShiftStart) -> Result<String
 
 pub(crate) fn shift_set_command(id: &str, bits: Option<u16>, value: &[u8]) -> Result<String> {
     let mut cmd = format!("shift set {}", check_fn_id(id)?);
+    let mut word = hex_word("shift set value", value)?;
     if let Some(bits) = bits {
         cmd.push_str(&format!(" bits={bits}"));
+        // The device takes at most ceil(bits / 4) digits, and the bytes of a width that is not
+        // a multiple of 8 carry leading zero digits: drop them. A digit that is not zero stays,
+        // so a value wider than `bits` is refused by the device, not cut here.
+        let want = usize::from(bits).div_ceil(4).max(1);
+        let digits = &word[2..];
+        let extra = digits.len().saturating_sub(want);
+        let zeros = digits
+            .bytes()
+            .take(extra)
+            .take_while(|&b| b == b'0')
+            .count();
+        word = format!("0x{}", &digits[zeros..]);
     }
-    cmd.push_str(&format!(" value={}", hex_word("shift set value", value)?));
+    cmd.push_str(&format!(" value={word}"));
     Ok(cmd)
 }
 
@@ -2211,6 +2224,39 @@ mod tests {
         ] {
             assert_matches!(parse_shift_read(header, lines), Err(SdkError::Parse(_)));
         }
+    }
+
+    #[test]
+    fn shift_set_sends_no_more_digits_than_the_width_needs() {
+        // The firmware takes at most ceil(bits / 4) digits: the whole-byte padding of the
+        // caller's bytes goes (`pfn-shift` 'exactly ceil(n/4)').
+        for (bits, value, text) in [
+            (12, &[0x0a, 0xbc][..], "0xABC"),
+            (1, &[0x01][..], "0x1"),
+            (4, &[0x05][..], "0x5"),
+            (9, &[0x01, 0xff][..], "0x1FF"),
+            (20, &[0x0a, 0xbc, 0xde][..], "0xABCDE"),
+            (8, &[0x00, 0xff][..], "0xFF"),
+            (16, &[0x00, 0x0a][..], "0x000A"),
+            (8, &[0x00][..], "0x00"),
+        ] {
+            assert_eq!(
+                shift_set_command("sh0", Some(bits), value).unwrap(),
+                format!("shift set sh0 bits={bits} value={text}"),
+                "{bits} bits"
+            );
+        }
+        // A bit above the width stays in the line: the device refuses it, the SDK does not
+        // hide it.
+        assert_eq!(
+            shift_set_command("sh0", Some(8), &[0x01, 0xff]).unwrap(),
+            "shift set sh0 bits=8 value=0x1FF"
+        );
+        // Without a width the digits are the caller's.
+        assert_eq!(
+            shift_set_command("sh0", None, &[0x0a, 0xbc]).unwrap(),
+            "shift set sh0 value=0x0ABC"
+        );
     }
 
     #[test]

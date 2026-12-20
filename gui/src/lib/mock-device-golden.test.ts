@@ -226,9 +226,10 @@ function replay(c: GoldenCase): string | null {
       // expect_pins out=0x...
       const want = Number(/^out=(0x[0-9a-fA-F]+)$/.exec(item.args)?.[1]);
       const got = dev.physicalOutputs;
-      return got === want
-        ? null
-        : `expect_pins: physical outputs 0x${got.toString(16)} != 0x${want.toString(16)}`;
+      if (got !== want) {
+        return `expect_pins: physical outputs 0x${got.toString(16)} != 0x${want.toString(16)}`;
+      }
+      actual = dev.takeEvents();
     }
     if (JSON.stringify(actual) !== JSON.stringify(item.expect)) {
       const what = item.kind === "request" ? `> ${item.line}` : `~ ${item.name} ${item.args}`;

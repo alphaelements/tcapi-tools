@@ -341,6 +341,27 @@ fn a_pwm_instance_is_set_started_and_stopped() {
 
 #[test]
 #[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
+fn a_shift_output_takes_a_width_that_is_not_whole_bytes() {
+    let sim = sim!();
+    let mut conn = sim.connect();
+    conn.map_stage("version=3;[fn.sh0];kind=shift_out;data=GP16;clk=GP17;latch=GP18")
+        .unwrap();
+    conn.map_commit(false).unwrap();
+
+    // The firmware takes exactly the digits of the width: 12 bits are three, not the four of
+    // two whole bytes.
+    conn.shift_set("sh0", Some(12), &[0x0a, 0xbc]).unwrap();
+    let got = conn.shift_get("sh0").unwrap();
+    assert_eq!((got.bits, got.value), (12, vec![0x0a, 0xbc]));
+    // A bit above the width is still refused.
+    assert!(matches!(
+        conn.shift_set("sh0", Some(12), &[0x1a, 0xbc]),
+        Err(SdkError::BadParam { .. })
+    ));
+}
+
+#[test]
+#[ignore = "needs tcapi-dio-sim: scripts/sim-e2e.sh rust"]
 fn the_buses_answer_the_default_target() {
     let sim = sim!();
     let mut conn = sim.connect();

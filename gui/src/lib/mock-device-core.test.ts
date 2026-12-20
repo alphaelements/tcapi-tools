@@ -441,6 +441,14 @@ describe("shift register instances (beyond the golden transcripts)", () => {
     expect(dev.execute("map fn")[1]).toContain("running=0");
   });
 
+  it("takes exactly ceil(bits / 4) digits of a width that is not whole bytes", () => {
+    const dev = shiftDevice();
+    expect(dev.execute("shift set leds0 bits=12 value=0xABC")).toEqual(["OK"]);
+    expect(dev.execute("shift get leds0")).toEqual(["OK bits=12 value=0xABC source=shadow"]);
+    // The padded form of two whole bytes is one digit too many (the SDK drops it).
+    expect(dev.execute("shift set leds0 bits=12 value=0x0ABC")).toEqual(["ERR BAD_PARAM"]);
+  });
+
   it("keeps the driver of an instance the next commit leaves unchanged", () => {
     const dev = shiftDevice();
     dev.execute("shift cfg leds0 bits=16");

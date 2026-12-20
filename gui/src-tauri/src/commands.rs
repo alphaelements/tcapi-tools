@@ -1096,7 +1096,7 @@ pub async fn fn_state(
 }
 
 /// `shift set <id> [bits=<n>] value=0x<hex>`: shift a value out of an output register and latch
-/// it. `value` is `0x` and hex digits.
+/// it. `value` is `0x` and hex digits; `bits` is the configured width when left out.
 #[tauri::command]
 pub async fn shift_set(
     state: State<'_, SharedState>,
@@ -1107,9 +1107,26 @@ pub async fn shift_set(
     let bytes = shift_value_bytes(&value)?;
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        inner.conn()?.shift_set(&id, bits, &bytes).map_err(err)
+        let conn = inner.conn()?;
+        let bits = shift_set_width(bits, || {
+            conn.shift_get(&id).map(|got| got.bits).map_err(err)
+        })?;
+        conn.shift_set(&id, Some(bits), &bytes).map_err(err)
     })
     .await
+}
+
+/// The width a `shift set` is sent with: the one the request names, else the configured one
+/// (`configured` reads it). The device takes at most ceil(bits / 4) digits and the value is whole
+/// bytes, so the SDK can only drop the padding digits of a width it knows.
+fn shift_set_width(
+    bits: Option<u16>,
+    configured: impl FnOnce() -> Result<u16, String>,
+) -> Result<u16, String> {
+    match bits {
+        Some(bits) => Ok(bits),
+        None => configured(),
+    }
 }
 
 /// Whether the shift register `id` runs and the value it holds or shows.
@@ -1614,6 +1631,18 @@ mod tests {
             let e = shift_value_bytes(bad).unwrap_err();
             assert!(e.contains("hex"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn a_shift_set_without_a_width_takes_the_configured_one() {
+        // The value is whole bytes, so the SDK can only drop the padding digits of a width it
+        // knows: the configured width is looked up when the request names none.
+        assert_eq!(shift_set_width(Some(12), || panic!("no lookup")), Ok(12));
+        assert_eq!(shift_set_width(None, || Ok(12)), Ok(12));
+        assert_eq!(
+            shift_set_width(None, || Err("ERR BAD_PARAM".to_string())),
+            Err("ERR BAD_PARAM".to_string())
+        );
     }
 
     #[test]
