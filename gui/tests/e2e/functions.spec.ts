@@ -3,7 +3,7 @@
 // function instances through map stage / check / commit, the continuation
 // lines of a refusal, and set / start / stop / state of an instance.
 import { expect, test, type Page } from "@playwright/test";
-import { connect, dockTab, injectMapFault, mockSent } from "./helpers";
+import { connect, dockTab, driveShiftInput, injectMapFault, mockSent, sendRaw, setMapFileDraft } from "./helpers";
 
 async function applySampleFile(page: Page) {
   await dockTab(page, "Functions");
@@ -130,4 +130,132 @@ test("a version 2 map file is refused as it is, and nothing is applied", async (
     "/mock/old.toml:4: unsupported version: expected 3, got 2",
   );
   expect((await mockSent(page)).some((c) => c.startsWith("map stage"))).toBe(false);
+});
+
+/** A map with a shift output, a one-shot input and a uart (no controls in this version). */
+const SHIFT_DRAFT = [
+  "version=3",
+  "[fn.leds0]",
+  "kind=shift_out",
+  "clk=GP12",
+  "data=GP13",
+  "latch=GP14",
+  "",
+  "[fn.keys0]",
+  "kind=shift_in",
+  "clk=GP15",
+  "data=GP16",
+  "load=GP17",
+  "",
+  "[fn.uart0]",
+  "kind=uart",
+  "tx=GP18",
+  "rx=GP19",
+];
+
+async function applyShiftFile(page: Page) {
+  await dockTab(page, "Functions");
+  await setMapFileDraft(page, SHIFT_DRAFT);
+  await page.getByTestId("map-apply-file").click();
+  await expect(page.getByTestId("map-change-leds0")).toBeVisible();
+}
+
+test("the instance table lists the instances of the map with ID, KIND, SIGNALS and RUNNING", async ({ page }) => {
+  await connect(page);
+  await dockTab(page, "Functions");
+  await expect(page.getByTestId("fn-instances-empty")).toHaveText("No function instances.");
+  await applySampleFile(page);
+  const table = page.getByTestId("fn-instances");
+  for (const header of ["ID", "KIND", "SIGNALS", "RUNNING"]) {
+    await expect(table.getByText(header, { exact: true })).toBeVisible();
+  }
+  await expect(page.getByTestId("fn-row-pwm0")).toHaveText("pwm0pwmout=GP20no");
+  await expect(page.getByTestId("fn-row-servo0")).toHaveText("servo0servoout=GP21no");
+  await expect(page.getByTestId("fn-instances-empty")).toHaveCount(0);
+});
+
+test("Reload reads the list again and shows what changed behind the GUI", async ({ page }) => {
+  await connect(page);
+  await applySampleFile(page);
+  await expect(page.getByTestId("fn-row-running-pwm0")).toHaveText("no");
+  await sendRaw(page, "pwm start pwm0");
+  // The table is as it was read until it is reloaded.
+  await expect(page.getByTestId("fn-row-running-pwm0")).toHaveText("no");
+  await page.getByTestId("fn-list-reload").click();
+  await expect(page.getByTestId("fn-row-running-pwm0")).toHaveText("yes");
+  expect((await mockSent(page)).filter((c) => c === "map fn").length).toBeGreaterThanOrEqual(2);
+});
+
+test("a row selects the instance in the controls of its kind", async ({ page }) => {
+  await connect(page);
+  await applySampleFile(page);
+  await page.getByTestId("fn-row-servo0").click();
+  await expect(page.getByTestId("fn-kind")).toHaveValue("servo");
+  await expect(page.getByTestId("fn-id")).toHaveValue("servo0");
+  await expect(page.getByTestId("fn-angle")).toBeVisible();
+  await expect(page.getByTestId("fn-row-servo0")).toHaveAttribute("data-selected", "true");
+  await page.getByTestId("fn-row-pwm0").click();
+  await expect(page.getByTestId("fn-kind")).toHaveValue("pwm");
+  await expect(page.getByTestId("fn-id")).toHaveValue("pwm0");
+  await expect(page.getByTestId("fn-freq")).toBeVisible();
+  // The controls drive what the row selected.
+  await page.getByTestId("fn-start").click();
+  await expect(page.getByTestId("fn-running")).toContainText("pwm0: running");
+  await expect(page.getByTestId("fn-row-running-pwm0")).toHaveText("yes");
+});
+
+test("a row of a kind without controls is listed and does not select", async ({ page }) => {
+  await connect(page);
+  await applyShiftFile(page);
+  const uart = page.getByTestId("fn-row-uart0");
+  await expect(uart).toContainText("tx=GP18 rx=GP19");
+  await expect(uart).toHaveAttribute("title", "uart has no controls in this version");
+  await page.getByTestId("fn-row-leds0").click();
+  await uart.click();
+  await expect(page.getByTestId("fn-id")).toHaveValue("leds0");
+});
+
+test("set, start, state and stop of a shift output chosen from the table", async ({ page }) => {
+  await connect(page);
+  await applyShiftFile(page);
+  await page.getByTestId("fn-row-leds0").click();
+  await expect(page.getByTestId("fn-kind")).toHaveValue("shift");
+  await expect(page.getByTestId("fn-shift-value")).toBeVisible();
+  await page.getByTestId("fn-shift-bits").fill("16");
+  await page.getByTestId("fn-shift-value").fill("0xABCD");
+  await page.getByTestId("fn-set").click();
+  await expect(page.getByTestId("fn-last-set")).toContainText("leds0: value=0xABCD bits=16");
+  // `shift set` enables the outputs: the instance runs.
+  await expect(page.getByTestId("fn-row-running-leds0")).toHaveText("yes");
+  await page.getByTestId("fn-state").click();
+  await expect(page.getByTestId("fn-running")).toHaveText("leds0: running · 0xABCD (16 bit, shadow)");
+  await page.getByTestId("fn-stop").click();
+  await expect(page.getByTestId("fn-running")).toHaveText("leds0: stopped · 0xABCD (16 bit, shadow)");
+  await expect(page.getByTestId("fn-row-running-leds0")).toHaveText("no");
+  await page.getByTestId("fn-start").click();
+  await expect(page.getByTestId("fn-row-running-leds0")).toHaveText("yes");
+  const sent = await mockSent(page);
+  expect(sent).toContain("shift set leds0 bits=16 value=0xABCD");
+  expect(sent).toContain("shift stop leds0");
+  expect(sent).toContain("shift start leds0");
+});
+
+test("the state of a shift input is what its inputs hold now", async ({ page }) => {
+  await connect(page);
+  await applyShiftFile(page);
+  await page.getByTestId("fn-row-keys0").click();
+  await page.getByTestId("fn-state").click();
+  await expect(page.getByTestId("fn-running")).toHaveText("keys0: stopped · 0x00 (8 bit)");
+  await driveShiftInput(page, "keys0", "0xA5");
+  await page.getByTestId("fn-state").click();
+  await expect(page.getByTestId("fn-running")).toHaveText("keys0: stopped · 0xA5 (8 bit)");
+});
+
+test("a shift set without a value is refused before it reaches the device", async ({ page }) => {
+  await connect(page);
+  await applyShiftFile(page);
+  await page.getByTestId("fn-row-leds0").click();
+  await page.getByTestId("fn-set").click();
+  await expect(page.getByTestId("fn-error")).toContainText("shift set needs a value");
+  expect((await mockSent(page)).some((c) => c.startsWith("shift set"))).toBe(false);
 });

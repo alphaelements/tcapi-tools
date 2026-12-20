@@ -5,17 +5,16 @@
 // `map.toml`). This tab shows what the device offers (`caps fn`) and what is
 // left of each kind (`map usage`), applies a `map.toml` with instances the
 // way the SDK does (`map stage`, `map check`, `map commit`), and sets,
-// starts, stops and reads a pwm, servo or clk instance. Every refusal is
-// shown with its code, its data and its continuation lines.
+// starts, stops and reads a pwm, servo, clk or shift register instance. The
+// instances of the map are listed as a table (`map fn`: ID, KIND, SIGNALS,
+// RUNNING); a row selects the instance for the controls below. Every refusal
+// is shown with its code, its data and its continuation lines.
 // ============================================================
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { CONTROL_KINDS, type ControlKind, type FnInstanceUi } from "../lib/functions";
 import { tauriAvailable } from "../lib/tauri";
 import { TcapiStore, useStore } from "../store/store";
-
-/// The kinds with set / start / stop / state controls.
-const CONTROL_KINDS = ["pwm", "servo", "clk"] as const;
-type ControlKind = (typeof CONTROL_KINDS)[number];
 
 const BOX_ERROR = {
   whiteSpace: "pre-wrap",
@@ -59,6 +58,66 @@ function num(text: string): number | undefined {
   return text.trim() === "" ? undefined : Number(text);
 }
 
+/// Columns of the instance table: ID, KIND, SIGNALS, RUNNING.
+const INSTANCE_COLUMNS = "64px 84px 1fr 52px";
+
+/// The instances of the map (`map fn`), in the order of the map. A row of a
+/// kind the controls drive selects that instance; the others (the buses, a
+/// kind this version does not know) are listed and have no controls yet.
+function InstanceTable({
+  instances,
+  selected,
+  onSelect,
+}: {
+  instances: FnInstanceUi[];
+  selected: string;
+  onSelect: (kind: ControlKind, id: string) => void;
+}) {
+  return (
+    <div data-testid="fn-instances" style={{ border: "1px solid var(--border-soft)", borderRadius: "var(--r-sm)", overflow: "hidden" }}>
+      <div style={{ display: "grid", gridTemplateColumns: INSTANCE_COLUMNS, gap: 4, padding: "4px 8px", background: "var(--surface-2)" }}>
+        {["ID", "KIND", "SIGNALS", "RUNNING"].map((h) => <span key={h} className="eyebrow" style={{ fontSize: 8.5 }}>{h}</span>)}
+      </div>
+      {instances.length === 0 && <div className="mono dim" data-testid="fn-instances-empty" style={{ padding: 8, fontSize: 10.5 }}>No function instances.</div>}
+      {instances.map((f) => {
+        const control = f.control;
+        return (
+          <div
+            key={f.id}
+            data-testid={`fn-row-${f.id}`}
+            data-selected={f.id === selected ? "true" : "false"}
+            role={control === null ? undefined : "button"}
+            tabIndex={control === null ? undefined : 0}
+            title={control === null ? `${f.kind} has no controls in this version` : `Control ${f.id}`}
+            onClick={control === null ? undefined : () => onSelect(control, f.id)}
+            onKeyDown={control === null ? undefined : (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onSelect(control, f.id);
+              }
+            }}
+            style={{
+              display: "grid",
+              gridTemplateColumns: INSTANCE_COLUMNS,
+              gap: 4,
+              padding: "3px 8px",
+              borderTop: "1px solid var(--border-soft)",
+              cursor: control === null ? "default" : "pointer",
+              opacity: control === null ? 0.55 : 1,
+              background: f.id === selected ? "var(--surface-2)" : "transparent",
+            }}
+          >
+            <span className="mono" style={{ fontSize: 10.5 }}>{f.id}</span>
+            <span className="mono" style={{ fontSize: 10.5 }}>{f.kind}</span>
+            <span className="mono dim" style={{ fontSize: 10 }}>{f.signals}</span>
+            <span className="mono" data-testid={`fn-row-running-${f.id}`} style={{ fontSize: 10.5 }}>{f.running ? "yes" : "no"}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function FunctionsPanel() {
   useStore(["map", "conn"]);
   const S = TcapiStore.get();
@@ -71,10 +130,18 @@ export function FunctionsPanel() {
   const [duty, setDuty] = useState("");
   const [pulse, setPulse] = useState("");
   const [angle, setAngle] = useState("");
+  const [shiftBits, setShiftBits] = useState("");
+  const [shiftValue, setShiftValue] = useState("");
 
+  // The list follows the map: a map that is applied, replaced or reset changes the count.
   useEffect(() => {
     if (connected) void TcapiStore.refreshFunctions();
-  }, [connected]);
+  }, [connected, S.fnCount]);
+
+  function select(control: ControlKind, instance: string) {
+    setKind(control);
+    setId(instance);
+  }
 
   async function applyFile() {
     if (!tauriAvailable) {
@@ -96,6 +163,14 @@ export function FunctionsPanel() {
         <button className="btn ghost sm" onClick={() => void TcapiStore.refreshFunctions()}>Refresh</button>
       </div>
 
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <span className="eyebrow">instances</span>
+        <div style={{ flex: 1 }} />
+        <button className="btn ghost sm" data-testid="fn-list-reload" onClick={() => void TcapiStore.refreshInstances()}>Reload</button>
+      </div>
+      <InstanceTable instances={fns.instances} selected={id} onSelect={select} />
+
+      <span className="eyebrow">kinds</span>
       <div style={{ border: "1px solid var(--border-soft)", borderRadius: "var(--r-sm)", overflow: "hidden" }}>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 44px 70px", gap: 4, padding: "4px 8px", background: "var(--surface-2)" }}>
           {["kind", "left", "buffer KB"].map((h) => <span key={h} className="eyebrow" style={{ fontSize: 8.5 }}>{h}</span>)}
@@ -131,21 +206,23 @@ export function FunctionsPanel() {
           </select>
         </label>
         <Num label="id" value={id} onChange={setId} testid="fn-id" />
-        {kind !== "servo" && <Num label="freq (Hz)" value={freq} onChange={setFreq} testid="fn-freq" />}
-        {kind !== "servo" && <Num label="duty (%)" value={duty} onChange={setDuty} testid="fn-duty" />}
+        {(kind === "pwm" || kind === "clk") && <Num label="freq (Hz)" value={freq} onChange={setFreq} testid="fn-freq" />}
+        {(kind === "pwm" || kind === "clk") && <Num label="duty (%)" value={duty} onChange={setDuty} testid="fn-duty" />}
         {(kind === "pwm" || kind === "servo") && <Num label="pulse (µs)" value={pulse} onChange={setPulse} testid="fn-pulse" />}
         {kind === "servo" && <Num label="angle (°)" value={angle} onChange={setAngle} testid="fn-angle" />}
+        {kind === "shift" && <Num label="bits (configured if empty)" value={shiftBits} onChange={setShiftBits} testid="fn-shift-bits" />}
+        {kind === "shift" && <Num label="value (0x hex)" value={shiftValue} onChange={setShiftValue} testid="fn-shift-value" />}
       </div>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
         <button className="btn sm" data-testid="fn-set" style={{ justifyContent: "center" }}
-          onClick={() => void TcapiStore.fnSet(kind, id, { freqHz: num(freq), dutyPct: num(duty), pulseUs: num(pulse), angleDeg: num(angle) })}>Set</button>
+          onClick={() => void TcapiStore.fnSet(kind, id, { freqHz: num(freq), dutyPct: num(duty), pulseUs: num(pulse), angleDeg: num(angle), shiftBits: num(shiftBits), shiftValue })}>Set</button>
         <button className="btn sm" data-testid="fn-state" style={{ justifyContent: "center" }} onClick={() => void TcapiStore.fnState(kind, id)}>State</button>
         <button className="btn primary sm" data-testid="fn-start" style={{ justifyContent: "center" }} onClick={() => void TcapiStore.fnStart(kind, id)}>Start</button>
         <button className="btn sm" data-testid="fn-stop" style={{ justifyContent: "center" }} onClick={() => void TcapiStore.fnStop(kind, id)}>Stop</button>
       </div>
       {state && (
         <span className="mono" data-testid="fn-running" style={{ fontSize: 11 }}>
-          {id}: {state.running ? "running" : "stopped"} · {state.actual}
+          {state.text ?? `${id}: ${state.running ? "running" : "stopped"} · ${state.actual}`}
         </span>
       )}
       {fns.lastSet && <span className="mono dim" data-testid="fn-last-set" style={{ fontSize: 10 }}>{fns.lastSet}</span>}

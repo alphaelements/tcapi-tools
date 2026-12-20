@@ -9,11 +9,11 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tcapi_sdk::config::MapDocument;
 use tcapi_sdk::{
-    config, Capabilities, ClkMode, ClkSet, ClkSetResult, Connection, DeviceInfo, EdgeMode,
-    ErrorDetail, Feature, FnCaps, IoState, KindUsage, MapChange, MapView, PatternMode,
-    PatternStatus, PatternStep, PinMap, PwmLevel, PwmSet, PwmSetResult, RunState, SafetyConfig,
-    SafetyState, SdkError, ServoSetResult, ServoTarget, SyncStatus, TimeKind, TimestampResult,
-    VersionInfo, TS_GET_MAX,
+    config, Capabilities, ClkMode, ClkSet, ClkSetResult, ClkStart, Connection, DeviceInfo,
+    EdgeMode, ErrorDetail, Feature, FnCaps, FnInstance, FnKind, IoState, KindUsage, MapChange,
+    MapView, PatternMode, PatternStatus, PatternStep, PinMap, PwmLevel, PwmSet, PwmSetResult,
+    RunState, SafetyConfig, SafetyState, SdkError, ServoSetResult, ServoTarget, ShiftStart,
+    ShiftValue, SyncStatus, TimeKind, TimestampResult, VersionInfo, TS_GET_MAX,
 };
 
 use crate::events::{self, LogPayload};
@@ -305,6 +305,14 @@ pub async fn map_apply_file(
 pub async fn map_usage(state: State<'_, SharedState>) -> Result<Vec<KindUsage>, String> {
     let shared = state.inner().clone();
     with_state(shared, |inner| inner.conn()?.map_usage().map_err(err)).await
+}
+
+/// `map fn`: the function instances of the current map (id, kind, the pin of
+/// each signal, running), in the order of the map.
+#[tauri::command]
+pub async fn map_fn(state: State<'_, SharedState>) -> Result<Vec<FnInstance>, String> {
+    let shared = state.inner().clone();
+    with_state(shared, |inner| inner.conn()?.map_fn().map_err(err)).await
 }
 
 /// `caps fn`: the function kinds the device offers and their limits.
@@ -824,12 +832,14 @@ pub async fn sync_disarm(state: State<'_, SharedState>) -> Result<(), String> {
 // --- function instances ---
 
 /// The function kinds the GUI starts, stops and reads: the ones with a
-/// `<kind> start|stop|state` command set (`clk_count` is driven by `clk`).
+/// `<kind> start|stop|state` command set (`clk_count` is driven by `clk`; the
+/// three shift register kinds by `shift`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlKind {
     Pwm,
     Servo,
     Clk,
+    Shift,
 }
 
 fn parse_control_kind(kind: &str) -> Result<ControlKind, String> {
@@ -837,8 +847,104 @@ fn parse_control_kind(kind: &str) -> Result<ControlKind, String> {
         "pwm" => Ok(ControlKind::Pwm),
         "servo" => Ok(ControlKind::Servo),
         "clk" | "clk_count" => Ok(ControlKind::Clk),
+        "shift" | "shift_in" | "shift_in_per" | "shift_out" => Ok(ControlKind::Shift),
         other => Err(format!(
-            "the GUI drives pwm, servo and clk instances; kind {other} has no controls"
+            "the GUI drives pwm, servo, clk and shift instances; kind {other} has no controls"
+        )),
+    }
+}
+
+/// Start the instances `ids` of `kind`. The shift registers have no group start: they start one
+/// after the other, and the first refusal ends the run.
+fn control_start(conn: &mut Connection, kind: ControlKind, ids: &[&str]) -> tcapi_sdk::Result<()> {
+    match kind {
+        ControlKind::Pwm => conn.pwm_start(ids),
+        ControlKind::Servo => conn.servo_start(ids),
+        ControlKind::Clk => conn.clk_start(ids, &ClkStart::default()),
+        ControlKind::Shift => ids
+            .iter()
+            .try_for_each(|id| conn.shift_start(id, &ShiftStart::default())),
+    }
+}
+
+/// Stop the instances `ids` of `kind`.
+fn control_stop(conn: &mut Connection, kind: ControlKind, ids: &[&str]) -> tcapi_sdk::Result<()> {
+    match kind {
+        ControlKind::Pwm => conn.pwm_stop(ids),
+        ControlKind::Servo => conn.servo_stop(ids),
+        ControlKind::Clk => conn.clk_stop(ids),
+        ControlKind::Shift => ids.iter().try_for_each(|id| conn.shift_stop(id)),
+    }
+}
+
+/// The bytes (big endian) of a shift register value given as `0x` and hex digits.
+fn shift_value_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let bad = || format!("the value {text:?} is not 0x and hex digits");
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(bad)?;
+    let padded = if digits.len() % 2 == 0 {
+        digits.to_string()
+    } else {
+        format!("0{digits}")
+    };
+    (0..padded.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&padded[i..i + 2], 16).map_err(|_| bad()))
+        .collect()
+}
+
+/// A shift register value as the device writes it: `0x` and as many upper-case hex digits as
+/// `bits` needs (the bytes are whole, so a width that is not a multiple of 8 has a leading digit
+/// to drop).
+fn shift_value_text(bits: u16, bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    let want = usize::from(bits).div_ceil(4);
+    let skip = digits.len().saturating_sub(want);
+    format!("0x{}", &digits[skip..])
+}
+
+/// What the GUI shows of a shift register instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShiftStateView {
+    pub running: bool,
+    /// Width of the value; `None` with no value.
+    pub bits: Option<u16>,
+    /// The value as `0x<hex>`: the content an output holds (`shadow`), or what an input shows now.
+    /// `None` while a periodic capture runs: it owns the machine, and its samples come with
+    /// `shift read` and the event stream, not with `shift get`.
+    pub value: Option<String>,
+    /// The value is the shadow an output holds, not a read back from the part.
+    pub shadow: bool,
+}
+
+/// The state of the shift register `instance`; `get` reads its value (`shift get`).
+fn shift_state_of(
+    instance: &FnInstance,
+    get: impl FnOnce() -> Result<ShiftValue, String>,
+) -> Result<ShiftStateView, String> {
+    match instance.kind {
+        FnKind::ShiftInPer if instance.running => Ok(ShiftStateView {
+            running: true,
+            bits: None,
+            value: None,
+            shadow: false,
+        }),
+        FnKind::ShiftIn | FnKind::ShiftInPer | FnKind::ShiftOut => {
+            let got = get()?;
+            Ok(ShiftStateView {
+                running: instance.running,
+                bits: Some(got.bits),
+                value: Some(shift_value_text(got.bits, &got.value)),
+                shadow: got.shadow,
+            })
+        }
+        _ => Err(format!(
+            "{} is a {} instance, not a shift register",
+            instance.id,
+            instance.kind.as_str()
         )),
     }
 }
@@ -942,13 +1048,7 @@ pub async fn fn_start(
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let conn = inner.conn()?;
-        match kind {
-            ControlKind::Pwm => conn.pwm_start(&ids),
-            ControlKind::Servo => conn.servo_start(&ids),
-            ControlKind::Clk => conn.clk_start(&ids, &tcapi_sdk::ClkStart::default()),
-        }
-        .map_err(err)
+        control_start(inner.conn()?, kind, &ids).map_err(err)
     })
     .await
 }
@@ -964,13 +1064,7 @@ pub async fn fn_stop(
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let conn = inner.conn()?;
-        match kind {
-            ControlKind::Pwm => conn.pwm_stop(&ids),
-            ControlKind::Servo => conn.servo_stop(&ids),
-            ControlKind::Clk => conn.clk_stop(&ids),
-        }
-        .map_err(err)
+        control_stop(inner.conn()?, kind, &ids).map_err(err)
     })
     .await
 }
@@ -990,10 +1084,53 @@ pub async fn fn_state(
             ControlKind::Pwm => conn.pwm_state(&id),
             ControlKind::Servo => conn.servo_state(&id),
             ControlKind::Clk => conn.clk_state(&id),
+            ControlKind::Shift => {
+                return Err(
+                    "a shift register has no single value to read: use shift_state".to_string(),
+                )
+            }
         }
         .map_err(err)
     })
     .await
+}
+
+/// `shift set <id> [bits=<n>] value=0x<hex>`: shift a value out of an output register and latch
+/// it. `value` is `0x` and hex digits.
+#[tauri::command]
+pub async fn shift_set(
+    state: State<'_, SharedState>,
+    id: String,
+    bits: Option<u16>,
+    value: String,
+) -> Result<(), String> {
+    let bytes = shift_value_bytes(&value)?;
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| {
+        inner.conn()?.shift_set(&id, bits, &bytes).map_err(err)
+    })
+    .await
+}
+
+/// Whether the shift register `id` runs and the value it holds or shows.
+#[tauri::command]
+pub async fn shift_state(
+    state: State<'_, SharedState>,
+    id: String,
+) -> Result<ShiftStateView, String> {
+    let shared = state.inner().clone();
+    with_state(shared, move |inner| read_shift_state(inner.conn()?, &id)).await
+}
+
+/// The state of the shift register `id` of the map the device runs (`map fn`, then `shift get`
+/// unless a periodic capture owns the machine).
+fn read_shift_state(conn: &mut Connection, id: &str) -> Result<ShiftStateView, String> {
+    let instances = conn.map_fn().map_err(err)?;
+    let instance = instances
+        .iter()
+        .find(|f| f.id == id)
+        .ok_or_else(|| format!("no function instance {id} in the map"))?;
+    shift_state_of(instance, || conn.shift_get(id).map_err(err))
 }
 
 // --- utility ---
@@ -1453,6 +1590,127 @@ mod tests {
         let e = parse_control_kind("spi").unwrap_err();
         assert!(e.contains("spi"), "{e}");
     }
+
+    #[test]
+    fn the_shift_kinds_are_one_control_kind() {
+        for kind in ["shift", "shift_in", "shift_in_per", "shift_out"] {
+            assert_eq!(
+                parse_control_kind(kind).unwrap(),
+                ControlKind::Shift,
+                "{kind}"
+            );
+        }
+        let e = parse_control_kind("uart").unwrap_err();
+        assert!(e.contains("uart") && e.contains("shift"), "{e}");
+    }
+
+    #[test]
+    fn a_shift_value_is_hex_digits_that_become_big_endian_bytes() {
+        assert_eq!(shift_value_bytes("0xABCD").unwrap(), [0xab, 0xcd]);
+        assert_eq!(shift_value_bytes("0X0a").unwrap(), [0x0a]);
+        // An odd count of digits is padded with a leading zero.
+        assert_eq!(shift_value_bytes("0x1ABCD").unwrap(), [0x01, 0xab, 0xcd]);
+        for bad in ["", "ABCD", "0x", "0xZZ", "0x-1", "0x 1", "0x12G"] {
+            let e = shift_value_bytes(bad).unwrap_err();
+            assert!(e.contains("hex"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_shift_value_prints_as_many_digits_as_its_width_needs() {
+        assert_eq!(shift_value_text(16, &[0xab, 0xcd]), "0xABCD");
+        assert_eq!(shift_value_text(8, &[0x05]), "0x05");
+        // The bytes of a width of 12 bits are padded to whole bytes: the leading zero digit goes.
+        assert_eq!(shift_value_text(12, &[0x0a, 0xbc]), "0xABC");
+        assert_eq!(shift_value_text(1, &[0x01]), "0x1");
+        assert_eq!(
+            shift_value_text(33, &[0x01, 0xab, 0xcd, 0x00, 0x01]),
+            "0x1ABCD0001"
+        );
+    }
+
+    fn instance(kind: &str, running: bool) -> FnInstance {
+        FnInstance {
+            id: "x0".to_string(),
+            kind: FnKind::from_name(kind),
+            signals: Vec::new(),
+            running,
+        }
+    }
+
+    fn value(bits: u16, bytes: &[u8], shadow: bool) -> ShiftValue {
+        ShiftValue {
+            bits,
+            value: bytes.to_vec(),
+            shadow,
+        }
+    }
+
+    #[test]
+    fn the_state_of_a_shift_output_is_its_shadow_and_whether_it_runs() {
+        let state = shift_state_of(&instance("shift_out", true), || {
+            Ok(value(16, &[0xab, 0xcd], true))
+        })
+        .unwrap();
+        assert_eq!(
+            state,
+            ShiftStateView {
+                running: true,
+                bits: Some(16),
+                value: Some("0xABCD".to_string()),
+                shadow: true,
+            }
+        );
+        let stopped = shift_state_of(&instance("shift_out", false), || {
+            Ok(value(8, &[0x05], true))
+        })
+        .unwrap();
+        assert!(!stopped.running);
+    }
+
+    #[test]
+    fn the_state_of_a_one_shot_input_is_a_capture() {
+        let state = shift_state_of(&instance("shift_in", false), || {
+            Ok(value(8, &[0xa5], false))
+        })
+        .unwrap();
+        assert_eq!(state.value.as_deref(), Some("0xA5"));
+        assert!(!state.shadow);
+    }
+
+    #[test]
+    fn a_running_periodic_capture_owns_the_machine_so_its_state_has_no_value() {
+        let state = shift_state_of(&instance("shift_in_per", true), || {
+            panic!("shift get would be refused with BUSY while the capture runs")
+        })
+        .unwrap();
+        assert_eq!(
+            state,
+            ShiftStateView {
+                running: true,
+                bits: None,
+                value: None,
+                shadow: false,
+            }
+        );
+        // Stopped, it captures once like a one-shot input.
+        let stopped = shift_state_of(&instance("shift_in_per", false), || {
+            Ok(value(16, &[0x12, 0x34], false))
+        })
+        .unwrap();
+        assert_eq!(stopped.value.as_deref(), Some("0x1234"));
+    }
+
+    #[test]
+    fn the_state_of_another_kind_is_refused_and_a_read_failure_is_passed_on() {
+        let e = shift_state_of(&instance("pwm", false), || Ok(value(8, &[0], false))).unwrap_err();
+        assert!(e.contains("pwm") && e.contains("shift"), "{e}");
+        let e = shift_state_of(&instance("shift_in", false), || {
+            Err("device error: BUSY".into())
+        })
+        .unwrap_err();
+        assert_eq!(e, "device error: BUSY");
+    }
 }
 
 /// The safety command bodies against a fake device on a PTY: what the
@@ -1463,13 +1721,10 @@ mod tests {
 #[cfg(all(test, unix))]
 mod safety_flow_tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
-
-    use serialport::{SerialPort, TTYPort};
 
     /// What the fake firmware keeps: the safety settings, every command it
     /// was sent (handshake and pings excluded) and the commands it refuses.
@@ -1539,8 +1794,7 @@ mod safety_flow_tests {
 
     struct FakeFirmware {
         model: Arc<Mutex<DeviceModel>>,
-        stop: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
+        _device: crate::fake_device::FakeDevice,
     }
 
     impl FakeFirmware {
@@ -1553,67 +1807,18 @@ mod safety_flow_tests {
         }
     }
 
-    impl Drop for FakeFirmware {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(t) = self.thread.take() {
-                drop(t.join());
-            }
-        }
-    }
-
     /// A connection to a fake device holding `model`.
     fn open(model: DeviceModel) -> (Connection, FakeFirmware) {
-        // `TTYPort::pair` goes through the thread-unsafe `ptsname`.
-        static PAIR_LOCK: Mutex<()> = Mutex::new(());
-        let (mut master, slave) = {
-            let _guard = PAIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            TTYPort::pair().expect("PTY pair")
-        };
         let model = Arc::new(Mutex::new(model));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = std::thread::spawn({
+        let (conn, device) = crate::fake_device::open({
             let model = Arc::clone(&model);
-            let stop = Arc::clone(&stop);
-            move || {
-                master
-                    .set_timeout(Duration::from_millis(20))
-                    .expect("set_timeout");
-                let mut acc: Vec<u8> = Vec::new();
-                let mut chunk = [0u8; 256];
-                while !stop.load(Ordering::Relaxed) {
-                    match master.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            acc.extend_from_slice(&chunk[..n]);
-                            while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
-                                let line: Vec<u8> = acc.drain(..=pos).collect();
-                                let cmd = String::from_utf8_lossy(&line)
-                                    .trim_end_matches(['\r', '\n'])
-                                    .to_string();
-                                if cmd.is_empty() {
-                                    continue;
-                                }
-                                let lines = answer(&mut model.lock().unwrap(), &cmd);
-                                let wire: String =
-                                    lines.iter().map(|l| format!("{l}\r\n")).collect();
-                                master.write_all(wire.as_bytes()).expect("mock write");
-                            }
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                        Err(_) => break,
-                    }
-                }
-            }
+            move |cmd| answer(&mut model.lock().unwrap(), cmd)
         });
-        let mut conn = Connection::from_port(Box::new(slave)).expect("connect");
-        conn.set_timeout(Duration::from_millis(500));
         (
             conn,
             FakeFirmware {
                 model,
-                stop,
-                thread: Some(thread),
+                _device: device,
             },
         )
     }
@@ -2237,5 +2442,121 @@ mod map_flow_tests {
         let message = conn.map_get().map_err(err).unwrap_err();
         assert!(message.starts_with("old wire firmware: "), "{message}");
         assert!(message.contains("v=2"), "{message}");
+    }
+}
+
+/// The run controls and the instance list against a fake device on a PTY: the commands a kind is
+/// sent and what the state of a shift register is made of.
+#[cfg(all(test, unix))]
+mod fn_flow_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A device with one shift output (`leds0`, running, holding 0xABCD), one periodic input
+    /// (`keyp`) and a one-shot input (`keys0`); records every command after the handshake.
+    fn device(
+        keyp_running: bool,
+    ) -> (
+        Connection,
+        Arc<Mutex<Vec<String>>>,
+        crate::fake_device::FakeDevice,
+    ) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (conn, device) = crate::fake_device::open({
+            let log = Arc::clone(&log);
+            move |cmd| {
+                if cmd == "version" {
+                    return vec!["OK fw=0.1.3 proto=2".to_string()];
+                }
+                log.lock().unwrap().push(cmd.to_string());
+                match cmd {
+                    "map fn" => vec![
+                        "OK count=3".to_string(),
+                        "  fn=keys0 kind=shift_in clk=GP10 data=GP11 load=GP12 running=0"
+                            .to_string(),
+                        format!(
+                            "  fn=keyp kind=shift_in_per clk=GP14 data=GP15 load=GP16 running={}",
+                            u8::from(keyp_running)
+                        ),
+                        "  fn=leds0 kind=shift_out clk=GP17 data=GP18 latch=GP19 running=1"
+                            .to_string(),
+                    ],
+                    "shift get leds0" => vec!["OK bits=16 value=0xABCD source=shadow".to_string()],
+                    "shift get keys0" => vec!["OK bits=8 value=0xA5".to_string()],
+                    "shift get keyp" => vec!["OK bits=8 value=0x5A".to_string()],
+                    "shift start ghost" => vec!["ERR BAD_PARAM fn=ghost".to_string()],
+                    c if c.starts_with("shift start ") || c.starts_with("shift stop ") => {
+                        vec!["OK".to_string()]
+                    }
+                    _ => vec!["ERR UNKNOWN_CMD".to_string()],
+                }
+            }
+        });
+        (conn, log, device)
+    }
+
+    fn sent(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_shift_register_starts_and_stops_one_instance_after_the_other() {
+        let (mut conn, log, _device) = device(false);
+        control_start(&mut conn, ControlKind::Shift, &["leds0", "keyp"]).unwrap();
+        control_stop(&mut conn, ControlKind::Shift, &["leds0", "keyp"]).unwrap();
+        assert_eq!(
+            sent(&log),
+            [
+                "shift start leds0",
+                "shift start keyp",
+                "shift stop leds0",
+                "shift stop keyp"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_refused_start_ends_the_run_and_says_why() {
+        let (mut conn, log, _device) = device(false);
+        let e = control_start(&mut conn, ControlKind::Shift, &["ghost", "leds0"]).unwrap_err();
+        assert!(err(e).contains("BAD_PARAM"), "the refusal is named");
+        assert_eq!(
+            sent(&log),
+            ["shift start ghost"],
+            "nothing is started after it"
+        );
+    }
+
+    #[test]
+    fn the_state_of_an_output_reads_its_shadow_and_follows_the_map_for_running() {
+        let (mut conn, log, _device) = device(false);
+        let state = read_shift_state(&mut conn, "leds0").unwrap();
+        assert_eq!(
+            state,
+            ShiftStateView {
+                running: true,
+                bits: Some(16),
+                value: Some("0xABCD".to_string()),
+                shadow: true,
+            }
+        );
+        assert_eq!(sent(&log), ["map fn", "shift get leds0"]);
+    }
+
+    #[test]
+    fn the_state_of_a_running_capture_does_not_ask_the_device_for_a_value() {
+        let (mut conn, log, _device) = device(true);
+        let state = read_shift_state(&mut conn, "keyp").unwrap();
+        assert!(state.running && state.value.is_none());
+        assert_eq!(sent(&log), ["map fn"], "shift get would be BUSY");
+    }
+
+    #[test]
+    fn the_state_of_an_instance_that_is_not_in_the_map_says_so() {
+        let (mut conn, _log, _device) = device(false);
+        let e = read_shift_state(&mut conn, "ghost").unwrap_err();
+        assert!(e.contains("ghost"), "{e}");
+        let e = read_shift_state(&mut conn, "nothing").unwrap_err();
+        assert!(e.contains("no function instance"), "{e}");
     }
 }

@@ -43,6 +43,16 @@ import {
 } from "./features";
 import { PIN_MAP_DEFAULT, type WirePinMap } from "./pinmap";
 import { VALID_DIO_MASK } from "./pins";
+import {
+  isShiftKind,
+  SHIFT_KINDS,
+  ShiftFault,
+  ShiftUnsupported,
+  ShiftWorld,
+  type FnView,
+  type PartSetup,
+  type ShiftExpectation,
+} from "./mock-shift";
 import { encodeTsLine, type TimeKindCode, type TsEvent } from "./ts-block";
 
 export const FW_VERSION = "0.1.3";
@@ -234,10 +244,13 @@ interface Draft {
 export type MapFault = "map_no_resource" | "map_bad_map" | "map_busy";
 
 /// The kinds of function instance the model carries in a map and answers
-/// `set` / `start` / `stop` / `state` for. The other kinds need the
-/// allocator of the firmware (engines, DMA channels, buffer); a map with one
-/// is refused as not modelled.
-const INSTANCE_KINDS: readonly string[] = ["pwm", "servo", "clk", "clk_count"];
+/// `set` / `start` / `stop` / `state` for (the shift registers have their own
+/// commands: mock-shift.ts).
+const INSTANCE_KINDS: readonly string[] = ["pwm", "servo", "clk", "clk_count", ...SHIFT_KINDS];
+/// The kinds a map may hold and `map fn` lists without the model driving them:
+/// the bus kinds need the allocator of the firmware (engines, DMA channels,
+/// buffer) and have no commands here. Any other kind is refused as not modelled.
+const LISTED_KINDS: readonly string[] = ["spi", "i2c", "uart"];
 
 /// One block of the event stream that has not left yet.
 interface StreamState {
@@ -386,6 +399,25 @@ function fnRow(fn: FnInstance): string {
     .filter((m): m is RegExpExecArray => m !== null)
     .map((m) => `${m[1] === "pin" ? "out" : m[1]}=GP${Number(m[2])}`);
   return [`fn=${fn.id}`, `kind=${fn.kind}`, ...signals, `running=${fn.running ? 1 : 0}`].join(" ");
+}
+
+/// Whether the items of a section make the instance start with the map.
+function autostartOf(spec: string): boolean {
+  return spec.split(";").includes("autostart=true");
+}
+
+/// An instance as the shift register model needs it: the pin of each signal and the sampling
+/// period of its map.
+function fnView(fn: FnInstance): FnView {
+  const signals = new Map<string, number>();
+  let periodNs = 0;
+  for (const item of fn.spec.split(";")) {
+    const pin = /^(\w+)=GP(\d+)$/i.exec(item);
+    if (pin) signals.set(pin[1], Number(pin[2]));
+    const period = /^period_ns=(\d+)$/.exec(item);
+    if (period) periodNs = Number(period[1]);
+  }
+  return { id: fn.id, kind: fn.kind, signals, periodNs };
 }
 
 /// The one error line of a pin two owners claim: `pin=7 owner=fn.pwm0`.
@@ -594,6 +626,13 @@ export class MockDeviceCore {
   /// Function instances of the active map. Only their identity, pins and
   /// run state are modelled (no allocator, no engines): see `INSTANCE_KINDS`.
   private fns: FnInstance[] = [];
+  /// The instances of the map saved in flash (`map save`): restored at boot.
+  private flashFns: FnInstance[] = [];
+  /// The shift register instances and the parts on their wires.
+  private readonly shift = new ShiftWorld({
+    nowNs: () => this.nowNs,
+    ticksAt,
+  });
   /// An error the next `map check` / `map commit` answers once
   /// (`armMapFault`), as the simulator's `~ fault map_*` does.
   private mapFault: MapFault | null = null;
@@ -701,6 +740,26 @@ export class MockDeviceCore {
     return this.fns.length;
   }
 
+  /// Hangs a shift register part on the wires of a clock pin, or changes it (the harness of
+  /// the golden `~ shift_part`).
+  setupShiftPart(setup: PartSetup): void {
+    this.shift.setupPart(setup);
+  }
+
+  /// What does not match `expect` on the wires and the part of a clock pin (the golden
+  /// `~ expect_shift`); empty when it all does.
+  checkShift(expect: ShiftExpectation): string[] {
+    return this.shift.check(expect);
+  }
+
+  /// Sets what the parallel inputs of the shift register instance `id` hold, as `0x<hex>`
+  /// (the instance has no real part on its wires in the app).
+  driveShiftInput(id: string, value: string): void {
+    const fn = this.fns.find((f) => f.id === id);
+    if (fn === undefined) throw new RangeError(`no function instance ${id}`);
+    this.shift.driveInput(id, fnView(fn), value);
+  }
+
   private logicalInputs(): number {
     return ((this.phys ^ this.map.in_polarity) & this.inputMask()) >>> 0;
   }
@@ -720,7 +779,13 @@ export class MockDeviceCore {
     this.usbsafe = false;
     this.groups = [];
     this.lastOkNs = this.nowNs;
-    this.applyMap(this.flashMap ?? PIN_MAP_DEFAULT);
+    // The drivers are gone; the parts on the wires stay.
+    this.shift.powerCycle();
+    // A saved map restores the instances, not what they were doing: only `autostart=true` starts.
+    this.applyMap(
+      this.flashMap ?? PIN_MAP_DEFAULT,
+      this.flashFns.map((fn) => ({ ...fn, running: autostartOf(fn.spec) })),
+    );
   }
 
   /// Restart the device with `cause` (the `reset` command, or a restart from
@@ -783,6 +848,9 @@ export class MockDeviceCore {
       this.patLoops = 0;
     }
     this.setLatch(this.map.out_default);
+    // The shift registers: captures stop, the output enables go to their disabled levels.
+    this.shift.safeState();
+    this.syncShiftRunning();
   }
 
   /// A single sync pulse on GP28 that nobody counts on: a slave hears it only
@@ -825,6 +893,7 @@ export class MockDeviceCore {
     }
     this.nowNs = targetNs;
     this.pollStream();
+    this.pollShift();
   }
 
   /// Virtual time at which the watchdog trips, `Infinity` when it cannot
@@ -1046,7 +1115,14 @@ export class MockDeviceCore {
     // leaves at the next poll.
     if (this.stream && this.stream.pending.length > 0) this.sendStreamBlock(false, true);
     this.map = { ...map };
+    // The driver of an instance that is gone or changed is given back; one that is unchanged keeps
+    // what it holds.
+    const unchanged = new Set(
+      fns.filter((fn) => this.fns.some((old) => old.id === fn.id && old.spec === fn.spec)).map((fn) => fn.id),
+    );
+    this.shift.retain(unchanged);
     this.fns = fns;
+    this.syncShiftRunning();
     this.latch = (map.out_default & map.direction) >>> 0;
     this.steps = [];
     this.patState = "idle";
@@ -1197,6 +1273,8 @@ export class MockDeviceCore {
       case "servo":
       case "clk":
         return this.instanceCommand(cmd, args);
+      case "shift":
+        return this.shiftCommand(args);
       default:
         throw new DeviceError("UNKNOWN_CMD");
     }
@@ -1377,6 +1455,7 @@ export class MockDeviceCore {
       case "save":
         noArgs(rest);
         this.flashMap = { ...this.map };
+        this.flashFns = this.fns.map((fn) => ({ ...fn }));
         return ["OK"];
       case "default":
         noArgs(rest);
@@ -1424,10 +1503,12 @@ export class MockDeviceCore {
     const draft = this.draft;
     if (!draft || draft.rows.some((row) => row === undefined)) throw new DeviceError("BAD_PARAM");
     const parsed = parseDraft(draft.rows.join(";"));
-    const unknown = parsed.fns.find((fn) => !INSTANCE_KINDS.includes(fn.kind));
+    const unknown = parsed.fns.find(
+      (fn) => !INSTANCE_KINDS.includes(fn.kind) && !LISTED_KINDS.includes(fn.kind),
+    );
     if (unknown) {
       throw new UnsupportedCommand(
-        `function kind ${unknown.kind} needs the allocator of the firmware and is not modelled`,
+        `function kind ${unknown.kind} is not modelled`,
       );
     }
     if (this.groups.some((g) => (g & ~parsed.map.direction) !== 0)) throw badMap("excl");
@@ -1502,6 +1583,42 @@ export class MockDeviceCore {
   }
 
   // ------------------------------------------------- function instances
+
+  /// `shift cfg|get|set|update|start|stop|read <id> ...` (mock-shift.ts).
+  private shiftCommand(args: string[]): string[] {
+    try {
+      return this.shift.command(args, {
+        instance: (id) => {
+          const fn = this.fns.find((f) => f.id === id);
+          return fn === undefined ? undefined : fnView(fn);
+        },
+        failsafe: this.failsafe,
+        streaming: this.stream !== null,
+      });
+    } catch (e) {
+      if (e instanceof ShiftFault) throw new DeviceError(e.code, e.data);
+      if (e instanceof ShiftUnsupported) throw new UnsupportedCommand(e.message);
+      throw e;
+    } finally {
+      this.syncShiftRunning();
+    }
+  }
+
+  /// Services the captures: the changes they found leave as `! SHIFT_CHANGE`.
+  private pollShift(): void {
+    for (const line of this.shift.poll()) this.push(line);
+    this.syncShiftRunning();
+  }
+
+  /// The run state of a shift register instance is the one of its driver; an instance the map
+  /// starts (`autostart = true`) and that has no driver yet gets one.
+  private syncShiftRunning(): void {
+    for (const fn of this.fns) {
+      if (!isShiftKind(fn.kind)) continue;
+      if (this.shift.hasDriver(fn.id)) fn.running = this.shift.isRunning(fn.id) === true;
+      else if (fn.running) fn.running = this.shift.autostart(fnView(fn));
+    }
+  }
 
   /// `pwm|servo|clk set|start|stop|state <id>...` of the kinds the model
   /// carries. The answers are the ideal ones (the value in effect is the one
@@ -1601,6 +1718,11 @@ export class MockDeviceCore {
     if (this.inputMask() === 0) throw new DeviceError("NO_RESOURCE");
     // A host that armed the timestamp engine itself keeps it.
     if (this.tsArmed) throw new DeviceError("BUSY");
+    if (this.shift.runsStreamedCapture()) {
+      throw new UnsupportedCommand(
+        "a running shift capture that keeps its samples rides the stream as shift blocks, which the model does not make",
+      );
+    }
     if (!this.stream) {
       this.streamMaxUsed = 0;
       this.startStream();

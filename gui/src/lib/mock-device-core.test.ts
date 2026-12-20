@@ -287,12 +287,12 @@ describe("feature bits", () => {
   });
 });
 
-describe("function instances in a map (beyond the golden transcripts)", () => {
-  function stage(dev: MockDeviceCore, draft: string) {
-    expect(dev.execute("map stage count=1")).toEqual(["OK"]);
-    expect(dev.execute(`map stage row=0 of=1 data=${draft}`)).toEqual(["OK"]);
-  }
+function stage(dev: MockDeviceCore, draft: string) {
+  expect(dev.execute("map stage count=1")).toEqual(["OK"]);
+  expect(dev.execute(`map stage row=0 of=1 data=${draft}`)).toEqual(["OK"]);
+}
 
+describe("function instances in a map (beyond the golden transcripts)", () => {
   it("sets, starts, reads and stops a pwm instance of the map", () => {
     const dev = new MockDeviceCore();
     stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP7");
@@ -331,9 +331,17 @@ describe("function instances in a map (beyond the golden transcripts)", () => {
     expect(dev.execute("map commit force")).toEqual(["OK count=1", "  fn=pwm0 state=changed"]);
   });
 
-  it("refuses a kind that needs the firmware's allocator as not modelled", () => {
+  it("holds a bus kind in the map and lists it, without driving it", () => {
     const dev = new MockDeviceCore();
     stage(dev, "version=3;[fn.u0];kind=uart;tx=GP9;rx=GP10");
+    expect(dev.execute("map commit")).toEqual(["OK count=1", "  fn=u0 state=added"]);
+    expect(dev.execute("map fn")).toEqual(["OK count=1", "  fn=u0 kind=uart tx=GP9 rx=GP10 running=0"]);
+    expect(dev.execute("uart state u0")).toEqual(["ERR UNKNOWN_CMD"]);
+  });
+
+  it("refuses a kind the model does not know as not modelled", () => {
+    const dev = new MockDeviceCore();
+    stage(dev, "version=3;[fn.u0];kind=x_unknown;tx=GP9");
     expect(() => dev.execute("map commit")).toThrow(/not modelled/);
   });
   it("map fn lists the instances in the order of the map, with their pins and run state", () => {
@@ -357,5 +365,222 @@ describe("function instances in a map (beyond the golden transcripts)", () => {
     // It follows the state of the instances and changes nothing.
     dev.execute("pwm start pwm0");
     expect(dev.execute("map fn")[1]).toBe("  fn=pwm0 kind=pwm out=GP7 running=1");
+  });
+});
+
+describe("shift register instances (beyond the golden transcripts)", () => {
+  /// A device whose map holds one instance of each shift kind (GP10-12 / GP14-16 / GP17-21).
+  function shiftDevice(extra = ""): MockDeviceCore {
+    const dev = new MockDeviceCore();
+    stage(
+      dev,
+      "version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11;load=GP12;;" +
+        "[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16;;" +
+        `[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20;clear=GP21${extra}`,
+    );
+    expect(dev.execute("map commit")[0]).toBe("OK count=3");
+    return dev;
+  }
+
+  it("lists the shift instances in map fn with their signals and run state", () => {
+    const dev = shiftDevice();
+    expect(dev.execute("map fn")).toEqual([
+      "OK count=3",
+      "  fn=keys0 kind=shift_in clk=GP10 data=GP11 load=GP12 running=0",
+      "  fn=keyp kind=shift_in_per clk=GP14 data=GP15 load=GP16 running=0",
+      "  fn=leds0 kind=shift_out clk=GP17 data=GP18 latch=GP19 oe=GP20 clear=GP21 running=0",
+    ]);
+    dev.execute("shift set leds0 value=0x5A");
+    expect(dev.execute("map fn")[3]).toContain("running=1");
+    dev.execute("shift stop leds0");
+    expect(dev.execute("map fn")[3]).toContain("running=0");
+  });
+
+  it("reads the value the app drives into an input", () => {
+    const dev = shiftDevice();
+    dev.driveShiftInput("keys0", "0xA5");
+    expect(dev.execute("shift get keys0")).toEqual(["OK bits=8 value=0xA5"]);
+    dev.driveShiftInput("keys0", "0x3C");
+    expect(dev.execute("shift get keys0")).toEqual(["OK bits=8 value=0x3C"]);
+    // An output has no inputs to drive.
+    expect(() => dev.driveShiftInput("leds0", "0x1")).toThrow();
+    expect(() => dev.driveShiftInput("ghost", "0x1")).toThrow(RangeError);
+  });
+
+  it("answers an unwired input with zeros", () => {
+    const dev = shiftDevice();
+    expect(dev.execute("shift get keys0")).toEqual(["OK bits=8 value=0x00"]);
+  });
+
+  it("keeps an output's content across a stop and sends it again at the next start", () => {
+    const dev = shiftDevice();
+    dev.execute("shift set leds0 value=0xA5");
+    dev.execute("shift stop leds0");
+    expect(dev.execute("shift get leds0")).toEqual(["OK bits=8 value=0xA5 source=shadow"]);
+    expect(dev.execute("shift start leds0")).toEqual(["OK"]);
+    expect(dev.execute("shift start leds0")).toEqual(["ERR BUSY"]);
+  });
+
+  it("stops a running output and a capture with outputs reset", () => {
+    const dev = shiftDevice();
+    dev.execute("shift set leds0 value=0xFF");
+    dev.execute("shift start keyp period_us=1000");
+    expect(dev.execute("map fn").filter((l) => l.includes("running=1"))).toHaveLength(2);
+    dev.execute("outputs reset");
+    expect(dev.execute("map fn").filter((l) => l.includes("running=1"))).toHaveLength(0);
+  });
+
+  it("refuses to change a running instance of a map without force, and gives its driver back", () => {
+    const dev = shiftDevice();
+    dev.execute("shift set leds0 value=0xFF");
+    stage(dev, "version=3;[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20");
+    expect(dev.execute("map commit")[0]).toBe("ERR BUSY fn=leds0");
+    expect(dev.execute("map commit force")[0]).toBe("OK count=3");
+    // The instance is new: it starts from its defaults, and its content is gone.
+    expect(dev.execute("shift get leds0")).toEqual(["OK bits=8 value=0x00 source=shadow"]);
+    expect(dev.execute("map fn")[1]).toContain("running=0");
+  });
+
+  it("keeps the driver of an instance the next commit leaves unchanged", () => {
+    const dev = shiftDevice();
+    dev.execute("shift cfg leds0 bits=16");
+    dev.execute("shift set leds0 value=0xABCD");
+    stage(
+      dev,
+      "version=3;[fn.keys0];kind=shift_in;clk=GP10;data=GP11;load=GP12;;" +
+        "[fn.keyp];kind=shift_in_per;clk=GP14;data=GP15;load=GP16;;" +
+        "[fn.leds0];kind=shift_out;clk=GP17;data=GP18;latch=GP19;oe=GP20;clear=GP21",
+    );
+    expect(dev.execute("map commit")[1]).toBe("  fn=keys0 state=unchanged");
+    expect(dev.execute("shift get leds0")).toEqual(["OK bits=16 value=0xABCD source=shadow"]);
+  });
+
+  it("restores the saved instances at a restart and starts only what autostarts", () => {
+    const dev = shiftDevice();
+    dev.execute("shift set leds0 value=0xFF");
+    dev.execute("map save");
+    dev.reboot("por");
+    expect(dev.execute("map fn")[3]).toContain("running=0");
+    expect(dev.execute("shift get leds0")).toEqual(["OK bits=8 value=0x00 source=shadow"]);
+  });
+
+  it("starts an autostart output at the boot with all bits zero", () => {
+    const dev = shiftDevice(";autostart=true");
+    expect(dev.execute("map fn")[3]).toContain("running=1");
+    dev.execute("map save");
+    dev.reboot("por");
+    expect(dev.execute("map fn")[3]).toContain("running=1");
+  });
+
+  it("pushes ! SHIFT_CHANGE for a notify-mode capture and nothing without a change", () => {
+    const dev = shiftDevice();
+    dev.driveShiftInput("keyp", "0x5A");
+    dev.execute("shift start keyp period_us=1000 notify_on_change=true stable_reads=2");
+    dev.advance(1_500_000);
+    expect(dev.takeEvents()).toEqual(["! SHIFT_CHANGE fn=keyp value=0x5A changed=0xFF t=150000"]);
+    dev.advance(5_000_000);
+    expect(dev.takeEvents()).toEqual([]);
+    dev.driveShiftInput("keyp", "0x5B");
+    dev.advance(5_000_000);
+    expect(dev.takeEvents()).toEqual(["! SHIFT_CHANGE fn=keyp value=0x5B changed=0x01 t=1200000"]);
+  });
+
+  it("does not drop a sample of a stopped capture that was made before the stop", () => {
+    const dev = shiftDevice();
+    dev.driveShiftInput("keyp", "0x5A");
+    dev.execute("shift start keyp period_us=1000");
+    dev.advance(2_500_000);
+    dev.execute("shift stop keyp");
+    dev.advance(10_000_000);
+    expect(dev.execute("shift read keyp")).toEqual([
+      "OK count=3 overflow=0",
+      "  bits=8 value=0x5A t=0 k=0",
+      "  bits=8 value=0x5A t=150000 k=1",
+      "  bits=8 value=0x5A t=300000 k=2",
+    ]);
+  });
+
+  it("says a capture that keeps its samples cannot ride the stream, instead of answering wrongly", () => {
+    const dev = shiftDevice();
+    dev.execute("subscribe on");
+    expect(() => dev.execute("shift start keyp period_us=1000")).toThrow(/shift blocks/);
+    // A notify-mode capture rides the stream as events and is fine.
+    expect(dev.execute("shift start keyp period_us=1000 notify_on_change=true")).toEqual(["OK"]);
+    dev.execute("shift stop keyp");
+    dev.execute("subscribe off");
+    // A key left out keeps the last start's: the notification is turned off by saying so.
+    dev.execute("shift start keyp period_us=1000 notify_on_change=false");
+    expect(() => dev.execute("subscribe on")).toThrow(/shift blocks/);
+  });
+
+  it("refuses what drives a part while the failsafe is latched, and answers the rest", () => {
+    const dev = shiftDevice();
+    dev.execute("wdog 100");
+    dev.advance(150_000_000);
+    expect(dev.execute("shift set leds0 value=0x1")).toEqual(["ERR FAILSAFE"]);
+    expect(dev.execute("shift update leds0 bit=0 value=1")).toEqual(["ERR FAILSAFE"]);
+    expect(dev.execute("shift start leds0")).toEqual(["ERR FAILSAFE"]);
+    expect(dev.execute("shift get leds0")[0]).toBe("OK bits=8 value=0x00 source=shadow");
+    expect(dev.execute("shift stop leds0")).toEqual(["OK"]);
+  });
+
+  it("reports what the programs make of a configuration (ported plan arithmetic)", () => {
+    const dev = shiftDevice();
+    expect(dev.execute("shift cfg keys0")[0]).toBe(
+      "OK bits=8 bit_order=msb_first clk_idle=low sample_edge=rising clk_freq_hz=1000000 actual_hz=1000000 " +
+        "preload=true latch_polarity=active_low latch_width_cycles=15 latch_to_clock_cycles=95",
+    );
+    // A 10 MHz clock is 15 cycles a period: 7 + 8 ticks at divider 1.
+    expect(dev.execute("shift cfg keys0 clk_freq_hz=10000000")[0]).toContain("actual_hz=10000000");
+    // Outside 100 Hz .. 10 MHz, or a transfer that takes more than 20 ms, is refused.
+    expect(dev.execute("shift cfg keys0 clk_freq_hz=99")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("shift cfg keys0 clk_freq_hz=10000001")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("shift cfg keys0 bits=512 clk_freq_hz=100")).toEqual(["ERR BAD_PARAM"]);
+    // A refused request changes nothing.
+    expect(dev.execute("shift cfg keys0")[0]).toContain("bits=8 ");
+  });
+
+  it("refuses malformed requests without naming an instance, and unknown instances with it", () => {
+    const dev = shiftDevice();
+    for (const line of [
+      "shift set leds0 value=0xZZ",
+      "shift set leds0 value=0x100",
+      "shift set leds0 bits=0 value=0x0",
+      "shift set leds0 value=1",
+      "shift update leds0 bit=-1 value=1",
+      "shift read keyp max=0",
+      "shift read keyp max=x",
+      "shift start keyp period_us=1e3",
+    ]) {
+      expect(dev.execute(line), line).toEqual(["ERR BAD_PARAM"]);
+    }
+    expect(dev.execute("shift get ghost")).toEqual(["ERR BAD_PARAM fn=ghost"]);
+    expect(dev.execute("shift cfg ghost")).toEqual(["ERR BAD_PARAM fn=ghost"]);
+    expect(dev.execute("shift")).toEqual(["ERR UNKNOWN_CMD"]);
+  });
+
+  it("checks the wires of a part and says what differs", () => {
+    const dev = shiftDevice();
+    dev.setupShiftPart({ clk: 17, kind: "out", bits: 8 });
+    dev.execute("shift set leds0 value=0xA5");
+    expect(dev.checkShift({ clk: 17, out: "A5", enabled: true, transfers: 1, clocks: 8 })).toEqual([]);
+    const wrong = dev.checkShift({ clk: 17, out: "A4", enabled: false, transfers: 2, clearHigh: false });
+    expect(wrong).toHaveLength(4);
+    expect(wrong.join("\n")).toContain("out=0xA4, the part shows 0xA5");
+    expect(wrong.join("\n")).toContain("transfers=2, seen 1");
+    // No transfer on a pin that has no driver.
+    expect(dev.checkShift({ clk: 3, clocks: 1 })).toEqual(["expect_shift clk=3: no transfer was made on this pin"]);
+  });
+
+  it("refuses a part that cannot be made", () => {
+    const dev = shiftDevice();
+    expect(() => dev.setupShiftPart({ clk: 1, kind: "in" })).toThrow(/needs bits/);
+    expect(() => dev.setupShiftPart({ clk: 1, kind: "in", bits: 513 })).toThrow(/outside/);
+    expect(() => dev.setupShiftPart({ clk: 1, value: "0x1" })).toThrow(/no part/);
+    dev.setupShiftPart({ clk: 1, kind: "in", bits: 8 });
+    expect(() => dev.setupShiftPart({ clk: 1, bits: 16 })).toThrow(/set when it is made/);
+    expect(() => dev.setupShiftPart({ clk: 1, value: "0x1FF" })).toThrow(/does not fit/);
+    dev.setupShiftPart({ clk: 1, remove: true });
+    expect(() => dev.setupShiftPart({ clk: 1, value: "0x1" })).toThrow(/no part/);
   });
 });

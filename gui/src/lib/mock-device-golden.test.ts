@@ -11,6 +11,7 @@
 import { describe, expect, it } from "vitest";
 import { parseGolden, type GoldenCase } from "./golden";
 import { MockDeviceCore, type MapFault, type ResetCause, type UsbState } from "./mock-device-core";
+import type { PartSetup, ShiftExpectation } from "./mock-shift";
 
 const files = import.meta.glob<string>("../../../protocol/golden/*.txt", {
   query: "?raw",
@@ -29,6 +30,8 @@ const SUPPORTED_DIRECTIVES = new Set([
   "usb",
   "reboot",
   "fault",
+  "shift_part",
+  "expect_shift",
 ]);
 const UNSUPPORTED_REASON: Record<string, string> = {
   send_hex: "binary framing",
@@ -40,17 +43,29 @@ const UNSUPPORTED_REASON: Record<string, string> = {
 };
 
 /// Requests of the function-instance commands and of a map with function
-/// instances: the model has no allocator and no instance engines.
+/// instances: the model has no allocator and no engines of these kinds. The
+/// shift registers and the instance list (`map fn`) are modelled.
 const UNSUPPORTED_REQUESTS: readonly (readonly [RegExp, string])[] = [
-  [/^(shift|spi|i2c|bus|uart|seq|burst|xfer diag) /i, "function instance commands"],
+  [/^(spi|i2c|bus|uart|seq|burst|xfer diag) /i, "function instance commands"],
   [/^(pwm|servo|clk) /i, "pwm/servo/clk arithmetic of the firmware (pfn-pwm, pfn-servo, pfn-clk)"],
   [/\[target\./, "wirings (targets)"],
   [/period_ns=/, "the map's period_ns (pwm slice period)"],
-  [/kind=(spi|i2c|uart|shift_in|shift_in_per|shift_out|x_unknown)/, "function kinds that need the allocator"],
+  [/kind=x_unknown/, "a function kind the firmware does not know"],
 ];
 
 /// Why a case cannot be replayed on the model, or null if it can.
 function exclusionReason(c: GoldenCase): string | null {
+  // A periodic capture that keeps its samples rides the event stream as shift blocks (docs/30
+  // 14.12) while `subscribe on` runs; the model does not make the blocks.
+  const requests = c.items.flatMap((i) => (i.kind === "request" ? [i.line] : []));
+  if (requests.some((r) => /^subscribe on/i.test(r)) && requests.some((r) => /^shift start/i.test(r))) {
+    return "shift blocks of the event stream";
+  }
+  // The allocator of the firmware (PIO program space, engines) decides these refusals; only the
+  // ones the harness injects (`~ fault map_*`) are modelled.
+  const injects = c.items.some((i) => i.kind === "directive" && i.name === "fault");
+  const allocates = c.items.some((i) => i.kind === "request" && i.expect.some((l) => /resource=/.test(l)));
+  if (allocates && !injects) return "resource allocation of the firmware";
   for (const item of c.items) {
     if (item.kind === "vector") return "codec vector, not a replay transcript";
     // The flash write failure is the one injected fault the model lacks.
@@ -104,6 +119,69 @@ function parseResetCause(args: string): ResetCause {
   return m[1] as ResetCause;
 }
 
+/// `key=value` words of a directive.
+function keyValues(args: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const word of args.split(/\s+/).filter(Boolean)) {
+    const eq = word.indexOf("=");
+    if (eq <= 0) {
+      if (word === "remove") out.set("remove", "1");
+      else throw new Error(`directive word is not key=value: ${word}`);
+    } else out.set(word.slice(0, eq), word.slice(eq + 1));
+  }
+  return out;
+}
+
+function dirOf(value: string): "in" | "out" {
+  if (value === "in" || value === "out") return value;
+  throw new Error(`bad shift part kind: ${value}`);
+}
+
+function edgeOf(value: string): "rising" | "falling" {
+  if (value === "rising" || value === "falling") return value;
+  throw new Error(`bad edge: ${value}`);
+}
+
+function parseShiftPart(args: string): PartSetup {
+  const kv = keyValues(args);
+  const get = (key: string) => kv.get(key);
+  const first = get("first_visible");
+  const oe = get("oe");
+  return {
+    clk: Number(get("clk")),
+    kind: get("kind") === undefined ? undefined : dirOf(get("kind") as string),
+    bits: get("bits") === undefined ? undefined : Number(get("bits")),
+    value: get("value"),
+    firstVisible: first === undefined ? undefined : first === "1",
+    edge: get("edge") === undefined ? undefined : edgeOf(get("edge") as string),
+    oeActiveLow: oe === undefined ? undefined : oe === "low",
+    remove: kv.has("remove"),
+  };
+}
+
+function parseExpectShift(args: string): ShiftExpectation {
+  const kv = keyValues(args);
+  const num = (key: string) => (kv.has(key) ? Number(kv.get(key)) : undefined);
+  const level = (key: string) => (kv.has(key) ? kv.get(key) === "high" : undefined);
+  const flag = (key: string) => (kv.has(key) ? kv.get(key) === "1" : undefined);
+  const out = kv.get("out");
+  return {
+    clk: Number(kv.get("clk")),
+    clocks: num("clocks"),
+    transfers: num("transfers"),
+    latchEvents: num("latch_events"),
+    latchWidthCycles: num("latch_width_cycles"),
+    latchToClockCycles: num("latch_to_clock_cycles"),
+    freqHz: num("freq_hz"),
+    idleHigh: level("idle"),
+    latchActiveLow: kv.has("latch") ? kv.get("latch") === "low" : undefined,
+    out: out === undefined ? undefined : out.replace(/^0x/i, ""),
+    enabled: flag("enabled"),
+    clearHigh: level("clear"),
+    running: flag("running"),
+  };
+}
+
 /// Replay one case; returns the first mismatch or null.
 function replay(c: GoldenCase): string | null {
   const dev = new MockDeviceCore();
@@ -136,6 +214,13 @@ function replay(c: GoldenCase): string | null {
       actual = dev.takeEvents();
     } else if (item.name === "reboot") {
       dev.reboot(parseResetCause(item.args));
+      actual = dev.takeEvents();
+    } else if (item.name === "shift_part") {
+      dev.setupShiftPart(parseShiftPart(item.args));
+      actual = dev.takeEvents();
+    } else if (item.name === "expect_shift") {
+      const problems = dev.checkShift(parseExpectShift(item.args));
+      if (problems.length > 0) return problems.join("\n");
       actual = dev.takeEvents();
     } else {
       // expect_pins out=0x...
@@ -221,14 +306,17 @@ describe("replay coverage", () => {
 
   // Floors, not exact counts: a new golden case must not break the test, but
   // a filter that starts dropping cases must. The files of function
-  // instance engines (pwm, servo, clk arithmetic, shift, spi, i2c, bus, uart,
+  // instance engines (pwm, servo, clk arithmetic, spi, i2c, bus, uart,
   // seq, burst) are not replayed: the model has no engines, only instances in
-  // a map.
+  // a map. The shift registers are modelled (pfn-shift) and `map fn` lists
+  // every kind of a map (map-v3).
   const FLOORS: Record<string, number> = {
     "version-info.txt": 16,
     "map.txt": 28,
-    "map-v3.txt": 20,
+    "map-v3.txt": 24,
     "pfn-sim.txt": 6,
+    // 23 of 28: the five cases that keep samples while subscribed need the shift blocks.
+    "pfn-shift.txt": 23,
     "io.txt": 22,
     "pattern.txt": 44,
     "timestamp.txt": 33,
@@ -248,9 +336,9 @@ describe("replay coverage", () => {
     });
   }
 
-  it("replays at least 330 cases overall", () => {
+  it("replays at least 355 cases overall", () => {
     const replayed = [...counts.values()].reduce((sum, c) => sum + c.replayed, 0);
-    expect(replayed).toBeGreaterThanOrEqual(330);
+    expect(replayed).toBeGreaterThanOrEqual(355);
   });
 
   it("every excluded case has a stated reason", () => {
