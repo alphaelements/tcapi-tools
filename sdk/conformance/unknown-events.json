@@ -1,0 +1,11 @@
+{
+  "comment": "Every SDK (Rust, TypeScript, C#, Python) must parse these push payloads (the text after `! `) to its Unknown event, keeping `raw`, the trimmed payload. It is not an error. The transport logs the line and drops it (R-E2). Tests: sdk/rust/src/protocol.rs, sdk/typescript/test/protocol.test.ts, sdk/csharp/tests/Tcapi.Sdk.Tests/ProtocolTests.cs, sdk/python/tests/test_protocol.py.",
+  "cases": [
+    { "name": "name the protocol does not define", "payload": "FUTURE_EVENT data=1", "raw": "FUTURE_EVENT data=1" },
+    { "name": "event of the old wire", "payload": "INPUT in=0x00000005 t=99", "raw": "INPUT in=0x00000005 t=99" },
+    { "name": "name without fields", "payload": "SYNC_DONE", "raw": "SYNC_DONE" },
+    { "name": "TS block of a version this SDK does not read", "payload": "TS MAAAAAA=", "raw": "TS MAAAAAA=" },
+    { "name": "surrounding blanks are trimmed", "payload": "  FUTURE_EVENT data=1  ", "raw": "FUTURE_EVENT data=1" },
+    { "name": "empty payload", "payload": "", "raw": "" }
+  ]
+}

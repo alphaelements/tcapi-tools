@@ -974,6 +974,24 @@ public class PushEventTests
         // The transport logs and drops it (TransportTests), the parser keeps the text.
         Assert.Equal(new UnknownEvent(payload), Protocol.ParsePushEvent(payload));
     }
+
+    [Fact]
+    public void UnknownEventsMatchTheCrossLanguageTable()
+    {
+        // sdk/conformance/unknown-events.json is shared with the Rust, TypeScript and
+        // Python SDK tests: every payload is an unknown event that keeps its text.
+        var file = Path.GetFullPath(
+            Path.Combine(GoldenCorpus.Directory, "..", "..", "sdk", "conformance", "unknown-events.json"));
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(file));
+        var cases = doc.RootElement.GetProperty("cases").EnumerateArray().ToList();
+        Assert.NotEmpty(cases);
+        foreach (var c in cases)
+        {
+            Assert.Equal(
+                new UnknownEvent(c.GetProperty("raw").GetString()!),
+                Protocol.ParsePushEvent(c.GetProperty("payload").GetString()!));
+        }
+    }
 }
 
 public class RequestLineTests

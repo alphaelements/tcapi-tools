@@ -26,7 +26,6 @@ from .errors import (
     OldWireError,
     ParseError,
     SdkError,
-    UnknownEventError,
     from_error_code,
     from_error_lines,
 )
@@ -69,6 +68,7 @@ from .types import (
     TimestampEvent,
     TsStatus,
     UartTxDoneEvent,
+    UnknownEvent,
     VersionInfo,
     check_dio_mask,
 )
@@ -642,17 +642,18 @@ def parse_push_event(payload: str) -> PushEvent:
 
     A recognized event with malformed fields is a
     :class:`~tcapi.errors.ParseError`; an event name the protocol does not
-    define is an :class:`~tcapi.errors.UnknownEventError` (the transport
-    logs and discards it)."""
+    define, or a ``! TS`` block of a version this SDK does not read, is an
+    :class:`~tcapi.types.UnknownEvent` that keeps the text (the transport logs
+    and discards it)."""
     trimmed = payload.strip()
     kind, _, rest = trimmed.partition(" ")
     if kind == "TS":
         # The block version tells the kind: 1 input events, 2 shift register
-        # samples. A version this SDK does not know is not delivered (it is
-        # valid traffic of a newer device, discarded like an unknown event).
+        # samples. A version this SDK does not know is valid traffic of a newer
+        # device: an unknown event, not an error.
         block = decode_ts_payload(rest)
         if block is None:
-            raise UnknownEventError(f"unsupported ! TS block version: {trimmed}")
+            return UnknownEvent(raw=trimmed)
         return block
     if kind == "BD":
         return decode_burst_payload(rest)
@@ -686,7 +687,7 @@ def parse_push_event(payload: str) -> PushEvent:
         if cause is FailsafeCause.NONE:
             raise f.invalid("cause")
         return FailsafeEvent(cause=cause)
-    raise UnknownEventError(f"unknown event: {trimmed}")
+    return UnknownEvent(raw=trimmed)
 
 
 __all__ = [
@@ -696,7 +697,6 @@ __all__ = [
     "TS_GET_MAX_EVENTS",
     "Response",
     "SdkError",
-    "UnknownEventError",
     "devnum_command",
     "excl_set_command",
     "from_error_code",

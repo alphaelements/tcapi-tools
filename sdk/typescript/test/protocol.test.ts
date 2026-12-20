@@ -2,6 +2,7 @@
  * Unit tests for the v2 command builders and strict response parsers
  * (mirrors the unit tests of `sdk/rust/src/protocol.rs`).
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   BadMapError,
@@ -871,6 +872,19 @@ describe("parsePushEvent", () => {
       raw: "TS MAAAAAA=",
       reason: "block_version",
     });
+  });
+
+  it("unknown events match the cross-language table (sdk/conformance/unknown-events.json)", () => {
+    const table = JSON.parse(
+      readFileSync(new URL("../../conformance/unknown-events.json", import.meta.url), "utf8"),
+    ) as { cases: { name: string; payload: string; raw: string }[] };
+    expect(table.cases.length).toBeGreaterThan(0);
+    for (const c of table.cases) {
+      expect(protocol.parsePushEvent(c.payload), c.name).toMatchObject({
+        type: "unknown",
+        raw: c.raw,
+      });
+    }
   });
 
   it("a TS line that does not decode is an error", () => {

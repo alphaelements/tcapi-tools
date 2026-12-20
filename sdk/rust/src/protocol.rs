@@ -1803,6 +1803,28 @@ mod tests {
     }
 
     #[test]
+    fn push_unknown_events_match_the_cross_language_table() {
+        // sdk/conformance/unknown-events.json is shared with the TypeScript, C# and
+        // Python SDK tests: every payload is an unknown event that keeps its text.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../conformance/unknown-events.json");
+        let table: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let payload = case["payload"].as_str().unwrap();
+            let raw = case["raw"].as_str().unwrap();
+            assert_matches!(
+                parse_push_event(payload),
+                Ok(PushEvent::Unknown { raw: ref got }) if got == raw,
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
     fn push_ts_block_malformed_is_an_error() {
         for bad in ["TS", "TS ", "TS !!!!", "TS EAAAAA==", "TS EAAAAAAAAAAAAA=="] {
             assert_matches!(parse_push_event(bad), Err(SdkError::Parse(_)), "{bad}");

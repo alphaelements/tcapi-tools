@@ -910,9 +910,22 @@ class BurstDone:
     stalls: int
 
 
+@dataclass
+class UnknownEvent:
+    """A ``! ...`` line of none of the kinds this SDK knows (a newer device, or
+    a ``! TS`` block of another version), kept whole so it is observable.
+    Rust ``PushEvent::Unknown``, TypeScript ``unknown`` and C# ``UnknownEvent``
+    are the same value. The transport logs it and drops it; it does not reach
+    a subscriber."""
+
+    #: The text after ``! ``, with surrounding blanks trimmed.
+    raw: str
+
+
 #: A push event from the device (``! ...`` lines) or a loss the host found.
 #: ``! TS`` blocks arrive as :class:`EventBlock` (version 1) or
-#: :class:`ShiftBlock` (version 2).
+#: :class:`ShiftBlock` (version 2). :class:`UnknownEvent` is only returned by
+#: the parser; the transport never delivers it.
 PushEvent = (
     EventBlock
     | SeqGapLoss
@@ -930,4 +943,5 @@ PushEvent = (
     | UartTxDoneEvent
     | BurstBlock
     | BurstDone
+    | UnknownEvent
 )

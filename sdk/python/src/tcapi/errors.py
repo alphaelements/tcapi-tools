@@ -329,10 +329,6 @@ class ParseError(SdkError):
     code = "PARSE"
 
 
-class UnknownEventError(ParseError):
-    """A push line whose event name the protocol does not define."""
-
-
 class InvalidArgumentError(SdkError):
     """Rejected by host-side validation; nothing was sent."""
 

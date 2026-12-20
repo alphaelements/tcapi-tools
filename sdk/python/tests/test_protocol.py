@@ -7,9 +7,12 @@ is the one place a hand-written device line is allowed (R-C4).
 """
 
 import base64
+import json
+from pathlib import Path
 
 import pytest
 
+import tcapi
 from tcapi import protocol
 from tcapi.connection import Connection
 from tcapi.errors import (
@@ -52,7 +55,14 @@ from tcapi.types import (
     SyncServo,
     SyncStart,
     TimeKind,
+    UnknownEvent,
 )
+
+_UNKNOWN_EVENT_CASES = json.loads(
+    (
+        Path(__file__).resolve().parents[2] / "conformance" / "unknown-events.json"
+    ).read_text(encoding="utf-8")
+)["cases"]
 
 # --- parse_response ---
 
@@ -870,15 +880,15 @@ class TestPushEvents:
         assert [(e.ticks, e.inputs) for e in ev.events] == [(1500, 1)]
 
     def test_input_events_of_the_old_wire_are_unknown(self):
-        with pytest.raises(protocol.UnknownEventError):
-            protocol.parse_push_event("INPUT in=0x00000001 t=5")
+        assert protocol.parse_push_event("INPUT in=0x00000001 t=5") == UnknownEvent(
+            raw="INPUT in=0x00000001 t=5"
+        )
 
-    def test_a_ts_block_of_another_version_is_not_delivered(self):
+    def test_a_ts_block_of_another_version_is_unknown_not_an_error(self):
         # Versions 1 (input events) and 2 (shift samples) are read; any other
         # version is valid traffic of a newer device this SDK does not know.
         text = base64.b64encode(bytes([0x30, 0, 0, 0, 0, 0, 0, 0, 0])).decode()
-        with pytest.raises(protocol.UnknownEventError):
-            protocol.parse_push_event(f"TS {text}")
+        assert protocol.parse_push_event(f"TS {text}") == UnknownEvent(raw=f"TS {text}")
 
     def test_pattern_done_and_timeout(self):
         assert protocol.parse_push_event("PATTERN_DONE loops=3") == PatternDoneEvent(
@@ -906,13 +916,26 @@ class TestPushEvents:
         with pytest.raises(ParseError):
             protocol.parse_push_event(payload)
 
-    def test_unknown_event_name_is_an_error_not_a_value(self):
-        # Unknown events are logged and discarded by the transport; the pure
-        # parser reports them as a distinct error so the caller can tell.
-        with pytest.raises(protocol.UnknownEventError):
-            protocol.parse_push_event("SYNC_DONE status=ready devnum=1 ts=42")
-        with pytest.raises(protocol.UnknownEventError):
-            protocol.parse_push_event("")
+    def test_unknown_event_name_is_a_value_not_an_error(self):
+        # Like Rust (PushEvent::Unknown), TypeScript and C# (UnknownEvent): the
+        # pure parser keeps the text; the transport logs and discards it.
+        assert protocol.parse_push_event(
+            "SYNC_DONE status=ready devnum=1 ts=42"
+        ) == UnknownEvent(raw="SYNC_DONE status=ready devnum=1 ts=42")
+        assert protocol.parse_push_event("") == UnknownEvent(raw="")
+
+    def test_unknown_event_error_is_gone(self):
+        assert not hasattr(protocol, "UnknownEventError")
+        assert not hasattr(tcapi, "UnknownEventError")
+
+    # The table every SDK is tested against: sdk/conformance/unknown-events.json.
+    @pytest.mark.parametrize(
+        "case", _UNKNOWN_EVENT_CASES, ids=[c["name"] for c in _UNKNOWN_EVENT_CASES]
+    )
+    def test_unknown_events_match_the_cross_language_table(self, case):
+        assert protocol.parse_push_event(case["payload"]) == UnknownEvent(
+            raw=case["raw"]
+        )
 
 
 def test_removed_v1_helpers_are_gone():
