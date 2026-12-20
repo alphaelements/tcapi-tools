@@ -465,8 +465,9 @@ changes, each made because the transcript contradicted the specification or a nu
   owns it, `docs/20-pin-map.md` sections 5 and 6.2), instead of `0x0c7fffff`.
 
 The `owner=fn.<id>` spelling of `ERR BAD_MAP` and `ERR OWNED_BY_FN` was kept as the transcript has it (the instance,
-without its signal); `docs/20-pin-map.md` section 2.2/2.3 and `docs/30-usb-protocol.md` section 11.5 write
-`<fn>.<signal>`: that difference is open and is reported with this revision, not decided here.
+without its signal). The difference with the `<fn>.<signal>` spelling that `docs/20-pin-map.md` section 2.2/2.3 and
+`docs/30-usb-protocol.md` section 11.5 used to write is resolved: the code emits `fn.<id>` (`fn.` plus the id of the
+instance that owns the pin, no signal name), and both documents now say `owner=fn.<id>` too. The transcript is unchanged.
 
 Revision 10 (`sync-hp-sim` + `vbus-fw-spi`). Two changes landed together:
 
