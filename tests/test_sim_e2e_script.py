@@ -20,8 +20,14 @@ SCRIPT_DIR = REPO_ROOT / "scripts"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 
 
+def clean_env() -> dict:
+    """The environment without TCAPI_* and GIT_* (a git hook exports GIT_DIR, GIT_INDEX_FILE, ...
+    which would redirect every git call, in the tests and in the script, to the hooked repo)."""
+    return {k: v for k, v in os.environ.items() if not k.startswith(("TCAPI_", "GIT_"))}
+
+
 def git(cwd: Path, *args: str) -> None:
-    subprocess.run([*GIT, *args], cwd=cwd, check=True, capture_output=True)
+    subprocess.run([*GIT, *args], cwd=cwd, check=True, capture_output=True, env=clean_env())
 
 
 def install_script(repo: Path) -> Path:
@@ -40,7 +46,7 @@ def make_dio(parent: Path) -> Path:
 
 
 def run_where(script: Path, **env: str) -> subprocess.CompletedProcess:
-    clean = {k: v for k, v in os.environ.items() if not k.startswith("TCAPI_")}
+    clean = clean_env()
     clean.update(env)
     return subprocess.run(
         ["bash", str(script), "--where"], capture_output=True, text=True, env=clean, check=False
@@ -136,7 +142,7 @@ class FindDioSimTest(unittest.TestCase):
 
     def test_a_run_without_a_simulator_fails_and_does_not_report_success(self) -> None:
         _, worktree = self.umbrella()
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("TCAPI_")}
+        clean = clean_env()
         out = subprocess.run(
             ["bash", str(install_script(worktree)), "rust"],
             capture_output=True, text=True, env=clean, check=False,
