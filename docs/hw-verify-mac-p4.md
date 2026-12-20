@@ -6,6 +6,16 @@ runs the golden replays, the simulator end-to-end tests (`scripts/sim-e2e.sh`) a
 tests; it cannot reach a USB device or a screen, so what is below is left to a person at a Mac.
 Requirement ids: HOST-009 (GUI, AC5 is this document), HOST-011 (VS Code), HOST-017 (AC4).
 
+**Status: not run.** No real device has been used for any item below. The real-device work is
+managed by the handoff tasks `p4-hw-mac-gui` (GUI on the Mac), `p4-hw-mac-vscode` (VS Code
+extension on the Mac), `p4-hw-raspi-host` (host tools against the Raspberry Pi bench) and
+`p4-hw-reverify-dio` (re-check of the dio side); results are written back here when they are done.
+
+**Old-wire words**: this document names `ts_res_ns`, `tick_ns`, `raw_count`, `raw_phase`,
+`sync_active` and `reconciled` only in sentences that say they must be **absent**. That is the one
+intended exception to the old-word grep of `docs/` (see [Old-wire words in docs](#old-wire-words-in-docs)
+of `gui-hw-verify-mac.md`).
+
 Nothing here is run by the automated test suites. Do the checks in order; write the result in
 the box of each item and the summary table at the end.
 
@@ -45,10 +55,11 @@ Each item has the same six parts: **Basis** (the requirement acceptance criterio
 `docs/30-usb-protocol.md`, `protocol/golden/*.txt` of tcapi-dio), and **Result** (tick one box and
 write what you saw if it failed).
 
-Screen names: the GUI and the extension were still being changed when this document was written.
-Where an item says **[screen name: fill in]**, write the name the screen really shows in the
-Notes line and do not fail the item for the name alone. Failing is for a value, a missing
-information or a wrong behaviour.
+Screen names: the names in bold below are the tab and panel titles in the sources
+(`gui/src/App.tsx` and `gui/src/components/*` for the GUI; `webview/src/panelLayout.ts` and
+`webview/src/components/*` of tcapi-vscode for the extension). If a screen shows another name,
+write it in the Notes line and do not fail the item for the name alone. Failing is for a value,
+a missing information or a wrong behaviour.
 
 ### 1.4 What "hw-verify-mac" means
 
@@ -65,7 +76,7 @@ the commands the GUI sends.
 
 - **Basis**: HOST-009 AC1 (the application runs on the new SDK), AC4.
 - **Precondition**: dio-a connected, nothing else open on its serial port.
-- **Steps**: 1. Select dio-a and connect. 2. Open the device or capabilities view **[screen name: fill in]**.
+- **Steps**: 1. Select dio-a and connect. 2. Look at the connected device card in the **Devices** panel (left side): its info rows `proto`, `pins`, `tick`, `step clock` and `pattern`.
 - **Expected**: the connection succeeds. The version shows protocol 2. The time base is shown as
   `tick_hz` = 150000000 and pattern tick 5000000 Hz; `dio` = 25. No error mentions
   `ts_res_ns`, `unsupported firmware` or `UNKNOWN_CMD`.
@@ -75,7 +86,7 @@ the commands the GUI sends.
 
 - **Basis**: HOST-009 AC6 (map v3 display).
 - **Precondition**: GUI-1 done; power-on map (no instances).
-- **Steps**: open the pin map **[screen name: fill in]**; read the map from the device.
+- **Steps**: open the **Pin Map** tab (right dock); read the map from the device.
 - **Expected**: the log shows `map get`; the answer has `v=3` and `fn_count=0`; the 25 channels
   ch0 to ch24 (GP0 to GP22, GP26, GP27) are inputs with pull-down and edge events (the default map:
   `dir=0x00000000 pd=0x0c7fffff edge=0x0c7fffff`).
@@ -122,7 +133,7 @@ the commands the GUI sends.
 - **Basis**: HOST-009 AC6 (pin functions).
 - **Precondition**: `pwm0` on GP7 applied (GUI-3). Scope or logic analyser on GP7, or GP7 of
   dio-a wired to GP5 of dio-b.
-- **Steps**: 1. Open the pin function view of `pwm0` **[screen name: fill in]**. 2. Set 1000 Hz,
+- **Steps**: 1. Open the **Functions** tab (right dock) and pick kind `pwm`, id 0. 2. Set 1000 Hz,
   duty 50 %. 3. Start. 4. Read its state. 5. Change to 2000 Hz while it runs. 6. Stop.
 - **Expected**: set shows `requested=50 actual=50 error=0 steps=50000 step_ns=20 freq_hz=1000`
   (golden `pfn-pwm.txt`). After start the state is `running=1`; GP7 shows 1 kHz at 50 % (2 kHz after
@@ -151,7 +162,7 @@ the commands the GUI sends.
 - **Basis**: HOST-009 AC3.
 - **Precondition**: dio-a and dio-b both connected to the GUI (or open two windows);
   GP28 of both wired together with a common ground.
-- **Steps**: 1. Open the sync panel **[screen name: fill in]**. 2. Read the status of both devices
+- **Steps**: 1. Open the **Sync** tab (right dock; it is shown only when the device has the sync feature). 2. Read the status of both devices
   while nothing is armed. 3. Arm dio-b as slave, set dio-a as master, start. 4. Watch both
   until locked. 5. Stop the master. 6. Set the period (only while unsynced) to 15000 and read it back.
 - **Expected**: the panel shows all of `state`, `period_tick`, `seen_tick`, `start` and
@@ -168,10 +179,10 @@ the commands the GUI sends.
 - **Basis**: HOST-009 AC2.
 - **Precondition**: jumper GP0 to GP4 on dio-a; map with GP0 an output and GP4 an input with
   edge events (the GUI-3 map plus an output default 0); no sync running.
-- **Steps**: 1. Open the timestamp view **[screen name: fill in]**. 2. Load a pattern of two
-  steps `0x1:2500` and `0x0:2500` and run it in loop. 3. Start the timestamp display. 4. Export
+- **Steps**: 1. Open the **Timestamp** tab (right dock). 2. Load a pattern of two
+  steps `0x1:2500` and `0x0:2500` and run it in loop. 3. Press **Arm**, then **Capture** (the GUI Timestamp tab takes a block per Capture; the **Live** switch in the GPIO Monitor header is the event stream that feeds the Waveform). 4. Export
   CSV, then JSON.
-- **Expected**: rows arrive continuously without pressing a refresh. Each row has the input
+- **Expected**: after each Capture the rows of that block are listed (columns `#`, `inputs`, `ticks`, `kind`, `ns`; no manual refresh of the list is needed). Each row has the input
   word, `time_ticks` and `time_kind`; with no sync `time_kind` is local (`k=0`) and the ticks of
   neighbouring edges differ by about 75000 (500 microseconds at 150 MHz). The CSV and JSON
   columns/keys are `time_ticks` and `time_kind`; there is **no** `raw_count`, `raw_phase` or
@@ -204,8 +215,8 @@ the commands the GUI sends.
 ## 3. VS Code extension (HOST-011)
 
 Open VS Code with the extension running (F5 or the installed `.vsix`), open the Tcapi panel and
-connect to dio-a. The panels (tabs) are Sync, Timestamp, Waveform, Pattern and PinMap; the
-extension also has Gpio, Output, Repl and Scenario (VSC-9).
+connect to dio-a. The dock tabs are Output, PinMap, Pattern, Timestamp, Sync and Scenario; the GPIO Monitor,
+the Waveform panel and the Command Log (Repl) are always visible (VSC-9).
 
 ### VSC-1 Capabilities (new caps)
 
@@ -221,7 +232,7 @@ extension also has Gpio, Output, Repl and Scenario (VSC-9).
 
 - **Basis**: HOST-011 AC2.
 - **Precondition**: dio-a and dio-b, GP28 wired together (section 1.1).
-- **Steps**: as GUI-8 steps 1 to 6, in the Sync tab **[screen name: fill in]**, plus a
+- **Steps**: as GUI-8 steps 1 to 6, in the **Sync** tab, plus a
   `sync start_at` of a time far in the future after lock, then disarm.
 - **Expected**: the tab shows every item of `sync status`: `state`, `gen`, `freq_ppm`,
   `residual_tick`, `holdover_ms`, `period_tick`, `seen_tick`, `start`, `start_reason`.
@@ -244,7 +255,7 @@ extension also has Gpio, Output, Repl and Scenario (VSC-9).
 ### VSC-4 Waveform tab and loss
 
 - **Basis**: HOST-011 AC4.
-- **Precondition**: GUI-9 setup; stream on in the Waveform tab **[screen name: fill in]**.
+- **Precondition**: GUI-9 setup; stream on in the **Waveform** panel of the extension (always visible, next to the GPIO Monitor; press **Record**).
 - **Steps**: 1. Run the 500 microsecond pattern and watch the wave of GP4. 2. Run the `0x1:1` /
   `0x0:1` pattern for 10 seconds, then stop it.
 - **Expected**: step 1: GP4 draws a square wave that matches the pattern (a half period of
@@ -256,7 +267,7 @@ extension also has Gpio, Output, Repl and Scenario (VSC-9).
 
 - **Basis**: HOST-011 AC5.
 - **Precondition**: dio-a connected.
-- **Steps**: 1. Open the PinMap tab **[screen name: fill in]**. 2. Apply the map of GUI-3 (`pwm0`
+- **Steps**: 1. Open the **PinMap** tab. 2. Apply the map of GUI-3 (`pwm0`
   on GP7). 3. Apply the conflicting map of GUI-4. 4. Apply the too-big map of GUI-5.
 - **Expected**: 1/2: the tab shows `fn_count` (1 after the apply) and the pin GP7 as occupied by
   `pwm0`. 3: `BAD_MAP` with the lines `pin=7 owner=fn.pwm0` and `pin=8 owner=fn.pwm1`. 4: `NO_RESOURCE` with
@@ -283,7 +294,7 @@ extension also has Gpio, Output, Repl and Scenario (VSC-9).
 - **Steps**: build two steps (`0x1` for 2500 ticks, `0x0` for 2500 ticks), upload, run once, run
   in loop with repeat 100, stop.
 - **Expected**: the upload reports the steps loaded; the pattern runs (GP0 toggles, seen on GP4 or
-  in the Waveform tab); if the tab shows pattern events, the loop ends with `PATTERN_DONE loops=100`;
+  in the Waveform panel); if the tab shows pattern events, the loop ends with `PATTERN_DONE loops=100`;
   hold times are in pattern ticks of 200 ns (2500 ticks = 500 microseconds).
 - **Result**: [ ] Pass  [ ] Fail   Notes:
 
@@ -291,8 +302,7 @@ extension also has Gpio, Output, Repl and Scenario (VSC-9).
 
 - **Basis**: HOST-011 AC7.
 - **Precondition**: GUI-9 setup; the pattern running in loop.
-- **Steps**: 1. In the Timestamp tab switch capture to the stream (subscribe) **[screen name:
-  fill in]**; watch for 30 seconds. 2. From a terminal send the MCP tool call
+- **Steps**: 1. In the **Timestamp** tab press **Start** (capture through the stream, `subscribe on`); watch for 30 seconds. 2. From a terminal send the MCP tool call
   `tcapi_capture_timestamps` through the extension (`tcapi.mcpRequest` command; the README lists
   the tools, `tools/list` gives the arguments) for pin GP4 and a short duration. 3. Stop the stream.
 - **Expected**: the tab shows the receive rate (about 2000 events per second) and a cumulative loss
