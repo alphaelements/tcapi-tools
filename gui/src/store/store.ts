@@ -39,6 +39,17 @@ import {
 import { DIO_CHANNELS, checkDioMask, chBit, chMask } from "../lib/pins";
 import { safetyFeatures } from "../lib/features";
 import {
+  draftFromInstance,
+  newDraft,
+  ownedPins,
+  pinMapForInstances,
+  reconcileDrafts,
+  toWireEdit,
+  validateDrafts,
+  type FnDraft,
+  type FnIssue,
+} from "../lib/fn-edit";
+import {
   normalizeHex,
   shiftStateText,
   toInstanceUi,
@@ -256,6 +267,13 @@ export interface FunctionsUiState {
   /// What the last `set` answered (requested, actual, ...), as `key=value`.
   lastSet: string | null;
   error: string | null;
+  /// The instances being edited: what Apply sends.
+  draft: FnDraft[];
+  /// The draft was edited since it was read from the device (a read of the device keeps it).
+  draftDirty: boolean;
+  /// The instances last applied from the editor: `map fn` does not report `autostart`,
+  /// `period_ns` and `buf`, so these give them back to an instance that is still the same.
+  known: FnDraft[];
 }
 
 /// Events the stream lost, as the user is told.
@@ -316,7 +334,17 @@ function freshSafety(): SafetyUiState {
 }
 
 function freshFunctions(): FunctionsUiState {
-  return { kinds: [], usage: [], instances: [], states: {}, lastSet: null, error: null };
+  return {
+    kinds: [],
+    usage: [],
+    instances: [],
+    states: {},
+    lastSet: null,
+    error: null,
+    draft: [],
+    draftDirty: false,
+    known: [],
+  };
 }
 
 interface StoreState {
@@ -804,6 +832,9 @@ function createStore() {
     S.pattern.loops = 0;
     S.ts.armed = false;
     S.ts.bufferEst = 0;
+    // The instances were replaced too: edits in progress describe a map that is gone.
+    S.functions.draftDirty = false;
+    S.functions.known = [];
   }
 
   /// Edit the working map; it is only sent on Apply.
@@ -1409,6 +1440,9 @@ function createStore() {
       try {
         const rows = await invoke<WireFnInstance[]>("map_fn");
         S.functions.instances = rows.map(toInstanceUi);
+        if (!S.functions.draftDirty) {
+          S.functions.draft = reconcileDrafts(S.functions.instances, S.functions.known);
+        }
         S.functions.error = null;
       } catch (e) {
         S.functions.error = errorMessage(e);
@@ -1522,6 +1556,87 @@ function createStore() {
         logError(`${kind} state`, e);
       }
       bump("map");
+    },
+
+    // editing the function instances of the map
+    /// What is wrong with the instances being edited (fn-edit.ts), against `caps fn` and
+    /// `map usage` and the instances the device runs.
+    fnIssues(): FnIssue[] {
+      const F = S.functions;
+      return validateDrafts(F.draft, F.kinds, F.usage, F.instances.map((i) => i.kind));
+    },
+    /// A new instance of `kind` with a free id and no pins.
+    fnDraftAdd(kind: string) {
+      S.functions.draft = [...S.functions.draft, newDraft(kind, S.functions.draft)];
+      S.functions.draftDirty = true;
+      bump("map");
+    },
+    /// Change one instance of the draft; a key set to `undefined` is removed.
+    fnDraftEdit(index: number, patch: Partial<FnDraft>) {
+      S.functions.draft = S.functions.draft.map((d, i) => {
+        if (i !== index) return d;
+        const next: FnDraft = { ...d, ...patch };
+        for (const key of Object.keys(patch) as (keyof FnDraft)[]) {
+          if (patch[key] === undefined) delete next[key];
+        }
+        return next;
+      });
+      S.functions.draftDirty = true;
+      bump("map");
+    },
+    /// The text of the pins of one signal of an instance.
+    fnDraftSetPins(index: number, signal: string, text: string) {
+      const d = S.functions.draft[index];
+      if (d === undefined) return;
+      actions.fnDraftEdit(index, { pinText: { ...d.pinText, [signal]: text } });
+    },
+    fnDraftRemove(index: number) {
+      S.functions.draft = S.functions.draft.filter((_, i) => i !== index);
+      S.functions.draftDirty = true;
+      bump("map");
+    },
+    /// Throw the edits away and read the instances from the device again.
+    async fnDraftReload() {
+      S.functions.draftDirty = false;
+      S.mapResult = { changes: [], error: null };
+      await actions.refreshInstances();
+    },
+    /// Apply the pin map and the instances being edited together: `map stage`, `map check`,
+    /// `map commit`. The pins an instance owns go back to the device default in the pin map
+    /// (a draft that lists an owned pin is refused). A refusal of the check or the commit
+    /// comes back with the device's diagnostics, one per line, and leaves the map unapplied.
+    async applyInstances(force = false) {
+      const issues = actions.fnIssues();
+      if (issues.length > 0) {
+        S.mapResult = {
+          changes: [],
+          error: ["Fix the function instance settings before applying:", ...issues.map((i) => `  ${i.id}: ${i.message}`)].join("\n"),
+        };
+        bump("map");
+        return;
+      }
+      const F = S.functions;
+      const draft = F.draft.map((d) => ({ ...d, pinText: { ...d.pinText } }));
+      try {
+        const owned = (ownedPins(draft) | ownedPins(F.instances.map(draftFromInstance))) >>> 0;
+        const changes = await invoke<WireMapChange[]>("map_apply_instances", {
+          map: pinMapForInstances(S.map, owned),
+          functions: draft.map((d) => toWireEdit(d, F.kinds)),
+          force,
+        });
+        S.mapApplied = true;
+        S.mapResult = { changes: changes.map((c) => ({ ...c })), error: null };
+        mapReplacedOnDevice();
+        S.functions.known = draft;
+        bump("map", "pins", "pattern", "ts");
+        await actions.refreshMapView();
+        await actions.readState();
+        await actions.refreshFunctions();
+      } catch (e) {
+        S.mapResult = { changes: [], error: errorMessage(e) };
+        bump("map");
+        logError("map apply instances", e);
+      }
     },
 
     /// Dismiss the stream-loss notices.

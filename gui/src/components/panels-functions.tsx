@@ -7,13 +7,16 @@
 // way the SDK does (`map stage`, `map check`, `map commit`), and sets,
 // starts, stops and reads a pwm, servo, clk or shift register instance. The
 // instances of the map are listed as a table (`map fn`: ID, KIND, SIGNALS,
-// RUNNING); a row selects the instance for the controls below. Every refusal
+// RUNNING); a row selects the instance for the controls below. The instances
+// are added, edited and removed in the editor (panels-fn-editor.tsx), which
+// applies them the same way. Every refusal
 // is shown with its code, its data and its continuation lines.
 // ============================================================
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { CONTROL_KINDS, type ControlKind, type FnInstanceUi } from "../lib/functions";
 import { tauriAvailable } from "../lib/tauri";
+import { InstanceEditor } from "./panels-fn-editor";
 import { TcapiStore, useStore } from "../store/store";
 
 const BOX_ERROR = {
@@ -195,6 +198,7 @@ export function FunctionsPanel() {
           force
         </label>
       </div>
+      <InstanceEditor />
       <MapResult />
 
       <span className="eyebrow" style={{ marginTop: 4 }}>instance</span>
