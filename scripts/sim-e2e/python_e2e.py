@@ -86,6 +86,10 @@ def map_draft(conn: Connection) -> None:
     listed = conn.map_fn()
     check([(r.id, r.kind.name, r.running) for r in listed] == [("pwm0", "pwm", False)], f"map fn {listed}")
     check(listed[0].pin_of("out") == 7, "map fn pin of out")
+    check(
+        (listed[0].autostart, listed[0].period_ns, listed[0].buf) == (False, 0, None),
+        f"map fn autostart/period_ns/buf {listed[0]}",
+    )
     conn.map_stage(
         "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7,GP8;;"
         "[fn.pwm2];kind=pwm;pin=GP8"

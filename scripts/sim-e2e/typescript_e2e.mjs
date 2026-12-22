@@ -58,7 +58,14 @@ async function mapDraft(conn) {
   assert.deepEqual(changes.map((c) => c.function), ["pwm0"]);
   assert.equal((await conn.mapGet()).fnCount, 1);
   assert.deepEqual(await conn.mapFn(), [
-    { id: "pwm0", kind: "pwm", signals: [{ signal: "out", pin: 7 }], running: false },
+    {
+      id: "pwm0",
+      kind: "pwm",
+      signals: [{ signal: "out", pin: 7 }],
+      running: false,
+      autostart: false,
+      periodNs: 0,
+    },
   ]);
   await conn.mapStage(
     "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7,GP8;;" +

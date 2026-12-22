@@ -80,6 +80,9 @@ void MapDraft(Connection conn)
     var listed = conn.MapFn();
     Check(listed.Count == 1 && listed[0].Id == "pwm0" && !listed[0].Running, "map fn rows");
     Check(listed[0].PinOf("out") == 7, "map fn pin of out");
+    Check(
+        listed[0].Autostart == false && listed[0].PeriodNs == 0u && listed[0].Buf is null,
+        "map fn autostart/period_ns/buf");
     conn.MapStage(
         "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.pwm1];kind=pwm;pin=GP7,GP8;;"
         + "[fn.pwm2];kind=pwm;pin=GP8");
