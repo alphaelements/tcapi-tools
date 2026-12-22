@@ -111,7 +111,25 @@ the browser mock.
 - [ ] A digital write to a pin an instance owns is refused with
       `ERR OWNED_BY_FN owner=fn.<id>` (console: `write 0x... 0x...`).
 
-## 7. Regression of the earlier GUI
+## 7. Function instance editor and bus panels (SPEC-P5-GUIFN-001..009)
+
+Needs one DIO. For the bus panels wire a loopback or a known device (uart: TX to RX; i2c: any device; spi: MISO to MOSI).
+
+- [ ] Functions tab: before `map fn` is read the editor and Apply are disabled.
+- [ ] Add a `pwm` instance on a free pin, Apply (stage, check, commit). The instance table shows it; the pin is
+      claimed. Removing it and applying frees the pin.
+- [ ] A pin conflict between two instances is flagged before Apply; a diagnostic from the device
+      (`ERR BAD_MAP`, `ERR NO_RESOURCE`, `ERR BUSY fn=...`) is shown unchanged in the result area, and the
+      instance it names is marked.
+- [ ] Click a spi/i2c/uart row in the Functions tab: the Buses tab opens with that card highlighted.
+- [ ] spi: Set (mode 0, hz 1000000) shows the rounded hz; xfer `tx=9f00 rx=3` shows the bytes in hex
+      (with MISO to MOSI the bytes loop back); `tx=9g` is refused with a hint.
+- [ ] i2c: scan lists responding addresses (or 0 found); read/write_read show hex; a missing device shows a NAK
+      sentence (not key=value, R-163); an address outside 7 bits is refused.
+- [ ] uart: set baud 115200, rx on, send `48656c6c6f` with TX to RX: 5 bytes queued, `TX done`, the receive
+      area shows `48 65 6c 6c 6f`; Clear empties it; lost/framing counters are shown when non-zero.
+
+## 8. Regression of the earlier GUI
 
 - [ ] Output tab, Pattern tab (hold shown as `N ticks (M ns)`, 200 ns per
       tick), Safety tab, Pin Map editing and Save to Flash work as before.
