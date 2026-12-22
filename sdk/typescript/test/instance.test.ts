@@ -186,6 +186,21 @@ describe("map fn", () => {
     expect(fnInstancePin(servo, "tx")).toBeUndefined();
   });
 
+  it("the stored settings are read, and a key that is not on the row stays absent", () => {
+    const none = parseFnInstanceRow("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0");
+    expect(Object.keys(none).sort()).toEqual(["id", "kind", "running", "signals"]);
+    const pwm = parseFnInstanceRow("  fn=pwm0 kind=pwm out=GP7 running=1 autostart=1 period_ns=1000");
+    expect([pwm.autostart, pwm.periodNs, pwm.buf]).toEqual([true, 1000, undefined]);
+    const spi = parseFnInstanceRow("  fn=spi0 kind=spi sck=GP2 mosi=GP3 running=0 autostart=0 buf=4");
+    expect([spi.autostart, spi.periodNs, spi.buf]).toEqual([false, undefined, 4]);
+    const uart = parseFnInstanceRow("  fn=u1 kind=uart tx=GP12 rx=GP13 running=0 buf=0");
+    expect([uart.autostart, uart.periodNs, uart.buf]).toEqual([undefined, undefined, 0]);
+    const all = parseFnInstanceRow(
+      "  fn=sh0 kind=shift_in_per clk=GP2 running=0 autostart=1 period_ns=4294967295 buf=16",
+    );
+    expect([all.autostart, all.periodNs, all.buf]).toEqual([true, 4294967295, 16]);
+  });
+
   it("a repeated signal is kept once per pin (a spi with several chip selects)", () => {
     const row = parseFnInstanceRow("  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0");
     expect(row.signals.filter((s) => s.signal === "cs").map((s) => s.pin)).toEqual([5, 6]);
@@ -212,6 +227,13 @@ describe("map fn", () => {
       "fn=u0 tx=GP9 running=0",
       "fn=u0 kind=uart tx=GP9 bare running=0",
       "fn=u0 kind=uart tx=GP9 running=0 extra=GP1",
+      "fn=u0 kind=uart tx=GP9 running=0 autostart=2",
+      "fn=u0 kind=uart tx=GP9 running=0 autostart=",
+      "fn=u0 kind=uart tx=GP9 running=0 period_ns=-1",
+      "fn=u0 kind=uart tx=GP9 running=0 period_ns=1x",
+      "fn=u0 kind=uart tx=GP9 running=0 period_ns=4294967296",
+      "fn=u0 kind=uart tx=GP9 running=0 buf=1 buf=2",
+      "fn=u0 kind=uart tx=GP9 running=0 buf=1 tx=GP2",
       "fn= kind=uart tx=GP9 running=0",
     ]) {
       parseError(() => parseFnInstanceRow(bad));

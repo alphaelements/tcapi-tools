@@ -1664,6 +1664,9 @@ mod tests {
             kind: FnKind::from_name(kind),
             signals: Vec::new(),
             running,
+            autostart: None,
+            period_ns: None,
+            buf: None,
         }
     }
 

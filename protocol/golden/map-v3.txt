@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # Unified pin map v3 (docs/20-pin-map.md): [pins] + [fn.*] + [target.*],
 # `caps fn`, `map usage`, `map fn`, and the stage/check/commit sequence that replaces
@@ -209,8 +209,9 @@
 > map fn 0
 < ERR BAD_PARAM
 
-# --- map fn: one row per instance, in the order of the map: name, kind, the pin of each signal, running ---
-# `servo0` has autostart, so it runs; the others are stopped. The three rows are one page (no
+# --- map fn: one row per instance, in the order of the map: name, kind, the pin of each signal, running, then the settings of the map the kind has ---
+# The settings are the stored values (`autostart`, `period_ns`, `buf`; 0 = not set), so a row pasted back
+# into `map stage` changes nothing. `servo0` has autostart, so it runs; the others are stopped. The three rows are one page (no
 # next=). The rows add up to the fn_count of `map get`, which stays one line.
 > map stage count=1
 < OK
@@ -223,9 +224,9 @@
 <   fn=servo0 state=added
 > map fn
 < OK count=3
-<   fn=pwm0 kind=pwm out=GP7 running=0
-<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
-<   fn=servo0 kind=servo out=GP8 running=1
+<   fn=pwm0 kind=pwm out=GP7 running=0 autostart=0 period_ns=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0 buf=0
+<   fn=servo0 kind=servo out=GP8 running=1 autostart=1 period_ns=0
 > map get
 < OK v=3 fn_count=3 flags=0x00 dir=0x00000000 pu=0x00000000 pd=0x0c7ff87f def=0x00000000 opol=0x00000000 ipol=0x00000000 edge=0x0c7ff87f
 
@@ -242,12 +243,12 @@
 <   fn=servo0 state=added
 > map fn 0
 < OK count=3
-<   fn=pwm0 kind=pwm out=GP7 running=0
-<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
-<   fn=servo0 kind=servo out=GP8 running=1
+<   fn=pwm0 kind=pwm out=GP7 running=0 autostart=0 period_ns=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0 buf=0
+<   fn=servo0 kind=servo out=GP8 running=1 autostart=1 period_ns=0
 > map fn 2
 < OK count=1
-<   fn=servo0 kind=servo out=GP8 running=1
+<   fn=servo0 kind=servo out=GP8 running=1 autostart=1 period_ns=0
 > map fn 3
 < ERR BAD_PARAM
 > map fn 255
@@ -276,9 +277,9 @@
 < ERR BUSY fn=servo0
 > map fn
 < OK count=3
-<   fn=pwm0 kind=pwm out=GP7 running=0
-<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
-<   fn=servo0 kind=servo out=GP8 running=1
+<   fn=pwm0 kind=pwm out=GP7 running=0 autostart=0 period_ns=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0 buf=0
+<   fn=servo0 kind=servo out=GP8 running=1 autostart=1 period_ns=0
 > map commit force
 < OK count=3
 <   fn=pwm0 state=unchanged
@@ -286,8 +287,8 @@
 <   fn=servo0 state=removed
 > map fn
 < OK count=2
-<   fn=pwm0 kind=pwm out=GP7 running=0
-<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0
+<   fn=pwm0 kind=pwm out=GP7 running=0 autostart=0 period_ns=0
+<   fn=uart0 kind=uart tx=GP9 rx=GP10 running=0 buf=0
 > map stage count=1
 < OK
 > map stage row=0 of=1 data=version=3;[pins]
@@ -298,6 +299,106 @@
 <   fn=uart0 state=removed
 > map fn
 < OK count=0
+
+# --- map fn: the settings of the map ride after running= (autostart, period_ns, buf) ---
+# Each kind lists the settings it has: `pwm` autostart and period_ns, `servo` the same, `spi` autostart
+# and buf, `uart` buf. The values are the stored ones: an unset period_ns or buf is 0, not the device
+# default, so a row pasted back into `map stage` (fn= as the heading, running= left out) is the same
+# instance. The commit of the pasted rows reports every instance `unchanged`, and the running ones
+# (`pwm0` and `servo0` have autostart) need no `force`.
+> map stage count=2
+< OK
+> map stage row=0 of=2 data=version=3;[fn.pwm0];kind=pwm;pin=GP7;period_ns=1000;autostart=true;;[fn.servo0];kind=servo;pin=GP8;autostart=true;period_ns=15000000
+< OK
+> map stage row=1 of=2 data=;[fn.servo1];kind=servo;pin=GP10;;[fn.spi0];kind=spi;sck=GP2;mosi=GP3;buf=4;;[fn.uart0];kind=uart;tx=GP12;rx=GP13
+< OK
+> map commit
+< OK count=5
+<   fn=pwm0 state=added
+<   fn=servo0 state=added
+<   fn=servo1 state=added
+<   fn=spi0 state=added
+<   fn=uart0 state=added
+> map fn
+< OK count=5
+<   fn=pwm0 kind=pwm out=GP7 running=1 autostart=1 period_ns=1000
+<   fn=servo0 kind=servo out=GP8 running=1 autostart=1 period_ns=15000000
+<   fn=servo1 kind=servo out=GP10 running=0 autostart=0 period_ns=0
+<   fn=spi0 kind=spi sck=GP2 mosi=GP3 running=0 autostart=0 buf=4
+<   fn=uart0 kind=uart tx=GP12 rx=GP13 running=0 buf=0
+> map stage count=2
+< OK
+> map stage row=0 of=2 data=version=3;;[fn.pwm0];kind=pwm;out=GP7;autostart=1;period_ns=1000;;[fn.servo0];kind=servo;out=GP8;autostart=1;period_ns=15000000
+< OK
+> map stage row=1 of=2 data=;[fn.servo1];kind=servo;out=GP10;autostart=0;period_ns=0;;[fn.spi0];kind=spi;sck=GP2;mosi=GP3;autostart=0;buf=4;;[fn.uart0];kind=uart;tx=GP12;rx=GP13;buf=0
+< OK
+> map commit
+< OK count=5
+<   fn=pwm0 state=unchanged
+<   fn=servo0 state=unchanged
+<   fn=servo1 state=unchanged
+<   fn=spi0 state=unchanged
+<   fn=uart0 state=unchanged
+> map fn
+< OK count=5
+<   fn=pwm0 kind=pwm out=GP7 running=1 autostart=1 period_ns=1000
+<   fn=servo0 kind=servo out=GP8 running=1 autostart=1 period_ns=15000000
+<   fn=servo1 kind=servo out=GP10 running=0 autostart=0 period_ns=0
+<   fn=spi0 kind=spi sck=GP2 mosi=GP3 running=0 autostart=0 buf=4
+<   fn=uart0 kind=uart tx=GP12 rx=GP13 running=0 buf=0
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins]
+< OK
+> map commit force
+< OK count=5
+<   fn=pwm0 state=removed
+<   fn=servo0 state=removed
+<   fn=servo1 state=removed
+<   fn=spi0 state=removed
+<   fn=uart0 state=removed
+
+# --- map fn: a stored setting that the kind does not have is still listed ---
+# `map stage` keeps `autostart`, `period_ns` and `buf` for every kind, so a row hides none of them: a key is
+# written when the kind has the setting or the stored value is not the default. `spi` has no period_ns,
+# `pwm` no buf, `uart` no autostart; here each holds one, and the rows pasted back into `map
+# stage` are `unchanged` without `force`.
+> map stage count=2
+< OK
+> map stage row=0 of=2 data=version=3;[fn.spi0];kind=spi;sck=GP2;mosi=GP3;cs=GP5;autostart=true;period_ns=100;buf=4;;[fn.pwm0];kind=pwm;pin=GP7;buf=4;autostart=true
+< OK
+> map stage row=1 of=2 data=;[fn.u0];kind=uart;tx=GP12;rx=GP13;autostart=true
+< OK
+> map commit
+< OK count=3
+<   fn=spi0 state=added
+<   fn=pwm0 state=added
+<   fn=u0 state=added
+> map fn
+< OK count=3
+<   fn=spi0 kind=spi sck=GP2 mosi=GP3 cs=GP5 running=1 autostart=1 period_ns=100 buf=4
+<   fn=pwm0 kind=pwm out=GP7 running=1 autostart=1 period_ns=0 buf=4
+<   fn=u0 kind=uart tx=GP12 rx=GP13 running=1 autostart=1 buf=0
+> map stage count=2
+< OK
+> map stage row=0 of=2 data=version=3;;[fn.spi0];kind=spi;sck=GP2;mosi=GP3;cs=GP5;autostart=1;period_ns=100;buf=4;;[fn.pwm0];kind=pwm;out=GP7;autostart=1;period_ns=0;buf=4
+< OK
+> map stage row=1 of=2 data=;[fn.u0];kind=uart;tx=GP12;rx=GP13;autostart=1;buf=0
+< OK
+> map commit
+< OK count=3
+<   fn=spi0 state=unchanged
+<   fn=pwm0 state=unchanged
+<   fn=u0 state=unchanged
+> map stage count=1
+< OK
+> map stage row=0 of=1 data=version=3;[pins]
+< OK
+> map commit force
+< OK count=3
+<   fn=spi0 state=removed
+<   fn=pwm0 state=removed
+<   fn=u0 state=removed
 
 # --- map commit of a running function instance without force is refused and leaves it running ---
 # `map get` reports the masks DIO really uses: GP7 belongs to servo0, so it is in

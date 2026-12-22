@@ -439,6 +439,15 @@ pub struct FnInstance {
     pub signals: Vec<FnSignalPin>,
     /// Whether the instance is running (`running=1`).
     pub running: bool,
+    /// The stored `autostart` setting (`autostart=<0|1>`); `None` when the
+    /// row does not carry it (the kind has no such setting and none is held).
+    pub autostart: Option<bool>,
+    /// The stored `period_ns` setting; `None` when the row does not carry it.
+    /// The value is the stored one: 0 is "unset", not the device default.
+    pub period_ns: Option<u32>,
+    /// The stored `buf` setting in kilobytes; `None` when the row does not
+    /// carry it. 0 is "unset".
+    pub buf: Option<u32>,
 }
 
 impl FnInstance {
@@ -460,9 +469,12 @@ pub struct FnInstancePage {
     pub next: Option<u32>,
 }
 
-/// Parse one `map fn` row: `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`.
+/// Parse one `map fn` row:
+/// `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1> [autostart=<0|1>] [period_ns=<n>] [buf=<kb>]`.
 /// The row has this shape or it is a protocol violation: `fn=` and `kind=`
-/// first, `running=` last, and a pin for every signal in between. A signal with
+/// first, a pin for every signal in between, then `running=` and the settings
+/// the kind has or holds (each at most once, each optional: a key that is not
+/// on the row stays `None`). A signal with
 /// several pins (the `cs` of a spi with several chip selects) repeats its key,
 /// once per pin, in the order of the map.
 pub fn parse_fn_instance_row(line: &str) -> Result<FnInstance> {
@@ -481,17 +493,36 @@ pub fn parse_fn_instance_row(line: &str) -> Result<FnInstance> {
     };
     let mut signals: Vec<FnSignalPin> = Vec::new();
     let mut running = None;
+    let mut autostart = None;
+    let mut period_ns = None;
+    let mut buf = None;
     for token in tokens {
         let (key, value) = token?;
         if running.is_some() {
-            return Err(err("token after running="));
+            // After `running=` only the settings follow, each once.
+            match key {
+                "autostart" if autostart.is_none() => {
+                    autostart =
+                        Some(parse_row_flag(value).ok_or_else(|| err("autostart= is not 0 or 1"))?);
+                }
+                "period_ns" if period_ns.is_none() => {
+                    period_ns = Some(
+                        parse_row_decimal::<u32>(value)
+                            .ok_or_else(|| err("period_ns= is not a number"))?,
+                    );
+                }
+                "buf" if buf.is_none() => {
+                    buf = Some(
+                        parse_row_decimal::<u32>(value)
+                            .ok_or_else(|| err("buf= is not a number"))?,
+                    );
+                }
+                _ => return Err(err("token after running= is not a setting, or is repeated")),
+            }
+            continue;
         }
         if key == "running" {
-            running = Some(match value {
-                "0" => false,
-                "1" => true,
-                _ => return Err(err("running= is not 0 or 1")),
-            });
+            running = Some(parse_row_flag(value).ok_or_else(|| err("running= is not 0 or 1"))?);
             continue;
         }
         let pin = config::pin_number(value)
@@ -507,7 +538,27 @@ pub fn parse_fn_instance_row(line: &str) -> Result<FnInstance> {
         kind,
         signals,
         running: running.ok_or_else(|| err("missing running="))?,
+        autostart,
+        period_ns,
+        buf,
     })
+}
+
+/// `0` or `1` of a `map fn` flag.
+fn parse_row_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// An unsigned decimal of a `map fn` setting: digits only, no sign or space.
+fn parse_row_decimal<T: std::str::FromStr>(value: &str) -> Option<T> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 /// Parse a whole `map fn` page: the header data and its continuation lines.
@@ -1809,6 +1860,52 @@ mod tests {
     }
 
     #[test]
+    fn map_fn_row_reads_the_stored_settings_and_leaves_absent_keys_unset() {
+        let none = parse_fn_instance_row("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0").unwrap();
+        assert_eq!(
+            (none.autostart, none.period_ns, none.buf),
+            (None, None, None)
+        );
+        let pwm = parse_fn_instance_row(
+            "  fn=pwm0 kind=pwm out=GP7 running=1 autostart=1 period_ns=1000",
+        )
+        .unwrap();
+        assert_eq!(
+            (pwm.autostart, pwm.period_ns, pwm.buf),
+            (Some(true), Some(1000), None)
+        );
+        let spi = parse_fn_instance_row(
+            "  fn=spi0 kind=spi sck=GP2 mosi=GP3 running=0 autostart=0 buf=4",
+        )
+        .unwrap();
+        assert_eq!(
+            (spi.autostart, spi.period_ns, spi.buf),
+            (Some(false), None, Some(4))
+        );
+        let uart =
+            parse_fn_instance_row("  fn=u1 kind=uart tx=GP12 rx=GP13 running=0 buf=0").unwrap();
+        assert_eq!(
+            (uart.autostart, uart.period_ns, uart.buf),
+            (None, None, Some(0))
+        );
+        let all = parse_fn_instance_row(
+            "  fn=sh0 kind=shift_in_per clk=GP2 running=0 autostart=1 period_ns=15000000 buf=16",
+        )
+        .unwrap();
+        assert_eq!(
+            (all.autostart, all.period_ns, all.buf),
+            (Some(true), Some(15_000_000), Some(16))
+        );
+        // A servo that holds a buffer size but no period: only the keys on the row are set.
+        let servo = parse_fn_instance_row("  fn=s0 kind=servo out=GP8 running=0 autostart=0 buf=2")
+            .unwrap();
+        assert_eq!(
+            (servo.autostart, servo.period_ns, servo.buf),
+            (Some(false), None, Some(2))
+        );
+    }
+
+    #[test]
     fn map_fn_row_keeps_a_kind_this_sdk_does_not_know() {
         let row =
             parse_fn_instance_row("  fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0").unwrap();
@@ -1847,6 +1944,14 @@ mod tests {
             "fn=u0 tx=GP9 running=0",
             "fn=u0 kind=uart tx=GP9 bare running=0",
             "fn=u0 kind=uart tx=GP9 running=0 extra=GP1",
+            "fn=u0 kind=uart tx=GP9 running=0 autostart=2",
+            "fn=u0 kind=uart tx=GP9 running=0 autostart=",
+            "fn=u0 kind=uart tx=GP9 running=0 period_ns=-1",
+            "fn=u0 kind=uart tx=GP9 running=0 period_ns=1x",
+            "fn=u0 kind=uart tx=GP9 running=0 period_ns=4294967296",
+            "fn=u0 kind=uart tx=GP9 running=0 buf=99999999999",
+            "fn=u0 kind=uart tx=GP9 running=0 buf=1 buf=2",
+            "fn=u0 kind=uart tx=GP9 running=0 buf=1 tx=GP2",
             "fn= kind=uart tx=GP9 running=0",
         ] {
             assert_matches!(
@@ -2461,6 +2566,19 @@ mod tests {
             [false, false, true]
         );
         assert_eq!(&device.commands()[1..], ["map fn"]);
+        // The stored settings of the golden rows: each key only where the row has it.
+        let settings: Vec<_> = rows
+            .iter()
+            .map(|r| (r.autostart, r.period_ns, r.buf))
+            .collect();
+        assert_eq!(
+            settings,
+            [
+                (Some(false), Some(0), None),
+                (None, None, Some(0)),
+                (Some(true), Some(0), None)
+            ]
+        );
     }
 
     #[test]

@@ -169,8 +169,20 @@ public sealed record FnSignalPin(string Signal, byte Pin);
 /// <param name="Kind">The kind of the instance.</param>
 /// <param name="Signals">The signals with their pins, in the order of the map.</param>
 /// <param name="Running">Whether the instance is running (<c>running=1</c>).</param>
+/// <param name="Autostart">The stored <c>autostart</c> setting; null when the row does not carry
+/// the key.</param>
+/// <param name="PeriodNs">The stored <c>period_ns</c> setting (0 is "unset"); null when the row
+/// does not carry the key.</param>
+/// <param name="Buf">The stored <c>buf</c> setting in kilobytes (0 is "unset"); null when the row
+/// does not carry the key.</param>
 public sealed record FnInstance(
-    string Id, FnKind Kind, IReadOnlyList<FnSignalPin> Signals, bool Running)
+    string Id,
+    FnKind Kind,
+    IReadOnlyList<FnSignalPin> Signals,
+    bool Running,
+    bool? Autostart = null,
+    uint? PeriodNs = null,
+    uint? Buf = null)
 {
     /// <summary>The pin of the signal <paramref name="signal"/>, if the instance has it.</summary>
     public byte? PinOf(string signal)
@@ -791,9 +803,11 @@ public static class InstanceProtocol
     // ------------------------------------------------------------- map fn
 
     /// <summary>Parse one <c>map fn</c> row: <c>fn=&lt;id&gt; kind=&lt;kind&gt;
-    /// &lt;signal&gt;=GP&lt;n&gt;... running=&lt;0|1&gt;</c>. The row has this shape or it is a
-    /// protocol violation: <c>fn=</c> and <c>kind=</c> first, <c>running=</c> last, and a pin
-    /// for every signal in between.</summary>
+    /// &lt;signal&gt;=GP&lt;n&gt;... running=&lt;0|1&gt; [autostart=&lt;0|1&gt;]
+    /// [period_ns=&lt;n&gt;] [buf=&lt;kb&gt;]</c>. The row has this shape or it is a protocol
+    /// violation: <c>fn=</c> and <c>kind=</c> first, a pin for every signal in between, then
+    /// <c>running=</c> and the settings the kind has or holds (each at most once). A key that is
+    /// not on the row stays null.</summary>
     public static FnInstance ParseFnInstanceRow(string line)
     {
         var text = line.Trim();
@@ -818,11 +832,35 @@ public static class InstanceProtocol
 
         var signals = new List<FnSignalPin>();
         bool? running = null;
+        bool? autostart = null;
+        uint? periodNs = null;
+        uint? buf = null;
         foreach (var (key, value) in pairs.Skip(2))
         {
             if (running is not null)
             {
-                throw Err("token after running=");
+                // After running= only the settings follow, each once.
+                switch (key)
+                {
+                    case "autostart" when autostart is null:
+                        autostart = value switch
+                        {
+                            "0" => false,
+                            "1" => true,
+                            _ => throw Err("autostart= is not 0 or 1"),
+                        };
+                        break;
+                    case "period_ns" when periodNs is null:
+                        periodNs = ParseRowU32(value) ?? throw Err("period_ns= is not a u32 number");
+                        break;
+                    case "buf" when buf is null:
+                        buf = ParseRowU32(value) ?? throw Err("buf= is not a u32 number");
+                        break;
+                    default:
+                        throw Err("token after running= is not a setting, or is repeated");
+                }
+
+                continue;
             }
 
             if (key == "running")
@@ -843,8 +881,19 @@ public static class InstanceProtocol
             pairs[0].Value,
             new FnKind(pairs[1].Value),
             signals,
-            running ?? throw Err("missing running="));
+            running ?? throw Err("missing running="),
+            autostart,
+            periodNs,
+            buf);
     }
+
+    /// <summary>The u32 of a <c>map fn</c> setting: ASCII digits only; null for any other text.</summary>
+    private static uint? ParseRowU32(string value) =>
+        value.Length > 0
+            && value.All(static c => c is >= '0' and <= '9')
+            && uint.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+            ? n
+            : null;
 
     /// <summary>The number of a canonical pin name <c>GP(0|[1-9][0-9]*)</c> that is a DIO
     /// pin; null for any other text.</summary>

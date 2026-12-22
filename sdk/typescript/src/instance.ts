@@ -294,6 +294,12 @@ export interface FnInstance {
   signals: FnSignalPin[];
   /** Whether the instance is running (`running=1`). */
   running: boolean;
+  /** The stored `autostart` setting; absent when the row does not carry the key. */
+  autostart?: boolean;
+  /** The stored `period_ns` setting (0 is "unset"); absent when the row does not carry the key. */
+  periodNs?: number;
+  /** The stored `buf` setting in kilobytes (0 is "unset"); absent when the row does not carry the key. */
+  buf?: number;
 }
 
 /** The pin of the signal `signal` of `instance`, if it has the signal. */
@@ -311,9 +317,12 @@ export interface FnInstancePage {
 const GP_PIN = /^GP(0|[1-9][0-9]*)$/;
 
 /**
- * Parse one `map fn` row: `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`.
+ * Parse one `map fn` row:
+ * `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1> [autostart=<0|1>] [period_ns=<n>] [buf=<kb>]`.
  * The row has this shape or it is a protocol violation: `fn=` and `kind=`
- * first, `running=` last, and a pin for every signal in between.
+ * first, a pin for every signal in between, then `running=` and the settings
+ * the kind has or holds (each at most once). A key that is not on the row
+ * leaves its property absent.
  */
 export function parseFnInstanceRow(line: string): FnInstance {
   const text = line.trim();
@@ -333,8 +342,22 @@ export function parseFnInstanceRow(line: string): FnInstance {
   }
   const signals: FnSignalPin[] = [];
   let running: boolean | undefined;
+  const settings: { autostart?: boolean; periodNs?: number; buf?: number } = {};
   for (const [key, value] of rest) {
-    if (running !== undefined) throw err("token after running=");
+    if (running !== undefined) {
+      // After `running=` only the settings follow, each once.
+      if (key === "autostart" && settings.autostart === undefined) {
+        if (value !== "0" && value !== "1") throw err("autostart= is not 0 or 1");
+        settings.autostart = value === "1";
+      } else if (key === "period_ns" && settings.periodNs === undefined) {
+        settings.periodNs = settingNumber(value, "period_ns", err);
+      } else if (key === "buf" && settings.buf === undefined) {
+        settings.buf = settingNumber(value, "buf", err);
+      } else {
+        throw err("token after running= is not a setting, or is repeated");
+      }
+      continue;
+    }
     if (key === "running") {
       if (value !== "0" && value !== "1") throw err("running= is not 0 or 1");
       running = value === "1";
@@ -348,7 +371,15 @@ export function parseFnInstanceRow(line: string): FnInstance {
     signals.push({ signal: key, pin });
   }
   if (running === undefined) throw err("missing running=");
-  return { id: first[1], kind: fnKindFromName(second[1]), signals, running };
+  return { id: first[1], kind: fnKindFromName(second[1]), signals, running, ...settings };
+}
+
+/** An unsigned decimal u32 of a `map fn` setting: digits only. */
+function settingNumber(value: string, key: string, err: (msg: string) => SdkError): number {
+  if (!/^\d+$/.test(value)) throw err(`${key}= is not a number`);
+  const n = Number(value);
+  if (n > U32_MAX) throw err(`${key}= is out of range`);
+  return n;
 }
 
 /** Parse a whole `map fn` page: the header data (`count=<n> [next=<index>]`) and its continuation lines. */

@@ -14,6 +14,7 @@ optional key of an answer is ``None`` when the device did not send it.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TypeVar
@@ -29,6 +30,7 @@ from .types import (
 
 _ID_CHARS = re.compile(r"[A-Za-z0-9_]+")
 _GP_PIN = re.compile(r"GP(0|[1-9][0-9]*)")
+_ROW_DECIMAL = re.compile(r"[0-9]+")
 _HEX_WORD = re.compile(r"0[xX]([0-9a-fA-F]+)")
 _DEC_NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 _HEX_OR_DEC = re.compile(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)")
@@ -343,6 +345,15 @@ class FnInstance:
     signals: tuple[FnSignalPin, ...]
     #: Whether the instance is running (``running=1``).
     running: bool
+    #: The stored ``autostart`` setting; ``None`` when the row does not carry
+    #: the key.
+    autostart: bool | None = None
+    #: The stored ``period_ns`` setting (0 is "unset"); ``None`` when the row
+    #: does not carry the key.
+    period_ns: int | None = None
+    #: The stored ``buf`` setting in kilobytes (0 is "unset"); ``None`` when
+    #: the row does not carry the key.
+    buf: int | None = None
 
     def pin_of(self, signal: str) -> int | None:
         """The pin of the signal ``signal``, if the instance has it."""
@@ -364,9 +375,11 @@ class FnInstancePage:
 
 def parse_fn_instance_row(line: str) -> FnInstance:
     """Parse one ``map fn`` row: ``fn=<id> kind=<kind> <signal>=GP<n>...
-    running=<0|1>``. The row has this shape or it is a protocol violation:
-    ``fn=`` and ``kind=`` first, ``running=`` last, and a pin for every signal
-    in between."""
+    running=<0|1> [autostart=<0|1>] [period_ns=<n>] [buf=<kb>]``. The row has
+    this shape or it is a protocol violation: ``fn=`` and ``kind=`` first, a
+    pin for every signal in between, then ``running=`` and the settings the
+    kind has or holds (each at most once). A key that is not on the row stays
+    ``None``."""
     text = line.strip()
 
     def err(msg: str) -> ParseError:
@@ -384,9 +397,23 @@ def parse_fn_instance_row(line: str) -> FnInstance:
         raise err("missing kind= second")
     signals: list[FnSignalPin] = []
     running: bool | None = None
+    autostart: bool | None = None
+    period_ns: int | None = None
+    buf: int | None = None
     for key, value in pairs[2:]:
         if running is not None:
-            raise err("token after running=")
+            # After ``running=`` only the settings follow, each once.
+            if key == "autostart" and autostart is None:
+                if value not in ("0", "1"):
+                    raise err("autostart= is not 0 or 1")
+                autostart = value == "1"
+            elif key == "period_ns" and period_ns is None:
+                period_ns = _row_u32(value, key, err)
+            elif key == "buf" and buf is None:
+                buf = _row_u32(value, key, err)
+            else:
+                raise err("token after running= is not a setting, or is repeated")
+            continue
         if key == "running":
             if value not in ("0", "1"):
                 raise err("running= is not 0 or 1")
@@ -404,7 +431,17 @@ def parse_fn_instance_row(line: str) -> FnInstance:
         kind=fn_kind_from_name(pairs[1][1]),
         signals=tuple(signals),
         running=running,
+        autostart=autostart,
+        period_ns=period_ns,
+        buf=buf,
     )
+
+
+def _row_u32(value: str, key: str, err: Callable[[str], ParseError]) -> int:
+    """The u32 decimal of a ``map fn`` setting: digits only."""
+    if not _ROW_DECIMAL.fullmatch(value) or int(value) > U32:
+        raise err(f"{key}= is not a u32 number")
+    return int(value)
 
 
 def parse_fn_instance_page(header: str, lines: list[str]) -> FnInstancePage:

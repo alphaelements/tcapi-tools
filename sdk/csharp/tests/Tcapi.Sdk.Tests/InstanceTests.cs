@@ -95,6 +95,24 @@ public class MapFnTests
     }
 
     [Fact]
+    public void TheStoredSettingsAreReadAndAnAbsentKeyStaysNull()
+    {
+        var none = InstanceProtocol.ParseFnInstanceRow("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0");
+        Assert.Equal((null, null, null), (none.Autostart, none.PeriodNs, none.Buf));
+        var pwm = InstanceProtocol.ParseFnInstanceRow(
+            "  fn=pwm0 kind=pwm out=GP7 running=1 autostart=1 period_ns=1000");
+        Assert.Equal((true, (uint?)1000, (uint?)null), (pwm.Autostart, pwm.PeriodNs, pwm.Buf));
+        var spi = InstanceProtocol.ParseFnInstanceRow(
+            "  fn=spi0 kind=spi sck=GP2 mosi=GP3 running=0 autostart=0 buf=4");
+        Assert.Equal((false, (uint?)null, (uint?)4), (spi.Autostart, spi.PeriodNs, spi.Buf));
+        var uart = InstanceProtocol.ParseFnInstanceRow("  fn=u1 kind=uart tx=GP12 rx=GP13 running=0 buf=0");
+        Assert.Equal(((bool?)null, (uint?)null, (uint?)0), (uart.Autostart, uart.PeriodNs, uart.Buf));
+        var every = InstanceProtocol.ParseFnInstanceRow(
+            "  fn=sh0 kind=shift_in_per clk=GP2 running=0 autostart=1 period_ns=4294967295 buf=16");
+        Assert.Equal((true, (uint?)4294967295, (uint?)16), (every.Autostart, every.PeriodNs, every.Buf));
+    }
+
+    [Fact]
     public void ARepeatedSignalIsKeptOncePerPin()
     {
         var row = InstanceProtocol.ParseFnInstanceRow("  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0");
@@ -126,6 +144,13 @@ public class MapFnTests
     [InlineData("fn=u0 tx=GP9 running=0")]
     [InlineData("fn=u0 kind=uart tx=GP9 bare running=0")]
     [InlineData("fn=u0 kind=uart tx=GP9 running=0 extra=GP1")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 autostart=2")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 autostart=")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 period_ns=-1")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 period_ns=1x")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 period_ns=4294967296")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 buf=1 buf=2")]
+    [InlineData("fn=u0 kind=uart tx=GP9 running=0 buf=1 tx=GP2")]
     [InlineData("fn= kind=uart tx=GP9 running=0")]
     public void AMalformedRowIsAParseError(string row) =>
         TestHelpers.AssertSdkThrows(ErrorCode.Parse, () => InstanceProtocol.ParseFnInstanceRow(row));

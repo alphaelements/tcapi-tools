@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # Shift register function instances of kind `shift_in`, `shift_in_per` and `shift_out` (PFN-011,
 # PFN-012, docs/30-usb-protocol.md sections 16.4 and 16.5): `shift cfg/get/set/update/start/stop/

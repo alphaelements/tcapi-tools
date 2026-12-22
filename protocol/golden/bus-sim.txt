@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # The bus commands against the simulator's virtual targets with the faults injected (SPEC-P3-SIM-001
 # .. SPEC-P3-SIM-005, VBUS-007/VBUS-008/VBUS-017). `spi.txt`, `i2c.txt` and `seq.txt` cover the
