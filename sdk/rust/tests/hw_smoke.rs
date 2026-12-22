@@ -209,7 +209,9 @@ fn hw_full_smoke() {
     assert_ne!(status.state, PatternState::Running);
 
     // --- timestamp: arm / get / disarm (counted read, incl. count=0) ---
-    conn.ts_arm(0x07FF, EdgeMode::Both).expect("ts arm");
+    // `ts arm` accepts input pins only (physical GP bits): GP11.. here.
+    conn.ts_arm(VALID_DIO_MASK & !0xFFF, EdgeMode::Both)
+        .expect("ts arm");
     let ts_status = conn.ts_status().expect("ts status");
     assert!(ts_status.armed, "ts status after arm: {ts_status:?}");
     let result = conn.ts_get(TS_GET_MAX).expect("ts get");
@@ -321,7 +323,9 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
     assert_eq!(accepted, 4);
 
     // --- Pass 1: ts arm rising → run → ts get → strict tail check ---
-    conn.ts_arm(0xF, EdgeMode::Rising).expect("ts arm rising");
+    // Mask and event bits are physical GP positions (bit N = GPN): the rig reads
+    // the walk back on GP4..GP7, and `ts arm` accepts input pins only.
+    conn.ts_arm(0xF0, EdgeMode::Rising).expect("ts arm rising");
     conn.pattern_run_once().expect("pattern run for ts");
     wait_pattern_idle(conn, "ts loopback");
 
@@ -336,7 +340,7 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
     for (i, e) in edges.iter().enumerate() {
         println!(
             "  [{i}] inputs=0x{:X} ticks={} kind={:?}",
-            e.inputs & 0xF,
+            (e.inputs >> 4) & 0xF,
             e.ticks,
             e.kind
         );
@@ -347,7 +351,7 @@ fn run_loopback_edge_capture(conn: &mut Connection) {
     // over the pins with outputs already at 0x0 (see fn doc); the last
     // three steps [0x3, 0x7, 0xF] are always observable and must appear
     // as a contiguous trailing subsequence.
-    let nibbles: Vec<u32> = edges.iter().map(|e| e.inputs & 0xF).collect();
+    let nibbles: Vec<u32> = edges.iter().map(|e| (e.inputs >> 4) & 0xF).collect();
     let expected_tail: &[u32] = &EXPECTED_TAIL[1..]; // [0x3, 0x7, 0xF]
     assert!(
         nibbles.len() >= expected_tail.len(),
