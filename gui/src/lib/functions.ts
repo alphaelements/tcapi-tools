@@ -30,6 +30,8 @@ export interface FnInstanceUi {
   kind: string;
   /// `<signal>=GP<n>` of each signal, in the order of the map.
   signals: string;
+  /// The same, one entry per pin (a signal with several pins, the chip selects of an SPI bus, repeats).
+  signalPins: { signal: string; pin: number }[];
   running: boolean;
   /// The control that drives it; null for the kinds the GUI has no controls for.
   control: ControlKind | null;
@@ -66,6 +68,7 @@ export function toInstanceUi(wire: WireFnInstance): FnInstanceUi {
     id: wire.id,
     kind,
     signals: signalsText(wire.signals),
+    signalPins: wire.signals.map((s) => ({ signal: s.signal, pin: s.pin })),
     running: wire.running,
     control: controlKindOf(kind),
   };

@@ -68,6 +68,10 @@ describe("a row of the instance table", () => {
       id: "keyp",
       kind: "shift_in_per",
       signals: "clk=GP14 data=GP15",
+      signalPins: [
+        { signal: "clk", pin: 14 },
+        { signal: "data", pin: 15 },
+      ],
       running: true,
       control: "shift",
     });
@@ -78,6 +82,7 @@ describe("a row of the instance table", () => {
       id: "f0",
       kind: "x_future",
       signals: "",
+      signalPins: [],
       running: false,
       control: null,
     });
