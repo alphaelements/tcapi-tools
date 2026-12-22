@@ -83,6 +83,22 @@ impl Connection {
         Self::establish(Transport::from_port(port)?, String::new())
     }
 
+    /// Connect over a byte stream that is not a serial port, such as the
+    /// standard input and output of a child process that speaks the device's
+    /// text protocol. The reads should block, or time out with
+    /// [`std::io::ErrorKind::TimedOut`]; any other error, `WouldBlock`
+    /// included, ends the connection. `version` is checked as in
+    /// [`Connection::open`].
+    ///
+    /// Dropping the connection drops `writer` but does not interrupt a read
+    /// that is blocked: `reader` is released when the peer closes its end.
+    pub fn from_io(
+        reader: impl std::io::Read + Send + 'static,
+        writer: impl std::io::Write + Send + 'static,
+    ) -> Result<Self> {
+        Self::establish(Transport::from_blocking_io(reader, writer), String::new())
+    }
+
     /// Set the command response timeout (default 2 s).
     pub fn set_timeout(&mut self, timeout: Duration) {
         // Only fails when another thread panicked while holding the
@@ -337,6 +353,24 @@ impl Connection {
     /// gets every event.
     pub fn subscribe_events(&mut self) -> Result<EventReceiver> {
         self.transport.subscribe_events()
+    }
+
+    /// Receive the push events that arrive, without subscribing: nothing is
+    /// sent to the device. The device announces completions
+    /// ([`PushEvent::PatternDone`], [`PushEvent::ClkDone`], ...), the failsafe,
+    /// UART and burst data, and shift register changes
+    /// ([`PushEvent::ShiftChange`], `notify_on_change`) on its own.
+    /// [`PushEvent::Events`] (input changes) and [`PushEvent::ShiftSamples`]
+    /// arrive only while a receiver of [`Connection::subscribe_events`] is
+    /// held. That subscription is separate because it makes the device answer
+    /// `ts arm`, `ts get`, `ts disarm` and `shift read` (without
+    /// `notify_on_change`) with `ERR BUSY`.
+    ///
+    /// The queue and its overflow notice are those of
+    /// [`Connection::subscribe_events`]. When the device goes away, receivers
+    /// of both kinds report `Disconnected` after the last queued event.
+    pub fn listen_events(&mut self) -> Result<EventReceiver> {
+        self.transport.listen_events()
     }
 
     // --- sync ---

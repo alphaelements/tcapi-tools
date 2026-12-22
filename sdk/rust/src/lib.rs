@@ -26,6 +26,11 @@
 //! # Ok::<(), tcapi_sdk::SdkError>(())
 //! ```
 
+/// Compiles the example of the crate README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctest;
+
 pub mod bus;
 pub mod config;
 pub mod connection;

@@ -30,7 +30,12 @@
 //!   hide it), and the `subscribe off` is sent lazily, before the next
 //!   operation. That `subscribe off` is housekeeping: if it fails the
 //!   failure is logged and the operation proceeds (resynchronising first after
-//!   a timeout).
+//!   a timeout). A listener ([`Transport::listen_events`]) takes what arrives
+//!   anyway and never switches the subscription.
+//! - **End of the stream.** When the device goes away, every receiver yields
+//!   what is still queued and then reports `Disconnected`; attaching a new one
+//!   fails with [`SdkError::Disconnected`]. A receiver whose queue was full at
+//!   that moment is not told how many pushes it lost last.
 //! - **Delivery and loss (AC9).** The reader thread decodes `! TS` blocks
 //!   and delivers them on bounded queues of [`EVENT_QUEUE_CAPACITY`] pushes
 //!   per subscriber, so a subscriber that does not read can never stall the
@@ -58,7 +63,7 @@ use std::io::{Read, Write};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -115,6 +120,9 @@ impl Deref for EventReceiver {
 /// One attached subscriber: its bounded queue and what was dropped for it
 /// since the last push that fitted.
 struct Subscriber {
+    /// `true` for a listener ([`Transport::listen_events`]): it takes what
+    /// arrives and does not keep the device subscription alive.
+    passive: bool,
     tx: SyncSender<PushEvent>,
     alive: Weak<()>,
     dropped_pushes: u64,
@@ -122,8 +130,9 @@ struct Subscriber {
 }
 
 impl Subscriber {
-    fn new(tx: SyncSender<PushEvent>, alive: Weak<()>) -> Self {
+    fn new(passive: bool, tx: SyncSender<PushEvent>, alive: Weak<()>) -> Self {
         Self {
+            passive,
             tx,
             alive,
             dropped_pushes: 0,
@@ -178,7 +187,18 @@ impl Subscriber {
     }
 }
 
-type Subscribers = Arc<Mutex<Vec<Subscriber>>>;
+/// The attached receivers, shared by the reader (which feeds them) and the
+/// caller thread (which attaches them).
+#[derive(Default)]
+struct SubscriberList {
+    attached: Vec<Subscriber>,
+    /// The reader has stopped: nothing will ever be delivered again. Set
+    /// under the lock, so a receiver is either dropped by the reader or
+    /// refused, never left waiting.
+    ended: bool,
+}
+
+type Subscribers = Arc<Mutex<SubscriberList>>;
 
 /// The block-number monitor, shared by the reader (which feeds it) and the
 /// caller thread (which restarts it at `subscribe on`).
@@ -264,12 +284,23 @@ impl Transport {
         Ok(Self::from_io(Box::new(read_half), Box::new(port)))
     }
 
+    /// Build a transport over a byte stream pair whose reads may block for ever
+    /// (the pipes of a child process). A helper thread does the blocking
+    /// reads; it ends with the stream, so dropping the transport never waits
+    /// for a read.
+    pub fn from_blocking_io(
+        reader: impl Read + Send + 'static,
+        writer: impl Write + Send + 'static,
+    ) -> Self {
+        Self::from_io(Box::new(PumpedReader::spawn(reader)), Box::new(writer))
+    }
+
     /// Build a transport over any byte stream pair. `reader` must return
     /// `ErrorKind::TimedOut` periodically when idle (so the reader thread can
     /// notice shutdown) and `Ok(0)` only at end of stream.
     pub(crate) fn from_io(reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>) -> Self {
         let (resp_tx, responses) = mpsc::channel();
-        let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
+        let subscribers: Subscribers = Arc::new(Mutex::new(SubscriberList::default()));
         let monitor: SharedMonitor = Arc::new(Mutex::new(StreamMonitor::new()));
         let hook_slot: HookSlot = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -371,14 +402,9 @@ impl Transport {
     /// is switched off once no subscriber is left (see the module docs).
     pub fn subscribe_events(&mut self) -> Result<EventReceiver> {
         self.ensure_synced()?;
-        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
-        let alive = Arc::new(());
         // Register before asking the device so no event slips through
         // between its `OK` and the registration.
-        self.subscribers
-            .lock()
-            .expect("subscribers poisoned")
-            .push(Subscriber::new(tx, Arc::downgrade(&alive)));
+        let receiver = self.attach(false)?;
         if !self.device_subscribed {
             {
                 let mut monitor = self.monitor.lock().expect("monitor poisoned");
@@ -398,7 +424,11 @@ impl Transport {
             if let Err(e) = switched_on {
                 // Only this call registers subscribers (`&mut self`) and the
                 // reader only ever removes dead ones, so ours is the last.
-                self.subscribers.lock().expect("subscribers poisoned").pop();
+                self.subscribers
+                    .lock()
+                    .expect("subscribers poisoned")
+                    .attached
+                    .pop();
                 // A device error is a definite answer; silence is not.
                 self.subscribe_unconfirmed = !matches!(
                     e,
@@ -409,16 +439,40 @@ impl Transport {
             self.device_subscribed = true;
             self.subscribe_unconfirmed = false;
         }
+        Ok(receiver)
+    }
+
+    /// Attach a listener: it receives every push event that arrives, and
+    /// nothing is sent to the device. Without a subscriber that is what the
+    /// device announces on its own (completions, the failsafe, UART data);
+    /// `! TS` blocks arrive only while somebody holds a receiver of
+    /// [`Transport::subscribe_events`].
+    pub fn listen_events(&mut self) -> Result<EventReceiver> {
+        self.attach(true)
+    }
+
+    /// Register a receiver. Fails once the reader has stopped.
+    fn attach(&self, passive: bool) -> Result<EventReceiver> {
+        let mut list = self.subscribers.lock().expect("subscribers poisoned");
+        if list.ended {
+            return Err(SdkError::Disconnected);
+        }
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let alive = Arc::new(());
+        list.attached
+            .push(Subscriber::new(passive, tx, Arc::downgrade(&alive)));
         Ok(EventReceiver { rx, _alive: alive })
     }
 
-    /// Number of subscribers whose receiver has not been dropped.
+    /// Number of subscribers (listeners excluded) whose receiver has not been
+    /// dropped.
     fn live_subscribers(&self) -> usize {
         self.subscribers
             .lock()
             .expect("subscribers poisoned")
+            .attached
             .iter()
-            .filter(|s| s.is_alive())
+            .filter(|s| !s.passive && s.is_alive())
             .count()
     }
 
@@ -586,8 +640,15 @@ impl Transport {
         }
     }
 
+    /// The reader has stopped, or is past its last delivery: a receiver may
+    /// see the end before the thread has finished.
     fn reader_exited(&self) -> bool {
-        self.reader.as_ref().is_none_or(|h| h.is_finished())
+        let ended = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended;
+        ended || self.reader.as_ref().is_none_or(|h| h.is_finished())
     }
 
     /// Next response line within one command timeout. A timeout means the
@@ -686,6 +747,10 @@ impl SharedTransport {
         self.lock()?.subscribe_events()
     }
 
+    pub(crate) fn listen_events(&self) -> Result<EventReceiver> {
+        self.lock()?.listen_events()
+    }
+
     pub(crate) fn set_timeout(&self, timeout: Duration) -> Result<()> {
         self.lock()?.set_timeout(timeout);
         Ok(())
@@ -735,6 +800,77 @@ impl Drop for Transport {
     }
 }
 
+/// Turns blocking reads into the timed ones [`reader_loop`] needs.
+struct PumpedReader {
+    chunks: Receiver<std::io::Result<Vec<u8>>>,
+    pending: std::io::Cursor<Vec<u8>>,
+}
+
+impl PumpedReader {
+    fn spawn(mut inner: impl Read + Send + 'static) -> Self {
+        // Bounded: a peer that floods is slowed down by its own full pipe.
+        let (tx, chunks) = mpsc::sync_channel(64);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                let message = match inner.read(&mut buf) {
+                    Ok(0) => return, // EOF: the closed channel says so
+                    Ok(n) => Ok(buf[..n].to_vec()),
+                    Err(e) if is_transient(e.kind()) => continue,
+                    Err(e) => Err(e),
+                };
+                let failed = message.is_err();
+                if tx.send(message).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        Self {
+            chunks,
+            pending: std::io::Cursor::new(Vec::new()),
+        }
+    }
+}
+
+impl Read for PumpedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.pending.read(buf)?;
+        if n > 0 || buf.is_empty() {
+            return Ok(n);
+        }
+        match self.chunks.recv_timeout(READ_POLL_INTERVAL) {
+            Ok(chunk) => {
+                self.pending = std::io::Cursor::new(chunk?);
+                self.pending.read(buf)
+            }
+            Err(RecvTimeoutError::Timeout) => Err(std::io::ErrorKind::TimedOut.into()),
+            Err(RecvTimeoutError::Disconnected) => Ok(0),
+        }
+    }
+}
+
+/// Ends the receivers when the reader stops, also when it stops by a panic (a
+/// [`TrafficHook`] runs on its thread).
+struct EndOfStream(Subscribers);
+
+impl Drop for EndOfStream {
+    fn drop(&mut self) {
+        let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        list.ended = true;
+        // Dropping the senders ends every receiver once it has taken what is
+        // still queued.
+        list.attached.clear();
+    }
+}
+
+/// Read errors that only mean "nothing yet".
+fn is_transient(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+    )
+}
+
 fn reader_loop(
     mut port: Box<dyn Read + Send>,
     resp_tx: Sender<String>,
@@ -743,6 +879,7 @@ fn reader_loop(
     hook_slot: HookSlot,
     shutdown: Arc<AtomicBool>,
 ) {
+    let _end = EndOfStream(Arc::clone(&subscribers));
     let mut acc: Vec<u8> = Vec::new();
     let mut discarding = false;
     let mut chunk = [0u8; 256];
@@ -792,13 +929,11 @@ fn reader_loop(
                     }
                 }
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if is_transient(e.kind()) => {}
             Err(_) => break, // fatal I/O error: device gone
         }
     }
-    // resp_tx drops here; pending recv calls observe Disconnected.
+    // `resp_tx` and `_end` drop here; pending recv calls observe Disconnected.
 }
 
 /// Push events whose loss must not pass unseen: a malformed one is delivered
@@ -872,7 +1007,7 @@ fn dispatch_event(subscribers: &Subscribers, monitor: &SharedMonitor, line: &str
 fn deliver(subscribers: &Subscribers, events: &[PushEvent]) {
     let mut subscribers = subscribers.lock().expect("subscribers poisoned");
     for event in events {
-        subscribers.retain_mut(|sub| sub.deliver(event));
+        subscribers.attached.retain_mut(|sub| sub.deliver(event));
     }
 }
 
