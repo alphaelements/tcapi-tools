@@ -771,6 +771,13 @@ subscriber turns the device subscription on, the last one turns it off.
 Push events (`! TS` blocks and the other eleven kinds) arrive between
 command/response pairs; the delivery mechanism is language-specific.
 
+The Rust SDK also has `listen_events()`: it receives what the device announces
+without a subscription (completions, the failsafe, UART and burst data, shift
+register changes) and sends nothing, so `ts_arm`, `ts_get` and `shift_read`
+stay usable. It is meant for a
+process that keeps one connection open, such as an MCP server. The other SDKs
+do not have it.
+
 ### Sync Commands
 
 ```rust
@@ -1254,7 +1261,22 @@ impl Connection {
     /// does not keep up gets `Loss(StreamLoss::Overflow)` and no event is
     /// dropped silently. No async runtime dependency.
     pub fn subscribe_events(&mut self) -> Result<EventReceiver>
+
+    /// Attach a listener: the same queue, but nothing is sent to the device
+    /// and the listener does not keep the device subscription on. It also
+    /// receives the `! TS` blocks while somebody else is subscribed.
+    pub fn listen_events(&mut self) -> Result<EventReceiver>
+
+    /// Connect over a pair of blocking byte streams (for example the pipes of
+    /// a child process).
+    pub fn from_io(
+        reader: impl Read + Send + 'static,
+        writer: impl Write + Send + 'static,
+    ) -> Result<Self>
 }
+
+// When the device goes away, every receiver yields what is still queued and
+// then reports `RecvTimeoutError::Disconnected`.
 
 pub enum PushEvent {
     Events(EventBlock),

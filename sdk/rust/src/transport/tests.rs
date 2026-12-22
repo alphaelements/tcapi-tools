@@ -411,10 +411,14 @@ fn subscribe_is_reference_counted_and_fans_out() {
 #[test]
 fn resubscribing_before_the_pending_off_reuses_the_device_subscription() {
     let (mut t, dev) = transport_with(basic_device);
+    // The listener shows when the reader is done with the first event, so
+    // that it cannot reach the second subscriber.
+    let listener = t.listen_events().unwrap();
     let rx = t.subscribe_events().unwrap();
     drop(rx);
     dev.inject("! PATTERN_DONE loops=1");
-    wait_until("subscriber pruned", || t.live_subscribers() == 0);
+    listener.recv_timeout(WAIT).unwrap();
+    assert_eq!(t.live_subscribers(), 0);
 
     let rx2 = t.subscribe_events().unwrap();
     dev.inject("! PATTERN_DONE loops=2");
@@ -520,7 +524,7 @@ fn timed_out_subscribe_off_with_dead_device_reports_disconnected() {
 #[test]
 fn push_interleaved_with_response_reaches_events_not_responses() {
     let (mut t, _dev) = transport_with(|c| match c {
-        "read" => lines(&[&format!("! TS {TS_SEQ0}"), "OK in=0x00000003"]),
+        "read" => lines(&[format!("! TS {TS_SEQ0}").as_str(), "OK in=0x00000003"]),
         other => basic_device(other),
     });
     let events = t.subscribe_events().unwrap();
@@ -1038,4 +1042,117 @@ fn ts_get_style_count_above_the_caller_limit_is_a_parse_error_and_resyncs() {
         Err(SdkError::Parse(_))
     );
     assert_eq!(t.command("read").unwrap(), "in=0x00000001");
+}
+
+// --- passive listeners and the end of the stream ---
+
+#[test]
+fn a_listener_receives_unsubscribed_pushes_without_sending_anything() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.listen_events().unwrap();
+    dev.inject("! PATTERN_DONE loops=3");
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        PushEvent::PatternDone { loops: 3 }
+    );
+    t.command("read").unwrap();
+    assert_eq!(dev.commands(), ["read"], "listening must not subscribe");
+}
+
+#[test]
+fn a_listener_does_not_keep_the_device_subscription_alive() {
+    let (mut t, dev) = transport_with(basic_device);
+    let listener = t.listen_events().unwrap();
+    let rx = t.subscribe_events().unwrap();
+
+    // While somebody is subscribed the listener gets the blocks as well.
+    dev.inject(&format!("! TS {TS_SEQ0}"));
+    let expected = PushEvent::Events(block(0, 750, 1));
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), expected);
+    assert_eq!(listener.recv_timeout(WAIT).unwrap(), expected);
+
+    drop(rx);
+    t.command("read").unwrap();
+    assert_eq!(dev.commands(), ["subscribe on", "subscribe off", "read"]);
+
+    // It outlives the subscription.
+    dev.inject("! PATTERN_DONE loops=1");
+    assert_eq!(
+        listener.recv_timeout(WAIT).unwrap(),
+        PushEvent::PatternDone { loops: 1 }
+    );
+}
+
+#[test]
+fn a_refused_subscription_leaves_an_earlier_listener_attached() {
+    let (mut t, dev) = transport_with(|c| match c {
+        "subscribe on" => lines(&["ERR BUSY"]),
+        other => basic_device(other),
+    });
+    let listener = t.listen_events().unwrap();
+    assert_matches!(t.subscribe_events(), Err(SdkError::Busy { .. }));
+    dev.inject("! PATTERN_DONE loops=1");
+    assert_eq!(
+        listener.recv_timeout(WAIT).unwrap(),
+        PushEvent::PatternDone { loops: 1 }
+    );
+}
+
+#[test]
+fn receivers_end_when_the_device_goes_away_after_the_queued_events() {
+    let (mut t, dev) = transport_with(basic_device);
+    let listener = t.listen_events().unwrap();
+    let rx = t.subscribe_events().unwrap();
+    dev.inject("! PATTERN_DONE loops=1");
+    drop(dev);
+    for r in [&listener, &rx] {
+        assert_eq!(
+            r.recv_timeout(WAIT).unwrap(),
+            PushEvent::PatternDone { loops: 1 },
+            "an event received before the end is still delivered"
+        );
+        assert_eq!(
+            r.recv_timeout(WAIT),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+    // Attaching to a dead stream fails instead of waiting for ever, also
+    // when the device was subscribed (so that no command would be sent).
+    assert_matches!(t.listen_events(), Err(SdkError::Disconnected));
+    assert_matches!(t.subscribe_events(), Err(SdkError::Disconnected));
+}
+
+#[test]
+fn a_panicking_traffic_hook_ends_the_receivers_instead_of_stranding_them() {
+    let (mut t, dev) = transport_with(basic_device);
+    let rx = t.listen_events().unwrap();
+    t.set_traffic_hook(Some(Arc::new(|direction, _| {
+        assert_ne!(
+            direction,
+            TrafficDirection::Event,
+            "hook failure under test"
+        );
+    })));
+    dev.inject("! PATTERN_DONE loops=1");
+    assert_eq!(
+        rx.recv_timeout(WAIT),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_matches!(t.listen_events(), Err(SdkError::Disconnected));
+}
+
+#[test]
+fn a_write_failure_after_the_end_is_always_disconnected() {
+    // The receiver ends before the reader thread has finished; the command
+    // that follows at once must not see the raw I/O error.
+    for _ in 0..200 {
+        let (mut t, dev) = transport_with(basic_device);
+        let rx = t.listen_events().unwrap();
+        drop(dev);
+        assert_eq!(
+            rx.recv_timeout(WAIT),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_matches!(t.command("read"), Err(SdkError::Disconnected));
+    }
 }
