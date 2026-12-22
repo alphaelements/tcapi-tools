@@ -1,7 +1,9 @@
+mod bus_commands;
 mod commands;
 mod events;
 #[cfg(all(test, unix))]
 mod fake_device;
+mod instances;
 mod state;
 
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,18 @@ pub fn run() {
             commands::map_get,
             commands::map_replace,
             commands::map_apply_file,
+            instances::map_apply_instances,
+            bus_commands::spi_caps,
+            bus_commands::spi_cfg,
+            bus_commands::spi_xfer,
+            bus_commands::i2c_caps,
+            bus_commands::i2c_cfg,
+            bus_commands::i2c_xfer,
+            bus_commands::i2c_scan,
+            bus_commands::uart_caps,
+            bus_commands::uart_cfg,
+            bus_commands::uart_send,
+            bus_commands::uart_rx,
             commands::map_usage,
             commands::map_fn,
             commands::caps_fn,

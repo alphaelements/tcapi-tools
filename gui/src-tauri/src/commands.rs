@@ -35,7 +35,7 @@ fn detail_line(detail: &ErrorDetail) -> String {
 /// carries continuation lines (`ERR BAD_MAP count=N`, `ERR NO_RESOURCE
 /// count=N`) lists every one of them, in the order the device sent them, one
 /// per line under the SDK's own message.
-fn err<E: std::error::Error + 'static>(e: E) -> String {
+pub(crate) fn err<E: std::error::Error + 'static>(e: E) -> String {
     let mut text = e.to_string();
     let any: &(dyn std::error::Error + 'static) = &e;
     let details: &[ErrorDetail] = match any.downcast_ref::<SdkError>() {
