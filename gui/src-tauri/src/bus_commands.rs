@@ -41,10 +41,78 @@ pub fn i2c_transfer(
     .map_err(err)
 }
 
+/// The body of each command against a connection, so that a test can run it against a fake
+/// device and read the wire it sent. The Tauri commands below only take the shared connection.
+pub mod run {
+    use super::{err, i2c_transfer, I2cOp};
+    use tcapi_sdk::{
+        Connection, I2cCaps, I2cCfg, I2cConfig, I2cScan, SpiCaps, SpiCfg, SpiConfig, UartCaps,
+        UartCfg, UartConfig, XferResult,
+    };
+
+    pub fn spi_caps(conn: &mut Connection) -> Result<SpiCaps, String> {
+        conn.spi_caps().map_err(err)
+    }
+
+    pub fn spi_cfg(conn: &mut Connection, id: &str, cfg: &SpiCfg) -> Result<SpiConfig, String> {
+        conn.spi_cfg(id, cfg).map_err(err)
+    }
+
+    pub fn spi_xfer(
+        conn: &mut Connection,
+        id: &str,
+        cs: Option<u8>,
+        tx: &[u8],
+        rx: Option<u32>,
+    ) -> Result<XferResult, String> {
+        conn.spi_xfer(id, cs, tx, rx).map_err(err)
+    }
+
+    pub fn i2c_caps(conn: &mut Connection) -> Result<I2cCaps, String> {
+        conn.i2c_caps().map_err(err)
+    }
+
+    pub fn i2c_cfg(conn: &mut Connection, id: &str, cfg: &I2cCfg) -> Result<I2cConfig, String> {
+        conn.i2c_cfg(id, cfg).map_err(err)
+    }
+
+    pub fn i2c_xfer(
+        conn: &mut Connection,
+        id: &str,
+        op: I2cOp,
+        addr: u16,
+        tx: &[u8],
+        rx: Option<u32>,
+        unstick: bool,
+    ) -> Result<XferResult, String> {
+        i2c_transfer(conn, id, op, addr, tx, rx, unstick)
+    }
+
+    pub fn i2c_scan(conn: &mut Connection, id: &str, unstick: bool) -> Result<I2cScan, String> {
+        conn.i2c_scan(id, unstick).map_err(err)
+    }
+
+    pub fn uart_caps(conn: &mut Connection) -> Result<UartCaps, String> {
+        conn.uart_caps().map_err(err)
+    }
+
+    pub fn uart_cfg(conn: &mut Connection, id: &str, cfg: &UartCfg) -> Result<UartConfig, String> {
+        conn.uart_cfg(id, cfg).map_err(err)
+    }
+
+    pub fn uart_send(conn: &mut Connection, id: &str, tx: &[u8]) -> Result<u32, String> {
+        conn.uart_send(id, tx).map_err(err)
+    }
+
+    pub fn uart_rx(conn: &mut Connection, id: &str, on: bool) -> Result<(), String> {
+        conn.uart_rx(id, on).map_err(err)
+    }
+}
+
 #[tauri::command]
 pub async fn spi_caps(state: State<'_, SharedState>) -> Result<SpiCaps, String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.spi_caps().map_err(err)).await
+    with_state(shared, |inner| run::spi_caps(inner.conn()?)).await
 }
 
 /// `spi cfg <id> ...`: replace the configuration of an SPI instance and start it.
@@ -55,10 +123,7 @@ pub async fn spi_cfg(
     cfg: SpiCfg,
 ) -> Result<SpiConfig, String> {
     let shared = state.inner().clone();
-    with_state(shared, move |inner| {
-        inner.conn()?.spi_cfg(&id, &cfg).map_err(err)
-    })
-    .await
+    with_state(shared, move |inner| run::spi_cfg(inner.conn()?, &id, &cfg)).await
 }
 
 /// `spi xfer <id> [cs=<n>] [tx=<hex>] [rx=<n>]`: one chip-select frame.
@@ -72,7 +137,7 @@ pub async fn spi_xfer(
 ) -> Result<XferResult, String> {
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        inner.conn()?.spi_xfer(&id, cs, &tx, rx).map_err(err)
+        run::spi_xfer(inner.conn()?, &id, cs, &tx, rx)
     })
     .await
 }
@@ -80,7 +145,7 @@ pub async fn spi_xfer(
 #[tauri::command]
 pub async fn i2c_caps(state: State<'_, SharedState>) -> Result<I2cCaps, String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.i2c_caps().map_err(err)).await
+    with_state(shared, |inner| run::i2c_caps(inner.conn()?)).await
 }
 
 /// `i2c cfg <id> ...`: replace the configuration of an I2C instance and start it.
@@ -91,10 +156,7 @@ pub async fn i2c_cfg(
     cfg: I2cCfg,
 ) -> Result<I2cConfig, String> {
     let shared = state.inner().clone();
-    with_state(shared, move |inner| {
-        inner.conn()?.i2c_cfg(&id, &cfg).map_err(err)
-    })
-    .await
+    with_state(shared, move |inner| run::i2c_cfg(inner.conn()?, &id, &cfg)).await
 }
 
 /// `i2c read|write|write_read <id> addr=<a> ...`: one transaction.
@@ -110,7 +172,7 @@ pub async fn i2c_xfer(
 ) -> Result<XferResult, String> {
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        i2c_transfer(inner.conn()?, &id, op, addr, &tx, rx, unstick)
+        run::i2c_xfer(inner.conn()?, &id, op, addr, &tx, rx, unstick)
     })
     .await
 }
@@ -124,7 +186,7 @@ pub async fn i2c_scan(
 ) -> Result<I2cScan, String> {
     let shared = state.inner().clone();
     with_state(shared, move |inner| {
-        inner.conn()?.i2c_scan(&id, unstick).map_err(err)
+        run::i2c_scan(inner.conn()?, &id, unstick)
     })
     .await
 }
@@ -132,7 +194,7 @@ pub async fn i2c_scan(
 #[tauri::command]
 pub async fn uart_caps(state: State<'_, SharedState>) -> Result<UartCaps, String> {
     let shared = state.inner().clone();
-    with_state(shared, |inner| inner.conn()?.uart_caps().map_err(err)).await
+    with_state(shared, |inner| run::uart_caps(inner.conn()?)).await
 }
 
 /// `uart cfg <id> ...`: replace the configuration of a UART instance and start it.
@@ -143,10 +205,7 @@ pub async fn uart_cfg(
     cfg: UartCfg,
 ) -> Result<UartConfig, String> {
     let shared = state.inner().clone();
-    with_state(shared, move |inner| {
-        inner.conn()?.uart_cfg(&id, &cfg).map_err(err)
-    })
-    .await
+    with_state(shared, move |inner| run::uart_cfg(inner.conn()?, &id, &cfg)).await
 }
 
 /// `uart send <id> tx=<hex>`: queue bytes; answers how many were queued.
@@ -157,20 +216,14 @@ pub async fn uart_send(
     tx: Vec<u8>,
 ) -> Result<u32, String> {
     let shared = state.inner().clone();
-    with_state(shared, move |inner| {
-        inner.conn()?.uart_send(&id, &tx).map_err(err)
-    })
-    .await
+    with_state(shared, move |inner| run::uart_send(inner.conn()?, &id, &tx)).await
 }
 
 /// `uart rx <id> on|off`: start or stop the `! UART_RX` push of the received bytes.
 #[tauri::command]
 pub async fn uart_rx(state: State<'_, SharedState>, id: String, on: bool) -> Result<(), String> {
     let shared = state.inner().clone();
-    with_state(shared, move |inner| {
-        inner.conn()?.uart_rx(&id, on).map_err(err)
-    })
-    .await
+    with_state(shared, move |inner| run::uart_rx(inner.conn()?, &id, on)).await
 }
 
 #[cfg(all(test, unix))]
@@ -258,15 +311,186 @@ mod tests {
         assert!(text.contains("NAK"), "{text}");
     }
 
+    /// A device that answers each command of `script` (`> request`, `< reply` pairs of the
+    /// golden transcripts, the reply lines joined with `\n`) and records what it was sent.
+    fn golden_device(
+        script: &'static [(&'static str, &'static str)],
+    ) -> (
+        Connection,
+        Arc<Mutex<Vec<String>>>,
+        crate::fake_device::FakeDevice,
+    ) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (conn, device) = crate::fake_device::open({
+            let log = Arc::clone(&log);
+            move |cmd| {
+                if cmd == "version" {
+                    return vec!["OK fw=0.1.3 proto=2".to_string()];
+                }
+                log.lock().unwrap().push(cmd.to_string());
+                match script.iter().find(|(request, _)| *request == cmd) {
+                    Some((_, reply)) => reply.split('\n').map(str::to_string).collect(),
+                    None => vec![format!("ERR UNKNOWN_CMD unexpected={cmd}")],
+                }
+            }
+        });
+        (conn, log, device)
+    }
+
+    /// `protocol/golden/spi.txt`, `i2c.txt` and `uart.txt` of the firmware: the requests of the
+    /// commands below and the answers the device gave.
+    const GOLDEN: &[(&str, &str)] = &[
+        (
+            "spi caps",
+            "OK freq_hz_min=1000 freq_hz_max=18750000 mode_max=3 bits_min=1 bits_max=32 cs_max=4 cs_delay_max_ns=1000000 xfer_max=256 sample_max=1",
+        ),
+        (
+            "spi cfg s0 mode=0 hz=1000000",
+            "OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507",
+        ),
+        (
+            "spi cfg s0 mode=4",
+            "ERR OUT_OF_RANGE",
+        ),
+        ("spi xfer s0 cs=0 tx=a55a9f rx=3", "OK len=3 data=a55a9f"),
+        (
+            "i2c caps",
+            "OK freq_hz_min=10000 freq_hz_max=1000000 addr_min=8 addr_max=119 write_max=128 read_max=128 stretch_ms_min=1 stretch_ms_max=100 stretch_ms_default=25 unstick_clocks=9 pullup=1",
+        ),
+        (
+            "i2c cfg i0 hz=400000",
+            "OK hz=400000 scl_low_ns=1250 scl_high_ns=1250 setup_ns=625 hold_ns=625 pullup=on stretch_ms=25",
+        ),
+        (
+            "i2c cfg i0 pullup=off stretch_ms=50",
+            "OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=off stretch_ms=50",
+        ),
+        ("i2c scan i0", "OK count=1 addrs=50"),
+        ("i2c scan i0 unstick=1", "OK count=0"),
+        (
+            "uart caps",
+            "OK baud_min=300 baud_max=1000000 baud_default=115200 format=8n1 send_max=256 rx_event_max=32 rx_ring=256",
+        ),
+        (
+            "uart cfg u0 baud=115200",
+            "OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1",
+        ),
+        ("uart cfg u0 baud=299", "ERR OUT_OF_RANGE"),
+        ("uart send u0 tx=48656c6c6f", "OK queued=5"),
+        ("uart rx u0 on", "OK rx=on"),
+        ("uart rx u0 off", "OK rx=off"),
+    ];
+
     #[test]
-    fn the_spi_and_uart_commands_are_the_sdk_ones() {
-        let (mut conn, log, _device) = device(vec!["OK len=1 data=5a".to_string()]);
-        let got = conn
-            .spi_xfer("s0", Some(1), &[0x5a], Some(1))
-            .map_err(err)
-            .unwrap();
-        assert_eq!(got.data, vec![0x5a]);
-        assert_eq!(sent(&log), ["spi xfer s0 cs=1 tx=5a rx=1"]);
+    fn spi_commands_send_the_golden_wire_and_read_the_golden_answers() {
+        let (mut conn, log, _device) = golden_device(GOLDEN);
+        let caps = run::spi_caps(&mut conn).unwrap();
+        assert_eq!((caps.cs_max, caps.xfer_max), (4, 256));
+        let cfg = SpiCfg {
+            mode: Some(0),
+            hz: Some(1_000_000),
+            ..SpiCfg::default()
+        };
+        let kept = run::spi_cfg(&mut conn, "s0", &cfg).unwrap();
+        assert_eq!(kept.hz, 986_842);
+        let got = run::spi_xfer(&mut conn, "s0", Some(0), &[0xa5, 0x5a, 0x9f], Some(3)).unwrap();
+        assert_eq!(got.data, vec![0xa5, 0x5a, 0x9f]);
+        assert_eq!(
+            sent(&log),
+            [
+                "spi caps",
+                "spi cfg s0 mode=0 hz=1000000",
+                "spi xfer s0 cs=0 tx=a55a9f rx=3",
+            ]
+        );
+    }
+
+    #[test]
+    fn i2c_commands_send_the_golden_wire_and_read_the_golden_answers() {
+        let (mut conn, log, _device) = golden_device(GOLDEN);
+        let caps = run::i2c_caps(&mut conn).unwrap();
+        assert_eq!((caps.addr_min, caps.addr_max), (8, 119));
+        let hz = I2cCfg {
+            hz: Some(400_000),
+            ..I2cCfg::default()
+        };
+        assert_eq!(run::i2c_cfg(&mut conn, "i0", &hz).unwrap().hz, 400_000);
+        let pull = I2cCfg {
+            pullup: Some(false),
+            stretch_ms: Some(50),
+            ..I2cCfg::default()
+        };
+        let kept = run::i2c_cfg(&mut conn, "i0", &pull).unwrap();
+        assert!(!kept.pullup);
+        assert_eq!(kept.stretch_ms, 50);
+        assert_eq!(run::i2c_scan(&mut conn, "i0", false).unwrap().addrs, [0x50]);
+        assert!(run::i2c_scan(&mut conn, "i0", true)
+            .unwrap()
+            .addrs
+            .is_empty());
+        assert_eq!(
+            sent(&log),
+            [
+                "i2c caps",
+                "i2c cfg i0 hz=400000",
+                "i2c cfg i0 pullup=off stretch_ms=50",
+                "i2c scan i0",
+                "i2c scan i0 unstick=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn uart_commands_send_the_golden_wire_and_read_the_golden_answers() {
+        let (mut conn, log, _device) = golden_device(GOLDEN);
+        let caps = run::uart_caps(&mut conn).unwrap();
+        assert_eq!((caps.baud_min, caps.baud_max), (300, 1_000_000));
+        let cfg = UartCfg {
+            baud: Some(115_200),
+            format: None,
+        };
+        let kept = run::uart_cfg(&mut conn, "u0", &cfg).unwrap();
+        assert_eq!((kept.baud, kept.error_ppm), (115_199, -8));
+        assert_eq!(run::uart_send(&mut conn, "u0", b"Hello").unwrap(), 5);
+        run::uart_rx(&mut conn, "u0", true).unwrap();
+        run::uart_rx(&mut conn, "u0", false).unwrap();
+        assert_eq!(
+            sent(&log),
+            [
+                "uart caps",
+                "uart cfg u0 baud=115200",
+                "uart send u0 tx=48656c6c6f",
+                "uart rx u0 on",
+                "uart rx u0 off",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_a_bus_command_is_text_with_the_code() {
+        let (mut conn, _log, _device) = golden_device(GOLDEN);
+        let too_fast = SpiCfg {
+            mode: Some(4),
+            ..SpiCfg::default()
+        };
+        let text = run::spi_cfg(&mut conn, "s0", &too_fast).unwrap_err();
+        assert!(text.contains("OUT_OF_RANGE"), "{text}");
+        let low = UartCfg {
+            baud: Some(299),
+            format: None,
+        };
+        let text = run::uart_cfg(&mut conn, "u0", &low).unwrap_err();
+        assert!(text.contains("OUT_OF_RANGE"), "{text}");
+    }
+
+    #[test]
+    fn a_bus_refusal_names_its_code_and_where_it_happened() {
+        let (mut conn, _log, _device) = device(vec!["ERR NAK at=data1".to_string()]);
+        let text = run::i2c_scan(&mut conn, "i0", false).unwrap_err();
+        assert!(text.contains("NAK") && text.contains("data1"), "{text}");
+        let (mut conn, _log, _device) = device(vec!["ERR BUS_STUCK lines=sda_scl".to_string()]);
+        let text = run::i2c_scan(&mut conn, "i0", false).unwrap_err();
+        assert!(text.contains("BUS_STUCK") && text.contains("sda"), "{text}");
     }
 
     #[test]
