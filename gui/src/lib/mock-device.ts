@@ -828,14 +828,18 @@ export function installMockDevice(): void {
         }));
       }
       case "map_fn":
-        // `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`: what is neither the id, the kind nor the state is a signal.
+        // `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1> [autostart=<0|1>] [period_ns=<n>] [buf=<kb>]`: what is
+        // neither the id, the kind, the state nor a setting is a signal; a setting the row lacks is left off the wire row.
         return rows(run("map fn")).map((f) => ({
           id: f.fn,
           kind: f.kind,
           signals: Object.entries(f)
-            .filter(([key]) => !["fn", "kind", "running"].includes(key))
+            .filter(([key]) => !["fn", "kind", "running", "autostart", "period_ns", "buf"].includes(key))
             .map(([signal, pin]) => ({ signal, pin: Number(pin.replace(/^GP/i, "")) })),
           running: f.running === "1",
+          ...(f.autostart === undefined ? {} : { autostart: f.autostart === "1" }),
+          ...(f.period_ns === undefined ? {} : { period_ns: Number(f.period_ns) }),
+          ...(f.buf === undefined ? {} : { buf: Number(f.buf) }),
         }));
       case "caps_fn":
         return capsFn();

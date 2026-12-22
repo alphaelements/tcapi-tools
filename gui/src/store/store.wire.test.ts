@@ -679,23 +679,33 @@ describe("editing function instances", () => {
     expect(calls.map((c) => c.cmd)).toEqual(["map_apply_instances", "map_get", "read_state", "map_fn", "caps_fn", "map_usage"]);
   });
 
-  it("gives back the settings the device does not report to an instance that was applied", async () => {
-    const servo = { id: "servo0", kind: "servo", signals: [{ signal: "out", pin: 9 }], running: false };
-    device([], () => [{ function: "servo0", change: "added" }]);
+  it("starts the draft from the settings map fn reads back, and sends them back as they are", async () => {
+    const rows = [
+      { id: "servo0", kind: "servo", signals: [{ signal: "out", pin: 8 }], running: true, autostart: true, period_ns: 15_000_000 },
+      { id: "spi0", kind: "spi", signals: [{ signal: "sck", pin: 2 }], running: false, autostart: false, buf: 4 },
+      { id: "pwm1", kind: "pwm", signals: [{ signal: "out", pin: 9 }], running: false, autostart: false, period_ns: 0 },
+      { id: "pwm0", kind: "pwm", signals: [{ signal: "out", pin: 7 }], running: false },
+    ];
+    device(rows, () => rows.map((r) => ({ function: r.id, change: "unchanged" })));
     const store = await connect();
     await store.refreshFunctions();
-    store.fnDraftAdd("servo");
-    store.fnDraftSetPins(0, "out", "GP9");
-    store.fnDraftEdit(0, { autostart: true, periodText: "20000000" });
-    device([servo], () => [{ function: "servo0", change: "added" }]);
-    await store.applyInstances(false);
     expect(store.get().functions.draft).toEqual([
-      { id: "servo0", kind: "servo", pinText: { out: "GP9" }, autostart: true, periodText: "20000000" },
+      { id: "servo0", kind: "servo", pinText: { out: "GP8" }, autostart: true, periodText: "15000000" },
+      { id: "spi0", kind: "spi", pinText: { sck: "GP2" }, autostart: false, bufText: "4" },
+      { id: "pwm1", kind: "pwm", pinText: { out: "GP9" }, autostart: false, periodText: "" },
+      { id: "pwm0", kind: "pwm", pinText: { out: "GP7" } },
     ]);
-    // The instance moved to another pin behind the GUI: the remembered settings no longer fit.
-    device([{ ...servo, signals: [{ signal: "out", pin: 10 }] }]);
-    await store.refreshInstances();
-    expect(store.get().functions.draft).toEqual([{ id: "servo0", kind: "servo", pinText: { out: "GP10" } }]);
+    expect(store.fnIssues()).toEqual([]);
+    calls.length = 0;
+    await store.applyInstances(false);
+    const sent = calls.find((c) => c.cmd === "map_apply_instances")?.args as { functions: { id: string }[] };
+    expect(sent.functions).toMatchObject([
+      { id: "servo0", autostart: true, period_ns: 15_000_000, buf_kb: null },
+      { id: "spi0", autostart: false, period_ns: null, buf_kb: 4 },
+      { id: "pwm1", autostart: false, period_ns: null, buf_kb: null },
+      { id: "pwm0", autostart: null, period_ns: null, buf_kb: null },
+    ]);
+    expect(store.get().mapResult.error).toBeNull();
   });
 
   it("refuses a draft with issues before anything is sent, one line each", async () => {

@@ -4,7 +4,7 @@
 // a kind with no room left), and the device's diagnostics when the check or
 // the commit refuses.
 import { expect, test, type Page } from "@playwright/test";
-import { connect, dockTab, injectMapFault, mockSent } from "./helpers";
+import { connect, dockTab, injectMapFault, mockSent, setMapFileDraft } from "./helpers";
 
 async function openEditor(page: Page) {
   await connect(page);
@@ -235,4 +235,34 @@ test("Discard throws the edits away and reads the device again", async ({ page }
   await expect(page.getByTestId("fn-edit-dirty")).toHaveCount(0);
   await expect(page.getByTestId("fn-edit-pin-0-out")).toHaveValue("GP20");
   await expect(page.getByTestId("fn-edit-2")).toHaveCount(0);
+});
+
+test("the editor opens with the settings the device reads back and applies them as unchanged", async ({ page }) => {
+  await openEditor(page);
+  await setMapFileDraft(page, [
+    "version=3",
+    "[fn.servo0]", "kind=servo", "pin=GP8", "autostart=true", "period_ns=15000000", "",
+    "[fn.spi0]", "kind=spi", "sck=GP2", "mosi=GP3", "buf=4", "",
+    "[fn.pwm1]", "kind=pwm", "pin=GP10",
+  ]);
+  await page.getByTestId("map-apply-file").click();
+  await expect(page.getByTestId("map-change-servo0")).toBeVisible();
+  await page.getByTestId("fn-edit-reload").click();
+  // The stored values are the draft's: autostart on and the period of servo0, the buffer of spi0.
+  await expect(page.getByTestId("fn-edit-autostart-0")).toBeChecked();
+  await expect(page.getByTestId("fn-edit-period-0")).toHaveValue("15000000");
+  await expect(page.getByTestId("fn-edit-buf-1")).toHaveValue("4");
+  // A stored 0 is an empty field, not an issue.
+  await expect(page.getByTestId("fn-edit-autostart-2")).not.toBeChecked();
+  await expect(page.getByTestId("fn-edit-issues")).toHaveCount(0);
+  // No note that Apply would put the device defaults in place of what the device holds.
+  await expect(page.getByTestId("fn-edit-unreported-note")).toHaveCount(0);
+  // servo0 runs (autostart), and applying what was read changes nothing, so no force is needed.
+  await expect(page.getByTestId("fn-row-running-servo0")).toHaveText("yes");
+  await page.getByTestId("fn-edit-apply").click();
+  for (const id of ["servo0", "spi0", "pwm1"]) {
+    await expect(page.getByTestId(`map-change-${id}`)).toHaveText(`fn=${id} state=unchanged`);
+  }
+  await expect(page.getByTestId("map-error")).toHaveCount(0);
+  expect(await mockSent(page)).not.toContain("map commit force");
 });

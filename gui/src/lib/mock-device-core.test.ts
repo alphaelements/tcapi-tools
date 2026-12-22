@@ -335,7 +335,7 @@ describe("function instances in a map (beyond the golden transcripts)", () => {
     const dev = new MockDeviceCore();
     stage(dev, "version=3;[fn.u0];kind=uart;tx=GP9;rx=GP10");
     expect(dev.execute("map commit")).toEqual(["OK count=1", "  fn=u0 state=added"]);
-    expect(dev.execute("map fn")).toEqual(["OK count=1", "  fn=u0 kind=uart tx=GP9 rx=GP10 running=0"]);
+    expect(dev.execute("map fn")).toEqual(["OK count=1", "  fn=u0 kind=uart tx=GP9 rx=GP10 running=0 buf=0"]);
     expect(dev.execute("uart state u0")).toEqual(["ERR UNKNOWN_CMD"]);
   });
 
@@ -350,8 +350,8 @@ describe("function instances in a map (beyond the golden transcripts)", () => {
     stage(dev, "version=3;[fn.pwm0];kind=pwm;pin=GP7;;[fn.servo0];kind=servo;pin=GP8;autostart=true");
     dev.execute("map commit");
     const rows = [
-      "  fn=pwm0 kind=pwm out=GP7 running=0",
-      "  fn=servo0 kind=servo out=GP8 running=1",
+      "  fn=pwm0 kind=pwm out=GP7 running=0 autostart=0 period_ns=0",
+      "  fn=servo0 kind=servo out=GP8 running=1 autostart=1 period_ns=0",
     ];
     expect(dev.execute("map fn")).toEqual(["OK count=2", ...rows]);
     // The rows add up to the fn_count of map get, which stays one line.
@@ -364,7 +364,61 @@ describe("function instances in a map (beyond the golden transcripts)", () => {
     expect(dev.execute("map fn x")).toEqual(["ERR BAD_PARAM"]);
     // It follows the state of the instances and changes nothing.
     dev.execute("pwm start pwm0");
-    expect(dev.execute("map fn")[1]).toBe("  fn=pwm0 kind=pwm out=GP7 running=1");
+    expect(dev.execute("map fn")[1]).toBe("  fn=pwm0 kind=pwm out=GP7 running=1 autostart=0 period_ns=0");
+  });
+});
+
+describe("map fn reads back the settings of the map (R-159)", () => {
+  it("lists the settings a kind has and any stored value that is not the default, as stored", () => {
+    const dev = new MockDeviceCore();
+    stage(
+      dev,
+      "version=3;[fn.p0];kind=pwm;pin=GP7;period_ns=1000;autostart=true;;[fn.u0];kind=uart;tx=GP9;rx=GP10;period_ns=5;;[fn.s0];kind=spi;sck=GP2;mosi=GP3;buf=4;autostart=true",
+    );
+    expect(dev.execute("map commit")[0]).toBe("OK count=3");
+    expect(dev.execute("map fn")).toEqual([
+      "OK count=3",
+      "  fn=p0 kind=pwm out=GP7 running=1 autostart=1 period_ns=1000",
+      "  fn=u0 kind=uart tx=GP9 rx=GP10 running=0 period_ns=5 buf=0",
+      "  fn=s0 kind=spi sck=GP2 mosi=GP3 running=1 autostart=1 buf=4",
+    ]);
+  });
+
+  it("lets a row pasted back into map stage commit as unchanged, without force, while it runs", () => {
+    const dev = new MockDeviceCore();
+    const stageRows = (...rows: string[]) => {
+      expect(dev.execute(`map stage count=${rows.length}`)).toEqual(["OK"]);
+      rows.forEach((row, i) => expect(dev.execute(`map stage row=${i} of=${rows.length} data=${row}`)).toEqual(["OK"]));
+    };
+    stageRows(
+      "version=3;[fn.p0];kind=pwm;pin=GP7;period_ns=1000;autostart=true;;[fn.sv0];kind=servo;pin=GP8;autostart=true;period_ns=15000000",
+      ";[fn.sv1];kind=servo;pin=GP10;;[fn.s0];kind=spi;sck=GP2;mosi=GP3;buf=4;;[fn.u0];kind=uart;tx=GP12;rx=GP13",
+    );
+    expect(dev.execute("map commit")[0]).toBe("OK count=5");
+    const rows = dev.execute("map fn").slice(1);
+    expect(rows.filter((r) => r.includes("running=1")).length).toBe(2);
+    // `fn=<id>` becomes the heading, `running=` is left out, the rest is copied.
+    const pasted = rows
+      .map((row) => row.trim().split(" "))
+      .map(([fn, ...rest]) => `[fn.${fn.slice(3)}];${rest.filter((i) => !i.startsWith("running=")).join(";")}`);
+    stageRows(`version=3;${pasted.slice(0, 2).join(";;")}`, `;${pasted.slice(2).join(";;")}`);
+    expect(dev.execute("map commit")).toEqual([
+      "OK count=5",
+      "  fn=p0 state=unchanged",
+      "  fn=sv0 state=unchanged",
+      "  fn=sv1 state=unchanged",
+      "  fn=s0 state=unchanged",
+      "  fn=u0 state=unchanged",
+    ]);
+    expect(dev.execute("map fn").slice(1)).toEqual(rows);
+  });
+
+  it("calls a stored 0 and an absent key the same map", () => {
+    const dev = new MockDeviceCore();
+    stage(dev, "version=3;[fn.p0];kind=pwm;pin=GP7;period_ns=0");
+    dev.execute("map commit");
+    stage(dev, "version=3;[fn.p0];kind=pwm;pin=GP7;autostart=false;buf=0");
+    expect(dev.execute("map commit")).toEqual(["OK count=1", "  fn=p0 state=unchanged"]);
   });
 });
 
@@ -386,9 +440,9 @@ describe("shift register instances (beyond the golden transcripts)", () => {
     const dev = shiftDevice();
     expect(dev.execute("map fn")).toEqual([
       "OK count=3",
-      "  fn=keys0 kind=shift_in clk=GP10 data=GP11 load=GP12 running=0",
-      "  fn=keyp kind=shift_in_per clk=GP14 data=GP15 load=GP16 running=0",
-      "  fn=leds0 kind=shift_out clk=GP17 data=GP18 latch=GP19 oe=GP20 clear=GP21 running=0",
+      "  fn=keys0 kind=shift_in clk=GP10 data=GP11 load=GP12 running=0 buf=0",
+      "  fn=keyp kind=shift_in_per clk=GP14 data=GP15 load=GP16 running=0 autostart=0 period_ns=0 buf=0",
+      "  fn=leds0 kind=shift_out clk=GP17 data=GP18 latch=GP19 oe=GP20 clear=GP21 running=0 autostart=0 buf=0",
     ]);
     dev.execute("shift set leds0 value=0x5A");
     expect(dev.execute("map fn")[3]).toContain("running=1");
@@ -609,7 +663,7 @@ describe("map fn of a spi with several chip selects", () => {
     const dev = withInstance(SPI_DRAFT);
     expect(dev.execute("map fn")).toEqual([
       "OK count=1",
-      "  fn=s0 kind=spi sck=GP2 mosi=GP3 miso=GP4 cs=GP5 cs=GP6 running=0",
+      "  fn=s0 kind=spi sck=GP2 mosi=GP3 miso=GP4 cs=GP5 cs=GP6 running=0 autostart=0 buf=0",
     ]);
   });
 });

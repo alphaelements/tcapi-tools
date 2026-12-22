@@ -192,9 +192,6 @@ export function InstanceEditor() {
       <span className="mono dim" style={{ fontSize: 9.5 }}>
         Apply sends the pin map of the Output tab together with these instances (map stage, check, commit). A pin an instance owns is taken out of the pin map.
       </span>
-      <span className="mono dim" data-testid="fn-edit-unreported-note" style={{ fontSize: 9.5 }}>
-        The device does not report autostart, period or buffer. An instance that was not applied from this editor starts here without them, and Apply sends it without them.
-      </span>
     </div>
   );
 }

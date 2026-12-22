@@ -44,7 +44,6 @@ import {
   newDraft,
   ownedPins,
   pinMapForInstances,
-  reconcileDrafts,
   toWireEdit,
   validateDrafts,
   type FnDraft,
@@ -276,9 +275,6 @@ export interface FunctionsUiState {
   draft: FnDraft[];
   /// The draft was edited since it was read from the device (a read of the device keeps it).
   draftDirty: boolean;
-  /// The instances last applied from the editor: `map fn` does not report `autostart`,
-  /// `period_ns` and `buf`, so these give them back to an instance that is still the same.
-  known: FnDraft[];
 }
 
 /// Events the stream lost, as the user is told.
@@ -349,7 +345,6 @@ function freshFunctions(): FunctionsUiState {
     instancesLoaded: false,
     draft: [],
     draftDirty: false,
-    known: [],
   };
 }
 
@@ -842,7 +837,6 @@ function createStore() {
     S.ts.bufferEst = 0;
     // The instances were replaced too: edits in progress describe a map that is gone.
     S.functions.draftDirty = false;
-    S.functions.known = [];
   }
 
   /// Edit the working map; it is only sent on Apply.
@@ -1449,7 +1443,7 @@ function createStore() {
         const rows = await invoke<WireFnInstance[]>("map_fn");
         S.functions.instances = rows.map(toInstanceUi);
         if (!S.functions.draftDirty) {
-          S.functions.draft = reconcileDrafts(S.functions.instances, S.functions.known);
+          S.functions.draft = S.functions.instances.map(draftFromInstance);
         }
         S.functions.instancesLoaded = true;
         S.functions.error = null;
@@ -1648,7 +1642,6 @@ function createStore() {
         S.mapApplied = true;
         S.mapResult = { changes: changes.map((c) => ({ ...c })), error: null };
         mapReplacedOnDevice();
-        S.functions.known = draft;
         bump("map", "pins", "pattern", "ts");
         await actions.refreshMapView();
         await actions.readState();

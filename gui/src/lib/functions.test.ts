@@ -77,6 +77,18 @@ describe("a row of the instance table", () => {
     });
   });
 
+  it("carries the stored settings of the map only where the row has them", () => {
+    const base = { id: "a0", kind: "servo", signals: [{ signal: "out", pin: 8 }], running: false };
+    const withSettings = toInstanceUi({ ...base, autostart: true, period_ns: 15_000_000 });
+    expect([withSettings.autostart, withSettings.periodNs, withSettings.buf]).toEqual([true, 15_000_000, undefined]);
+    const bufOnly = toInstanceUi({ ...base, kind: "uart", buf: 0 });
+    expect([bufOnly.autostart, bufOnly.periodNs, bufOnly.buf]).toEqual([undefined, undefined, 0]);
+    const none = toInstanceUi(base);
+    expect(Object.keys(none)).not.toContain("autostart");
+    expect(Object.keys(none)).not.toContain("periodNs");
+    expect(Object.keys(none)).not.toContain("buf");
+  });
+
   it("keeps an unknown kind visible but without controls", () => {
     expect(toInstanceUi({ id: "f0", kind: { unknown: "x_future" }, signals: [], running: false })).toEqual({
       id: "f0",
