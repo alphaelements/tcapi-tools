@@ -392,13 +392,16 @@ interface FnInstance {
 
 /// The `map fn` row of an instance: `fn=<id> kind=<kind> <signal>=GP<n>...
 /// running=<0|1>`. The signals are the pin items of its section, in the order
-/// the map wrote them; `pin=` of a one-signal kind is that kind's `out`.
+/// the map wrote them, a signal of several pins once per pin; `pin=` of a one-signal kind is
+/// that kind's `out`.
 function fnRow(fn: FnInstance): string {
-  const signals = fn.spec
-    .split(";")
-    .map((item) => /^(\w+)=GP(\d+)$/i.exec(item))
-    .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => `${m[1] === "pin" ? "out" : m[1]}=GP${Number(m[2])}`);
+  const signals = fn.spec.split(";").flatMap((item) => {
+    const m = /^(\w+)=(GP\d+(?:,GP\d+)*)$/i.exec(item);
+    if (m === null) return [];
+    const signal = m[1] === "pin" ? "out" : m[1];
+    // One token per pin, as the firmware prints a signal with several pins (`cs=GP5 cs=GP6`).
+    return m[2].split(",").map((tok) => `${signal}=GP${Number(tok.slice(2))}`);
+  });
   return [`fn=${fn.id}`, `kind=${fn.kind}`, ...signals, `running=${fn.running ? 1 : 0}`].join(" ");
 }
 

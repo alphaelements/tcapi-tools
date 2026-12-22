@@ -624,7 +624,9 @@ apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
   the pins of each signal). `autostart`, `period_ns` and `buf` are not in
   `map fn`; an instance applied from the editor keeps them in the draft as
   long as its id, kind and pins are still the device's, any other starts
-  without them (the device's defaults).
+  without them (the device's defaults). The editor says so under the Apply
+  button: an instance started with those keys by a map file or the CLI is
+  sent without them when any edit is applied.
 - `Add` offers the kinds `caps fn` announces and the editor knows (spi, i2c,
   pwm, servo, clk, clk_count, shift_in, shift_in_per, shift_out, uart) with
   a free id (`spi0`, `spi1`, ...) and no pins. Each card has the id, one
@@ -1076,7 +1078,7 @@ fn write_text_file(path: String, contents: String) -> Result<(), String>
 | `tcapi://log` | `{ direction: "sent"\|"received"\|"event"\|"error", line }` | SDK traffic hook (every wire line) + scan probe failures |
 | `tcapi://input-events` | `{ seq, lost, stall, end, timeKind, events: [{ ticks, inputs }] }` | `! TS` event block (`subscribe on`) |
 | `tcapi://stream-loss` | the SDK's `StreamLoss` (`kind`: `seq_gap`, `corrupt`, `overflow`) | events the host found missing |
-| `tcapi://function-event` | the SDK's tagged push event (`{ "UartRx": {...} }`, `{ "UartTxDone": {...} }`, ...) | events of function instances; the Buses tab shows the UART ones, the others only appear in the traffic log |
+| `tcapi://function-event` | the SDK's tagged push event (`{ "type": "uart_rx", "function", "data", "lost", "framing", "framing_error" }`, `{ "type": "uart_tx_done", "function" }`, `{ "type": "clk_done", ... }`, ...) | events of function instances; the Buses tab shows the UART ones, the others only appear in the traffic log |
 | `tcapi://failsafe`, `tcapi://heartbeat-failed` | see the safety panel | `! FAILSAFE`, the host heartbeat |
 | `tcapi://pattern-done` | `{ loops }` | `! PATTERN_DONE` push |
 | `tcapi://pattern-timeout` | `{ loops }` | `! PATTERN_TIMEOUT` push |

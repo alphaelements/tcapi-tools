@@ -604,6 +604,16 @@ function withInstance(draft: string): MockDeviceCore {
   return dev;
 }
 
+describe("map fn of a spi with several chip selects", () => {
+  it("prints one cs=GP<n> token per chip select pin, like the firmware", () => {
+    const dev = withInstance(SPI_DRAFT);
+    expect(dev.execute("map fn")).toEqual([
+      "OK count=1",
+      "  fn=s0 kind=spi sck=GP2 mosi=GP3 miso=GP4 cs=GP5 cs=GP6 running=0",
+    ]);
+  });
+});
+
 describe("the spi instance", () => {
   it("answers the clock the divider gives and the times the program keeps, like the golden", () => {
     const dev = withInstance(SPI_DRAFT);
