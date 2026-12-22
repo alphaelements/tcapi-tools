@@ -441,12 +441,15 @@ pub struct FnInstance {
     pub running: bool,
     /// The stored `autostart` setting (`autostart=<0|1>`); `None` when the
     /// row does not carry it (the kind has no such setting and none is held).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub autostart: Option<bool>,
     /// The stored `period_ns` setting; `None` when the row does not carry it.
     /// The value is the stored one: 0 is "unset", not the device default.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub period_ns: Option<u32>,
     /// The stored `buf` setting in kilobytes; `None` when the row does not
     /// carry it. 0 is "unset".
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub buf: Option<u32>,
 }
 
@@ -1902,6 +1905,29 @@ mod tests {
         assert_eq!(
             (servo.autostart, servo.period_ns, servo.buf),
             (Some(false), None, Some(2))
+        );
+    }
+
+    #[test]
+    fn map_fn_row_serializes_only_the_settings_the_row_carries() {
+        let json = |line: &str| serde_json::to_value(parse_fn_instance_row(line).unwrap()).unwrap();
+        let uart = json("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0 buf=0");
+        assert_eq!(uart["buf"], 0);
+        assert!(uart.get("autostart").is_none() && uart.get("period_ns").is_none());
+        let servo = json("  fn=s0 kind=servo out=GP8 running=1 autostart=1 period_ns=0");
+        assert_eq!(
+            (servo["autostart"].clone(), servo["period_ns"].clone()),
+            (true.into(), 0.into())
+        );
+        assert!(servo.get("buf").is_none());
+        let plain = json("  fn=p0 kind=pwm out=GP7 running=0");
+        assert!(["autostart", "period_ns", "buf"]
+            .iter()
+            .all(|k| plain.get(k).is_none()));
+        let back: FnInstance = serde_json::from_value(servo).unwrap();
+        assert_eq!(
+            (back.autostart, back.period_ns, back.buf),
+            (Some(true), Some(0), None)
         );
     }
 

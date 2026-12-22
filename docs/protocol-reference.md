@@ -348,8 +348,13 @@ the `tcapi-dio` repository.
 
 `map fn [<from>]` lists the function instances of the map the device runs:
 `OK count=<rows> [next=<n>]` followed by one row per instance,
-`  fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>` (the signals in the order
-of the map). A map without instances answers `OK count=0`. The answer is paged
+`  fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1> [autostart=<0|1>] [period_ns=<n>] [buf=<kb>]`
+(the signals in the order of the map). The three settings the map holds follow
+`running=` in that order, each only when the kind has it or the stored value is
+not the default; the value is the stored one (unset is 0), so a row pasted back
+into `map stage` is the same instance. A host reads each of the three as
+optional: a key that is not on the row is absent, which is not the same as 0.
+A map without instances answers `OK count=0`. The answer is paged
 like `caps fn`; the host repeats `map fn <next>` until no `next=` is given. A
 `from` at or past the last instance is `ERR BAD_PARAM`, so `map fn <from>` on an
 empty map is refused. The rows add up to the `fn_count` of `map get`, which
@@ -1509,7 +1514,7 @@ by `<id>`; `<id>` is the instance name in the map (`[fn.<id>]`).
 | `version` | -- | `OK fw=<maj>.<min>.<patch> proto=2` |
 | `caps` | -- | `OK dio=25 out=<n> in=<n> tick_hz=<n> pattern_tick_hz=<n> pattern=<max_steps> ring=<n> sync_period_min=<n> sync_period_max=<n> feat=0x%08x evbuf=<n> warp_max=<n>` |
 | `caps fn [<from>]` | -- / kind number | `OK count=<rows> [next=<n>]` + rows (per kind: capabilities) |
-| `map fn [<from>]` | -- / instance number | `OK count=<rows> [next=<n>]` + rows `fn=<id> kind=<kind> <signal>=GP<n>... running=<0\|1>` |
+| `map fn [<from>]` | -- / instance number | `OK count=<rows> [next=<n>]` + rows `fn=<id> kind=<kind> <signal>=GP<n>... running=<0\|1> [autostart=<0\|1>] [period_ns=<n>] [buf=<kb>]` |
 | `info` | -- | `OK uid=<16 hex> devnum=<0-255>` |
 | `devnum <n>` | 0-254, 255 = clear | `OK` |
 | `ping <u32>` | u32 | `OK pong=<u32>` |
