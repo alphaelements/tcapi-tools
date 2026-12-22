@@ -274,6 +274,7 @@ describe("the instances a device diagnostic names", () => {
   it("names only instances of the draft and whole ids, not a part of one", () => {
     expect(flaggedByDevice("  fn=spi1 resource=dma", ids).size).toBe(0);
     expect(flaggedByDevice("  fn=spi01 resource=dma", ids).size).toBe(0);
+    expect(flaggedByDevice("  fn=spi0-x resource=dma", ids).size).toBe(0);
     expect(flaggedByDevice("  pin=7 owner=fn.pwm10", ids).size).toBe(0);
     expect(flaggedByDevice("  pin=7 owner=pwm0", ids).size).toBe(0);
   });

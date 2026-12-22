@@ -35,8 +35,8 @@ import {
 } from "../lib/bus";
 import { invoke } from "../lib/tauri";
 
-/// Most entries the panel's log keeps: the last 1000 lines of what the UARTs received, and
-/// whatever else was logged between them.
+/// Most entries the panel's log keeps, of every instance and direction together: received
+/// bytes, sends, answers and refusals all count, and the oldest entry goes first.
 const MAX_LOG = 1000;
 
 export type BusDir = "tx" | "rx" | "info" | "error";

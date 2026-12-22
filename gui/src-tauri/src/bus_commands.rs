@@ -337,8 +337,9 @@ mod tests {
         (conn, log, device)
     }
 
-    /// `protocol/golden/spi.txt`, `i2c.txt` and `uart.txt` of the firmware: the requests of the
-    /// commands below and the answers the device gave.
+    /// Requests of the commands below and the answers the device gives, copied from
+    /// `protocol/golden/spi.txt`, `i2c.txt` and `uart.txt`. A test below holds every row to
+    /// those files.
     const GOLDEN: &[(&str, &str)] = &[
         (
             "spi caps",
@@ -348,10 +349,7 @@ mod tests {
             "spi cfg s0 mode=0 hz=1000000",
             "OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507",
         ),
-        (
-            "spi cfg s0 mode=4",
-            "ERR OUT_OF_RANGE",
-        ),
+        ("spi cfg s0 mode=4", "ERR BAD_PARAM"),
         ("spi xfer s0 cs=0 tx=a55a9f rx=3", "OK len=3 data=a55a9f"),
         (
             "i2c caps",
@@ -366,7 +364,7 @@ mod tests {
             "OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=off stretch_ms=50",
         ),
         ("i2c scan i0", "OK count=1 addrs=50"),
-        ("i2c scan i0 unstick=1", "OK count=0"),
+        ("i2c scan i0 unstick=1", "ERR BUS_STUCK lines=sda"),
         (
             "uart caps",
             "OK baud_min=300 baud_max=1000000 baud_default=115200 format=8n1 send_max=256 rx_event_max=32 rx_ring=256",
@@ -380,6 +378,23 @@ mod tests {
         ("uart rx u0 on", "OK rx=on"),
         ("uart rx u0 off", "OK rx=off"),
     ];
+
+    #[test]
+    fn the_golden_table_is_what_the_transcripts_say() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/golden");
+        for (request, reply) in GOLDEN {
+            let bus = request.split(' ').next().unwrap();
+            let path = dir.join(format!("{bus}.txt"));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let lines: Vec<&str> = text.lines().collect();
+            let exchange = [format!("> {request}"), format!("< {reply}")];
+            assert!(
+                lines.windows(2).any(|pair| pair == exchange),
+                "{exchange:?} is not in {bus}.txt"
+            );
+        }
+    }
 
     #[test]
     fn spi_commands_send_the_golden_wire_and_read_the_golden_answers() {
@@ -424,10 +439,8 @@ mod tests {
         assert!(!kept.pullup);
         assert_eq!(kept.stretch_ms, 50);
         assert_eq!(run::i2c_scan(&mut conn, "i0", false).unwrap().addrs, [0x50]);
-        assert!(run::i2c_scan(&mut conn, "i0", true)
-            .unwrap()
-            .addrs
-            .is_empty());
+        let stuck = run::i2c_scan(&mut conn, "i0", true).unwrap_err();
+        assert!(stuck.contains("BUS_STUCK"), "{stuck}");
         assert_eq!(
             sent(&log),
             [
@@ -469,12 +482,12 @@ mod tests {
     #[test]
     fn a_refusal_of_a_bus_command_is_text_with_the_code() {
         let (mut conn, _log, _device) = golden_device(GOLDEN);
-        let too_fast = SpiCfg {
+        let no_such_mode = SpiCfg {
             mode: Some(4),
             ..SpiCfg::default()
         };
-        let text = run::spi_cfg(&mut conn, "s0", &too_fast).unwrap_err();
-        assert!(text.contains("OUT_OF_RANGE"), "{text}");
+        let text = run::spi_cfg(&mut conn, "s0", &no_such_mode).unwrap_err();
+        assert!(text.contains("BAD_PARAM"), "{text}");
         let low = UartCfg {
             baud: Some(299),
             format: None,

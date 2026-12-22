@@ -120,7 +120,7 @@ describe("uart", () => {
     expect(texts()).toEqual(["info u0 uart send: the last stop bit is out"]);
   });
 
-  it("keeps the newest 1000 received lines, however many other entries come in", () => {
+  it("keeps the newest 1000 entries", () => {
     for (let i = 0; i < 1005; i++) {
       BusStore.onFunctionEvent({ type: "uart_rx", function: `u${i}`, data: [i & 0xff], lost: 0, framing: 0, framing_error: false });
     }
