@@ -229,7 +229,7 @@ The features needed for the first usable release.
 | Time kinds | TimestampViewer | Show the time in ticks and which time base (local, global, holdover) each event is on |
 | Multi-device view | DevicePanel | Manage multiple connected devices |
 | Sync controls | SyncPanel | Master/slave setup, sync start/stop, every item of `sync status` |
-| Pin functions | FunctionsPanel | `map fn` as a table (ID, KIND, SIGNALS, RUNNING, the columns of `tcapi map fn`) with Reload and a row that selects the instance in the controls below, `caps fn` / `map usage`, applying a map file with function instances, set/start/stop/state of pwm, servo, clk and shift register instances, and an instance editor (add, edit and remove instances; applied with the pin map through `map stage` / `map check` / `map commit`) |
+| Pin functions | FunctionsPanel | `map fn` as a table (ID, KIND, SIGNALS, RUNNING, the columns of `tcapi map fn`) with Reload and a row that selects the instance in the controls below (a spi, i2c or uart row opens its card in the Buses tab), `caps fn` / `map usage`, applying a map file with function instances, set/start/stop/state of pwm, servo, clk and shift register instances, and an instance editor (add, edit and remove instances; applied with the pin map through `map stage` / `map check` / `map commit`) |
 | Bus operation | BusPanel | One card per spi, i2c and uart instance: configure (`spi cfg`, `i2c cfg`, `uart cfg`; a blank field keeps the device's default), an SPI frame, an I2C read / write / write-read and scan, a UART send and receive; a log of what went out, what came back and the device's refusals |
 | Waveform zoom/pan | WaveformViewer | Time axis zoom, scroll, cursor readout |
 | Waveform measurement | WaveformViewer | Delta-T cursors, frequency measurement |
@@ -642,8 +642,11 @@ apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
   `cs_max`, an instance with no pin, `autostart` / period / buffer on a kind
   that has none, a buffer above `buf_total`, and a kind with no room left
   (`map usage` `left` plus the instances of the kind the device runs). The
-  issues are listed under the cards and `Apply instances` refuses to send
-  while there are any.
+  issues are listed under the cards and `Apply instances` is disabled while
+  there are any. Nothing is added, edited or applied until `map fn` and
+  `caps fn` have been read (an apply replaces the whole map, so an unread map
+  would be wiped); a failed read of `map fn` stays on the screen and keeps
+  the editor closed.
 - `Apply instances` sends the pin map of the Output tab and the instances
   as one map. A pin an instance owns (or has just stopped owning) goes back
   to the device default in that map, because a draft that lists an owned pin
@@ -652,8 +655,10 @@ apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
   `fn=<id> state=<added|changed|unchanged|removed>` line per instance, or the
   refusal with the device's diagnostics, one per line in the order sent
   (`pin=20 owner=fn.pwm0`, `fn=uart0 resource=engine ...`). A refusal leaves
-  the edits and the map unchanged. `Discard` throws the edits away and reads
-  the device again; a map replaced from elsewhere (Apply map.toml, the Pin
+  the edits and the map unchanged, and an instance the diagnostics name
+  (`fn=<id>`, `owner=fn.<id>`) is marked in the editor (red border,
+  `data-device-flagged`). `Discard` throws the edits away and the marks with
+  them and reads the device again; a map replaced from elsewhere (Apply map.toml, the Pin
   Map tab, Reset Default) drops them too.
 
 **Commands**: `map_apply_instances`, `map_fn`, `caps_fn`, `map_usage`.
@@ -664,7 +669,10 @@ apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
 
 **Visual Design**:
 - One card per `spi`, `i2c` or `uart` instance in `map fn`, with its signals.
-  A tab with no such instance says to add one in the Functions tab.
+  A tab with no such instance says to add one in the Functions tab. Each card
+  states the limits of its controller on one line (`spi caps`, `i2c caps`,
+  `uart caps`), and a click on the instance's row in the Functions tab brings
+  its card into view.
 - SPI: mode, clock, word bits, bit order, CS polarity, sample, CS setup and
   hold → `Configure` (`spi cfg`; the answer is the clock the divider really
   gave and the CS times the program keeps); chip select, bytes to send (hex)
@@ -672,18 +680,22 @@ apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
 - I2C: clock, pull-ups, stretch limit → `Configure`; transaction (read, write
   or write then read after a repeated START), address, bytes to write, bytes
   to read, `unstick` → `Run`; `Scan` lists the addresses that acknowledged.
-  A NAK is shown with where it happened (`addr`, `addr_r`, `data<i>`).
+  A NAK is shown with where it happened (`addr`, `addr_r`, `data<i>`). An
+  address outside `addr_min` to `addr_max` of `i2c caps` (0x08 to 0x77 until
+  it is read) is told and not sent.
 - UART: baud, format (`8n1` only) → `Configure` (answers the baud rate the
   divider really gave and its error in ppm); text or hex bytes → `Send`
   (the log tells when the last stop bit is out); `receive` turns the push of
   received bytes on (`uart rx`) and turns the event stream on, which carries
   `! UART_RX`; bytes are shown as hex and text, lost bytes and framing errors
-  are noted. A new `Configure` turns the receive off, as the device does.
+  are noted, and the card totals both since the receive was turned on. The
+  log keeps the newest 1000 entries. A new `Configure` turns the receive off,
+  as the device does.
 - Blank fields are not sent, so the device keeps its default; a field that is
   not a whole number is refused before anything is sent, and a value out of
   range is the device's to refuse (`BAD_PARAM`, `OUT_OF_RANGE`, `NOT_RUNNING`
   before the first configuration, `FAILSAFE`) and is shown as it says it.
-- The limits (`spi caps`, `i2c caps`, `uart caps`) are the hints of the fields.
+- The limits (`spi caps`, `i2c caps`, `uart caps`) are the line on each card and the hints of the fields.
 
 **Commands**: `spi_caps`, `spi_cfg`, `spi_xfer`, `i2c_caps`, `i2c_cfg`,
 `i2c_xfer`, `i2c_scan`, `uart_caps`, `uart_cfg`, `uart_send`, `uart_rx`.

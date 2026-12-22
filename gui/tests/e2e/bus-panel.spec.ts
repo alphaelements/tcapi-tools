@@ -163,3 +163,40 @@ test("an instance added in the Functions tab shows up in the Buses tab with its 
   await dockTab(page, "Buses");
   await expect(page.getByTestId("bus-uart0")).toContainText("tx=GP9 rx=GP10");
 });
+
+test("each card states the limits the controller answered", async ({ page }) => {
+  await withInstances(page, [SPI, I2C, UART]);
+  await expect(page.getByTestId("bus-limits-s0")).toContainText("clock 1000 to 18750000 Hz, mode 0 to 3, word 1 to 32 bits, up to 4 chip selects");
+  await expect(page.getByTestId("bus-limits-s0")).toContainText("frame up to 256 bytes");
+  await expect(page.getByTestId("bus-limits-i0")).toContainText("address 0x08 to 0x77");
+  await expect(page.getByTestId("bus-limits-u0")).toContainText("baud 300 to 1000000 (default 115200), format 8n1");
+});
+
+test("an i2c address outside 0x08 to 0x77 is told and never sent", async ({ page }) => {
+  await withInstances(page, [I2C]);
+  await page.getByTestId("i2c-cfg-i0").click();
+  const before = (await mockSent(page)).length;
+  await page.getByTestId("i2c-op-i0").selectOption("read");
+  await page.getByTestId("i2c-rx-i0").fill("1");
+  for (const addr of ["0x78", "0x100", "0x07"]) {
+    await page.getByTestId("i2c-addr-i0").fill(addr);
+    await page.getByTestId("i2c-run-i0").click();
+    await expect(logRows(page).last()).toContainText("is outside 0x08 to 0x77");
+  }
+  expect((await mockSent(page)).length).toBe(before);
+  await page.getByTestId("i2c-addr-i0").fill("0x77");
+  await page.getByTestId("i2c-run-i0").click();
+  await expect(logRows(page).last()).toContainText("NAK");
+});
+
+test("a uart card totals what was lost and the framing errors, per instance", async ({ page }) => {
+  await withInstances(page, [UART]);
+  await page.getByTestId("uart-baud-u0").fill("1000000");
+  await page.getByTestId("uart-cfg-u0").click();
+  await page.getByTestId("uart-rx-u0").check();
+  await expect(page.getByTestId("uart-loss-u0")).toHaveText(/lost 0 bytes, 0 framing errors/);
+  await uartPeer(page, "u0", [0x42], 2);
+  await uartPeer(page, "u0", [0x43], 1);
+  await expect(page.getByTestId("uart-loss-u0")).toHaveText(/lost 0 bytes, 3 framing errors/);
+  await expect(page.getByTestId("uart-loss-u0")).toHaveAttribute("data-lossy", "true");
+});

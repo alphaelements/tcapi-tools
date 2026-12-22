@@ -14,9 +14,11 @@
 // ============================================================
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { busKindOf } from "../lib/bus";
 import { CONTROL_KINDS, type ControlKind, type FnInstanceUi } from "../lib/functions";
 import { tauriAvailable } from "../lib/tauri";
 import { InstanceEditor } from "./panels-fn-editor";
+import { BusStore } from "../store/bus-store";
 import { TcapiStore, useStore } from "../store/store";
 
 const BOX_ERROR = {
@@ -65,8 +67,9 @@ function num(text: string): number | undefined {
 const INSTANCE_COLUMNS = "64px 84px 1fr 52px";
 
 /// The instances of the map (`map fn`), in the order of the map. A row of a
-/// kind the controls drive selects that instance; the others (the buses, a
-/// kind this version does not know) are listed and have no controls yet.
+/// kind the controls drive selects that instance for the controls below; a row
+/// of a bus (spi, i2c, uart) opens its card in the Buses tab; the others (a kind
+/// this version does not know) are listed and have no controls.
 function InstanceTable({
   instances,
   selected,
@@ -76,6 +79,13 @@ function InstanceTable({
   selected: string;
   onSelect: (kind: ControlKind, id: string) => void;
 }) {
+  /// What a click on a row does: select it for the controls, open its bus card, or nothing.
+  const actionOf = (f: FnInstanceUi): (() => void) | null => {
+    const control = f.control;
+    if (control !== null) return () => onSelect(control, f.id);
+    if (busKindOf(f.kind) !== null) return () => BusStore.open(f.id);
+    return null;
+  };
   return (
     <div data-testid="fn-instances" style={{ border: "1px solid var(--border-soft)", borderRadius: "var(--r-sm)", overflow: "hidden" }}>
       <div style={{ display: "grid", gridTemplateColumns: INSTANCE_COLUMNS, gap: 4, padding: "4px 8px", background: "var(--surface-2)" }}>
@@ -83,20 +93,21 @@ function InstanceTable({
       </div>
       {instances.length === 0 && <div className="mono dim" data-testid="fn-instances-empty" style={{ padding: 8, fontSize: 10.5 }}>No function instances.</div>}
       {instances.map((f) => {
-        const control = f.control;
+        const action = actionOf(f);
+        const bus = busKindOf(f.kind) !== null;
         return (
           <div
             key={f.id}
             data-testid={`fn-row-${f.id}`}
-            data-selected={f.id === selected ? "true" : "false"}
-            role={control === null ? undefined : "button"}
-            tabIndex={control === null ? undefined : 0}
-            title={control === null ? `${f.kind} has no controls in this version` : `Control ${f.id}`}
-            onClick={control === null ? undefined : () => onSelect(control, f.id)}
-            onKeyDown={control === null ? undefined : (e) => {
+            data-selected={f.id === selected && f.control !== null ? "true" : "false"}
+            role={action === null ? undefined : "button"}
+            tabIndex={action === null ? undefined : 0}
+            title={action === null ? `${f.kind} has no controls in this version` : bus ? `Open the controls of ${f.id} in the Buses tab` : `Control ${f.id}`}
+            onClick={action ?? undefined}
+            onKeyDown={action === null ? undefined : (e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
-                onSelect(control, f.id);
+                action();
               }
             }}
             style={{
@@ -105,9 +116,9 @@ function InstanceTable({
               gap: 4,
               padding: "3px 8px",
               borderTop: "1px solid var(--border-soft)",
-              cursor: control === null ? "default" : "pointer",
-              opacity: control === null ? 0.55 : 1,
-              background: f.id === selected ? "var(--surface-2)" : "transparent",
+              cursor: action === null ? "default" : "pointer",
+              opacity: action === null ? 0.55 : 1,
+              background: f.id === selected && f.control !== null ? "var(--surface-2)" : "transparent",
             }}
           >
             <span className="mono" style={{ fontSize: 10.5 }}>{f.id}</span>

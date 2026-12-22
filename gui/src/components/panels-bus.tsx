@@ -8,10 +8,13 @@
 // write-read or a scan, a UART send and the receive push. The answers, the
 // device's refusals (a NAK with where it happened, `NOT_RUNNING` before a
 // configuration) and the bytes a UART received are in the log at the bottom.
-// The limits come from `spi caps`, `i2c caps` and `uart caps`.
+// The limits come from `spi caps`, `i2c caps` and `uart caps` and are stated
+// on each card. A row of the Functions tab's instance table opens its card
+// here (`BusStore.open`). A UART card totals the bytes it lost and the
+// framing errors it saw since its receive was turned on.
 // ============================================================
-import { useEffect, useState } from "react";
-import { busKindOf, type I2cOp } from "../lib/bus";
+import { useEffect, useRef, useState } from "react";
+import { busKindOf, i2cLimitsText, spiLimitsText, uartLimitsText, type I2cOp } from "../lib/bus";
 import type { FnInstanceUi } from "../lib/functions";
 import { BusStore, useBusStore, type BusDir } from "../store/bus-store";
 import { TcapiStore, useStore } from "../store/store";
@@ -56,14 +59,30 @@ function Choice<T extends string>({ id, value, set, label, options }: {
 
 const GRID = { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 } as const;
 
-function Card({ instance, title, children }: { instance: FnInstanceUi; title: string; children: React.ReactNode }) {
+/// One instance's controls. `limits` is the line `caps` gave (null before it is read).
+function Card({ instance, title, limits, children }: { instance: FnInstanceUi; title: string; limits: string | null; children: React.ReactNode }) {
+  const focus = useBusStore().focus;
+  const focused = focus?.id === instance.id;
+  const ref = useRef<HTMLDivElement>(null);
+  // Asking for this instance again (a click on its row) brings the card into view again.
+  useEffect(() => {
+    if (focused) ref.current?.scrollIntoView?.({ block: "nearest" });
+  }, [focused, focus?.seq]);
   return (
-    <div data-testid={`bus-${instance.id}`} style={{ border: "1px solid var(--border-soft)", borderRadius: "var(--r-sm)", padding: 8, display: "flex", flexDirection: "column", gap: 8 }}>
+    <div
+      ref={ref}
+      data-testid={`bus-${instance.id}`}
+      data-focused={focused ? "true" : "false"}
+      style={{ border: `1px solid ${focused ? "var(--accent)" : "var(--border-soft)"}`, borderRadius: "var(--r-sm)", padding: 8, display: "flex", flexDirection: "column", gap: 8 }}
+    >
       <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
         <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>{instance.id}</span>
         <span className="eyebrow">{title}</span>
         <span className="mono dim" style={{ fontSize: 10 }}>{instance.signals}</span>
       </div>
+      <span className="mono dim" data-testid={`bus-limits-${instance.id}`} style={{ fontSize: 9.5 }}>
+        {limits === null ? `${title} limits are not read` : `limits: ${limits}`}
+      </span>
       {children}
     </div>
   );
@@ -76,7 +95,7 @@ function SpiCard({ instance }: { instance: FnInstanceUi }) {
   const [xfer, setXfer] = useState({ cs: "", tx: "", rx: "" });
   const patch = (p: Partial<typeof cfg>) => setCfg((c) => ({ ...c, ...p }));
   return (
-    <Card instance={instance} title="spi">
+    <Card instance={instance} title="spi" limits={caps ? spiLimitsText(caps) : null}>
       <div style={GRID}>
         <Text id={`spi-mode-${id}`} label="mode" value={cfg.mode} set={(mode) => patch({ mode })} placeholder="0" hint={caps ? `0 to ${caps.mode_max}` : undefined} />
         <Text id={`spi-hz-${id}`} label="clock (Hz)" value={cfg.hz} set={(hz) => patch({ hz })} placeholder="1000000" hint={caps ? `${caps.freq_hz_min} to ${caps.freq_hz_max}` : undefined} />
@@ -108,7 +127,7 @@ function I2cCard({ instance }: { instance: FnInstanceUi }) {
   const [xfer, setXfer] = useState({ op: "write_read" as I2cOp, addr: "", tx: "", rx: "", unstick: false });
   const found = state.scan[id];
   return (
-    <Card instance={instance} title="i2c">
+    <Card instance={instance} title="i2c" limits={caps ? i2cLimitsText(caps) : null}>
       <div style={GRID}>
         <Text id={`i2c-hz-${id}`} label="clock (Hz)" value={cfg.hz} set={(hz) => setCfg((c) => ({ ...c, hz }))} placeholder="100000" hint={caps ? `${caps.freq_hz_min} to ${caps.freq_hz_max}` : undefined} />
         <Choice id={`i2c-pullup-${id}`} label="pull-ups" value={cfg.pullup} set={(pullup) => setCfg((c) => ({ ...c, pullup }))} options={[["", "default (on)"], ["on", "on"], ["off", "off"]]} />
@@ -146,6 +165,7 @@ function UartCard({ instance }: { instance: FnInstanceUi }) {
   const [cfg, setCfg] = useState({ baud: "", format: "" });
   const [send, setSend] = useState({ mode: "text" as "hex" | "text", data: "" });
   const receiving = state.uartRx[id] === true;
+  const loss = state.uartLoss[id];
 
   /// The pushes of received bytes only reach the screen while the event stream is on.
   async function toggleReceive(on: boolean) {
@@ -154,7 +174,7 @@ function UartCard({ instance }: { instance: FnInstanceUi }) {
   }
 
   return (
-    <Card instance={instance} title="uart">
+    <Card instance={instance} title="uart" limits={caps ? uartLimitsText(caps) : null}>
       <div style={GRID}>
         <Text id={`uart-baud-${id}`} label="baud" value={cfg.baud} set={(baud) => setCfg((c) => ({ ...c, baud }))} placeholder={caps ? String(caps.baud_default) : "115200"} hint={caps ? `${caps.baud_min} to ${caps.baud_max}` : undefined} />
         <Text id={`uart-format-${id}`} label="format" value={cfg.format} set={(format) => setCfg((c) => ({ ...c, format }))} placeholder="8n1" />
@@ -171,6 +191,11 @@ function UartCard({ instance }: { instance: FnInstanceUi }) {
           receive
         </label>
       </div>
+      {(receiving || loss !== undefined) && (
+        <span className="mono" data-testid={`uart-loss-${id}`} data-lossy={loss === undefined ? "false" : "true"} style={{ fontSize: 10.5, color: loss === undefined ? "var(--text-secondary)" : "#ef4444" }}>
+          lost {loss?.lost ?? 0} bytes, {loss?.framing ?? 0} framing errors since the receive was turned on
+        </span>
+      )}
     </Card>
   );
 }

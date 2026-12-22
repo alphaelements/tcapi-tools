@@ -17,6 +17,7 @@ import { SafetyBanners, SafetyPanel } from "./components/panels-safety";
 import { SyncPanel } from "./components/panels-sync";
 import { SettingsPanel, useTweaks } from "./components/settings";
 import { WaveformViewer } from "./components/waveform";
+import { useBusStore } from "./store/bus-store";
 import { fmt, NUM_PINS, TcapiStore, useStore } from "./store/store";
 
 const DENSITY: Record<string, { pad: string; gap: string; row: string; fs: string }> = {
@@ -127,6 +128,11 @@ function RightDock() {
   useStore(["conn", "pattern", "safety"]);
   const [tab, setTab] = useState("output");
   const S = TcapiStore.get();
+  // A click on a bus row of the Functions tab's instance table asks for its card.
+  const busFocus = useBusStore().focus;
+  useEffect(() => {
+    if (busFocus !== null) setTab("buses");
+  }, [busFocus?.seq]);
   const tabs: [string, string, () => React.JSX.Element][] = [
     ["output", "Output", OutputControl],
     ["map", "Pin Map", PinMapEditor],
