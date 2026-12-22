@@ -445,10 +445,16 @@ describe("function instances", () => {
     const store = await connect();
     await store.refreshFunctions();
     expect(store.get().functions.instances).toEqual([
-      { id: "pwm0", kind: "pwm", signals: "out=GP7", running: false, control: "pwm" },
-      { id: "uart0", kind: "uart", signals: "tx=GP9 rx=GP10", running: false, control: null },
-      { id: "keyp", kind: "shift_in_per", signals: "clk=GP14", running: true, control: "shift" },
-      { id: "f0", kind: "x_future", signals: "", running: false, control: null },
+      { id: "pwm0", kind: "pwm", signals: "out=GP7", signalPins: [{ signal: "out", pin: 7 }], running: false, control: "pwm" },
+      {
+        id: "uart0", kind: "uart", signals: "tx=GP9 rx=GP10", running: false, control: null,
+        signalPins: [{ signal: "tx", pin: 9 }, { signal: "rx", pin: 10 }],
+      },
+      {
+        id: "keyp", kind: "shift_in_per", signals: "clk=GP14", running: true, control: "shift",
+        signalPins: [{ signal: "clk", pin: 14 }],
+      },
+      { id: "f0", kind: "x_future", signals: "", signalPins: [], running: false, control: null },
     ]);
     expect(store.get().functions.error).toBeNull();
   });
@@ -564,6 +570,183 @@ describe("function instances", () => {
     expect(error).toContain("BUSY");
     expect(error).toContain("fn=pwm0");
     expect(error).toContain("\n  detail=x");
+  });
+});
+
+const CAPS_FN = [
+  { kind: "spi", version: 1, signals: ["sck", "mosi", "miso", "cs"], pins: 0x0c7fffff, limits: [["cs_max", "4"], ["burst_buf", "8192"]] },
+  { kind: "pwm", version: 1, signals: ["out"], pins: 0x007fffff, limits: [] },
+  { kind: "servo", version: 1, signals: ["out"], pins: 0x007fffff, limits: [["period_ns_default", "20000000"]] },
+];
+const USAGE = [
+  { kind: "spi", left: 1, buf_used: 0, buf_total: 192 },
+  { kind: "pwm", left: 8, buf_used: 0, buf_total: 192 },
+  { kind: "servo", left: 8, buf_used: 0, buf_total: 192 },
+];
+
+describe("editing function instances", () => {
+  /// A device that runs `rows` and answers `map_apply_instances` with `apply`.
+  function device(rows: unknown[], apply: Handler = () => []) {
+    healthy({
+      map_fn: () => rows,
+      caps_fn: () => CAPS_FN,
+      map_usage: () => USAGE,
+      map_apply_instances: apply,
+    });
+  }
+  const pwm0 = { id: "pwm0", kind: "pwm", signals: [{ signal: "out", pin: 7 }], running: false };
+  const spi0 = {
+    id: "s0", kind: "spi", running: false,
+    signals: [{ signal: "sck", pin: 2 }, { signal: "mosi", pin: 3 }, { signal: "cs", pin: 5 }, { signal: "cs", pin: 6 }],
+  };
+
+  it("loads the draft from the instances the device runs, a signal with several pins as one list", async () => {
+    device([pwm0, spi0]);
+    const store = await connect();
+    await store.refreshFunctions();
+    expect(store.get().functions.draft).toEqual([
+      { id: "pwm0", kind: "pwm", pinText: { out: "GP7" } },
+      { id: "s0", kind: "spi", pinText: { sck: "GP2", mosi: "GP3", cs: "GP5, GP6" } },
+    ]);
+    expect(store.get().functions.draftDirty).toBe(false);
+  });
+
+  it("adds, edits and removes an instance of the draft, and keeps the edits through a read of the device", async () => {
+    device([pwm0]);
+    const store = await connect();
+    await store.refreshFunctions();
+    store.fnDraftAdd("servo");
+    store.fnDraftSetPins(1, "out", "GP9");
+    store.fnDraftEdit(1, { autostart: true, periodText: "20000000" });
+    expect(store.get().functions.draft[1]).toEqual({
+      id: "servo0", kind: "servo", pinText: { out: "GP9" }, autostart: true, periodText: "20000000",
+    });
+    expect(store.get().functions.draftDirty).toBe(true);
+    // A key set to undefined leaves the instance.
+    store.fnDraftEdit(1, { autostart: undefined });
+    expect("autostart" in store.get().functions.draft[1]).toBe(false);
+    await store.refreshInstances();
+    expect(store.get().functions.draft).toHaveLength(2);
+    store.fnDraftRemove(0);
+    expect(store.get().functions.draft.map((d) => d.id)).toEqual(["servo0"]);
+  });
+
+  it("applies the pin map and the instances in one map_apply_instances, wire form", async () => {
+    device([], () => [{ function: "s0", change: "added" }, { function: "pwm0", change: "added" }]);
+    const store = await connect();
+    await store.refreshFunctions();
+    store.fnDraftAdd("spi");
+    store.fnDraftSetPins(0, "sck", "GP2");
+    store.fnDraftSetPins(0, "cs", "GP5, 6");
+    store.fnDraftAdd("pwm");
+    store.fnDraftSetPins(1, "out", "GP20");
+    await store.applyInstances(false);
+    const sent = calls.find((c) => c.cmd === "map_apply_instances")?.args as {
+      map: Record<string, number>; functions: unknown[]; force: boolean;
+    };
+    expect(sent.force).toBe(false);
+    expect(sent.functions).toEqual([
+      {
+        id: "spi0", kind: "spi",
+        signals: [{ signal: "sck", pins: [2] }, { signal: "cs", pins: [5, 6] }],
+        autostart: null, period_ns: null, buf_kb: null,
+      },
+      { id: "pwm0", kind: "pwm", signals: [{ signal: "pin", pins: [20] }], autostart: null, period_ns: null, buf_kb: null },
+    ]);
+    // GP5 and GP20 are not the digital map's now: back to the device default (input, pull-down, edge).
+    const taken = (1 << 2) | (1 << 5) | (1 << 6) | (1 << 20);
+    expect(sent.map.direction & taken).toBe(0);
+    expect(sent.map.pull_down & taken).toBe(taken);
+    expect(sent.map.edge & taken).toBe(taken);
+    // GP0 is still the output the pin map says.
+    expect(sent.map.direction & 1).toBe(1);
+    expect(store.get().mapResult).toEqual({
+      changes: [{ function: "s0", change: "added" }, { function: "pwm0", change: "added" }],
+      error: null,
+    });
+    expect(store.get().functions.draftDirty).toBe(false);
+  });
+
+  it("sends force only when asked, and reads the map, the state and the instances again after the commit", async () => {
+    device([], () => []);
+    const store = await connect();
+    await store.refreshFunctions();
+    store.fnDraftAdd("pwm");
+    store.fnDraftSetPins(0, "out", "GP20");
+    calls.length = 0;
+    await store.applyInstances(true);
+    expect(calls.find((c) => c.cmd === "map_apply_instances")?.args).toMatchObject({ force: true });
+    expect(calls.map((c) => c.cmd)).toEqual(["map_apply_instances", "map_get", "read_state", "map_fn", "caps_fn", "map_usage"]);
+  });
+
+  it("gives back the settings the device does not report to an instance that was applied", async () => {
+    const servo = { id: "servo0", kind: "servo", signals: [{ signal: "out", pin: 9 }], running: false };
+    device([], () => [{ function: "servo0", change: "added" }]);
+    const store = await connect();
+    await store.refreshFunctions();
+    store.fnDraftAdd("servo");
+    store.fnDraftSetPins(0, "out", "GP9");
+    store.fnDraftEdit(0, { autostart: true, periodText: "20000000" });
+    device([servo], () => [{ function: "servo0", change: "added" }]);
+    await store.applyInstances(false);
+    expect(store.get().functions.draft).toEqual([
+      { id: "servo0", kind: "servo", pinText: { out: "GP9" }, autostart: true, periodText: "20000000" },
+    ]);
+    // The instance moved to another pin behind the GUI: the remembered settings no longer fit.
+    device([{ ...servo, signals: [{ signal: "out", pin: 10 }] }]);
+    await store.refreshInstances();
+    expect(store.get().functions.draft).toEqual([{ id: "servo0", kind: "servo", pinText: { out: "GP10" } }]);
+  });
+
+  it("refuses a draft with issues before anything is sent, one line each", async () => {
+    device([]);
+    const store = await connect();
+    await store.refreshFunctions();
+    store.fnDraftAdd("pwm");
+    store.fnDraftAdd("pwm");
+    store.fnDraftSetPins(0, "out", "GP20");
+    store.fnDraftSetPins(1, "out", "GP20");
+    expect(store.fnIssues().map((i) => i.message)).toEqual(["GP20 is already used by pwm0.out."]);
+    calls.length = 0;
+    await store.applyInstances(false);
+    expect(calls).toEqual([]);
+    expect(store.get().mapResult.error).toBe(
+      "Fix the function instance settings before applying:\n  pwm1: GP20 is already used by pwm0.out.",
+    );
+  });
+
+  it("shows the check's diagnostics one per line, in order, and keeps the edits", async () => {
+    device([], () => {
+      throw "device error: BAD_MAP (map validation failed)\n  pin=20 owner=fn.pwm0\n  pin=21 owner=fn.pwm1";
+    });
+    const store = await connect();
+    await store.refreshFunctions();
+    store.fnDraftAdd("pwm");
+    store.fnDraftSetPins(0, "out", "GP20");
+    await store.applyInstances(false);
+    const error = store.get().mapResult.error ?? "";
+    expect(error.split("\n")).toEqual([
+      "device error: BAD_MAP (map validation failed)",
+      "  pin=20 owner=fn.pwm0",
+      "  pin=21 owner=fn.pwm1",
+    ]);
+    expect(store.get().functions.draftDirty).toBe(true);
+    expect(store.get().functions.draft).toHaveLength(1);
+  });
+
+  it("drops the edits when the map is replaced from elsewhere, and discards them on request", async () => {
+    device([pwm0], () => []);
+    const store = await connect();
+    await store.refreshFunctions();
+    store.fnDraftSetPins(0, "out", "GP1");
+    expect(store.get().functions.draftDirty).toBe(true);
+    await store.fnDraftReload();
+    expect(store.get().functions.draftDirty).toBe(false);
+    expect(store.get().functions.draft).toEqual([{ id: "pwm0", kind: "pwm", pinText: { out: "GP7" } }]);
+    store.fnDraftAdd("pwm");
+    healthy({ map_replace: () => [], map_fn: () => [], caps_fn: () => CAPS_FN, map_usage: () => USAGE });
+    await store.applyMap(false);
+    expect(store.get().functions.draftDirty).toBe(false);
   });
 });
 
