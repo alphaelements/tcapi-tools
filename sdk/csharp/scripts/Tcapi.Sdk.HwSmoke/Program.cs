@@ -72,7 +72,7 @@ using (var conn = Connection.Open(device.Port))
     Check(conn.PatternStatus().State != PatternState.Running, "stop did not stop");
     conn.PatternReset();
 
-    conn.TsArm(0x00FF_F000, EdgeMode.Both);
+    conn.TsArm(inputMask, EdgeMode.Both); // physical GP bits of the input pins
     var result = conn.TsGet(Protocol.MaxTsGetEvents);
     Console.WriteLine($"ts events without stimulus: {result.Events.Count}");
     conn.TsDisarm();

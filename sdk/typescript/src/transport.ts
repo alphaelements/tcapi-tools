@@ -144,7 +144,10 @@ export class Transport extends EventEmitter<TransportEvents> {
   static attach(port: PortLike): Promise<Transport> {
     return new Promise((resolve, reject) => {
       port.set({ dtr: true }, (err) => {
-        if (err) {
+        // node-serialport's set() clears a break (TIOCCBRK) before it touches DTR, and the
+        // CDC-ACM interface of the device has no break: Linux answers ENOTSUP. Linux raises DTR
+        // when it opens the port, so that error alone is not a failure to assert DTR.
+        if (err && !/Operation not supported/i.test(err.message)) {
           reject(new SdkError(ErrorCode.Connection, `failed to assert DTR: ${err.message}`));
         } else {
           resolve(new Transport(port));
