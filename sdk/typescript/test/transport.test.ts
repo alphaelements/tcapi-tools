@@ -543,6 +543,14 @@ describe("R-H3: DTR", () => {
     port.setError = new Error("no dtr");
     await expectCode(Transport.attach(port), ErrorCode.Connection);
   });
+
+  it("attach accepts ENOTSUP from set(): node-serialport clears a break first and the CDC-ACM device has none (Linux open already raised DTR)", async () => {
+    const port = new FakePort();
+    port.setError = new Error("Operation not supported, cannot set");
+    const transport = await Transport.attach(port);
+    port.onCommand = () => port.feed("OK");
+    await transport.command("map save");
+  });
 });
 
 describe("disconnect", () => {
