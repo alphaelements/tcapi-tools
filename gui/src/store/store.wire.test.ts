@@ -757,9 +757,9 @@ describe("events of the function instances", () => {
     await connect();
     const handler = listeners.get("tcapi://function-event");
     expect(handler).toBeDefined();
-    handler?.({ UartRx: { function: "u0", data: [0x48, 0x69], lost: 0, framing: 0, framing_error: false } });
-    handler?.({ UartTxDone: { function: "u0" } });
-    handler?.({ ClkDone: { function: "c0" } });
+    handler?.({ type: "uart_rx", function: "u0", data: [0x48, 0x69], lost: 0, framing: 0, framing_error: false });
+    handler?.({ type: "uart_tx_done", function: "u0" });
+    handler?.({ type: "clk_done", function: "c0" });
     expect(BusStore.get().log.map((e) => `${e.dir} ${e.instance} ${e.text}`)).toEqual([
       "rx u0 48 69  Hi",
       "info u0 uart send: the last stop bit is out",
@@ -769,7 +769,7 @@ describe("events of the function instances", () => {
   it("are forgotten with the connection", async () => {
     const { BusStore } = await import("./bus-store");
     await connect();
-    BusStore.onFunctionEvent({ UartTxDone: { function: "u0" } });
+    BusStore.onFunctionEvent({ type: "uart_tx_done", function: "u0" });
     expect(BusStore.get().log).toHaveLength(1);
     await TcapiStore.disconnect();
     expect(BusStore.get().log).toHaveLength(0);

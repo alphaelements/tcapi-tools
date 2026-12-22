@@ -87,8 +87,8 @@ describe("uart", () => {
   });
 
   it("logs the bytes a UART received, what was lost and the framing errors", () => {
-    BusStore.onFunctionEvent({ UartRx: { function: "u0", data: [0x48, 0x69, 0], lost: 0, framing: 0, framing_error: false } });
-    BusStore.onFunctionEvent({ UartRx: { function: "u0", data: [], lost: 44, framing: 2, framing_error: true } });
+    BusStore.onFunctionEvent({ type: "uart_rx", function: "u0", data: [0x48, 0x69, 0], lost: 0, framing: 0, framing_error: false });
+    BusStore.onFunctionEvent({ type: "uart_rx", function: "u0", data: [], lost: 44, framing: 2, framing_error: true });
     expect(texts()).toEqual([
       "rx u0 48 69 00  Hi.",
       "error u0 uart rx: 44 bytes lost",
@@ -97,15 +97,15 @@ describe("uart", () => {
   });
 
   it("logs the end of a send and ignores events that are not the buses'", () => {
-    BusStore.onFunctionEvent({ UartTxDone: { function: "u0" } });
-    BusStore.onFunctionEvent({ ClkDone: { function: "c0" } });
+    BusStore.onFunctionEvent({ type: "uart_tx_done", function: "u0" });
+    BusStore.onFunctionEvent({ type: "clk_done", function: "c0" });
     BusStore.onFunctionEvent(null);
     BusStore.onFunctionEvent("x");
     expect(texts()).toEqual(["info u0 uart send: the last stop bit is out"]);
   });
 
   it("keeps the newest 200 entries", () => {
-    for (let i = 0; i < 205; i++) BusStore.onFunctionEvent({ UartTxDone: { function: `u${i}` } });
+    for (let i = 0; i < 205; i++) BusStore.onFunctionEvent({ type: "uart_tx_done", function: `u${i}` });
     const log = BusStore.get().log;
     expect(log).toHaveLength(200);
     expect(log[0].instance).toBe("u5");

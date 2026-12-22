@@ -241,19 +241,19 @@ function createBusStore() {
       }
     },
 
-    /// A `tcapi://function-event`: the bytes a UART received and the end of a send (the SDK's
-    /// tagged JSON, `{ UartRx: {...} }` and `{ UartTxDone: {...} }`); every other event is not
-    /// the panel's.
+    /// A `tcapi://function-event`: the bytes a UART received and the end of a send. The payload
+    /// is the SDK's `PushEvent` in its tagged JSON (`{ type: "uart_rx", function, data, ... }`,
+    /// `{ type: "uart_tx_done", function }`); every other event is not the panel's.
     onFunctionEvent(payload: unknown) {
       if (typeof payload !== "object" || payload === null) return;
-      const event = payload as { UartRx?: WireUartRx; UartTxDone?: { function: string } };
-      if (event.UartRx !== undefined) {
-        const rx = event.UartRx;
+      const event = payload as { type?: unknown } & Partial<WireUartRx>;
+      if (event.type === "uart_rx" && typeof event.function === "string" && Array.isArray(event.data)) {
+        const rx = event as WireUartRx;
         if (rx.data.length > 0) push(rx.function, "rx", `${bytesHex(rx.data)}  ${bytesAscii(rx.data)}`);
         if (rx.lost > 0) push(rx.function, "error", `uart rx: ${rx.lost} bytes lost`);
         if (rx.framing_error) push(rx.function, "error", `uart rx: ${rx.framing} frames with a framing error`);
-      } else if (event.UartTxDone !== undefined) {
-        push(event.UartTxDone.function, "info", "uart send: the last stop bit is out");
+      } else if (event.type === "uart_tx_done" && typeof event.function === "string") {
+        push(event.function, "info", "uart send: the last stop bit is out");
       }
     },
   };

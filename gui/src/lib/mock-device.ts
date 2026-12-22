@@ -519,19 +519,18 @@ export function installMockDevice(): void {
         void emit("tcapi://stream-loss", { kind: "corrupt", stream: null, reason });
       }
     } else if (uartRx) {
-      // The SDK's own tagged JSON of the event (`PushEvent::UartRx`).
+      // The SDK's own tagged JSON of the event (`PushEvent::UartRx`, `type` = "uart_rx").
       const bytes = (uartRx[3] ?? "").match(/../g) ?? [];
       void emit("tcapi://function-event", {
-        UartRx: {
-          function: uartRx[1],
-          data: bytes.map((b) => parseInt(b, 16)),
-          lost: Number(uartRx[4]),
-          framing: Number(uartRx[5]),
-          framing_error: uartRx[6] !== undefined,
-        },
+        type: "uart_rx",
+        function: uartRx[1],
+        data: bytes.map((b) => parseInt(b, 16)),
+        lost: Number(uartRx[4]),
+        framing: Number(uartRx[5]),
+        framing_error: uartRx[6] !== undefined,
       });
     } else if (uartDone) {
-      void emit("tcapi://function-event", { UartTxDone: { function: uartDone[1] } });
+      void emit("tcapi://function-event", { type: "uart_tx_done", function: uartDone[1] });
     } else if (done) {
       void emit("tcapi://pattern-done", { loops: Number(done[1]) });
     } else if (failsafe) {
