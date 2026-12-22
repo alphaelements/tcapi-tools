@@ -734,6 +734,75 @@ describe("editing function instances", () => {
     expect(store.get().functions.draft).toHaveLength(1);
   });
 
+  describe("before the device's instances are known", () => {
+    const refusal = "map fn has not been read: the instances on the device are unknown, so nothing is applied.";
+
+    it("keeps the editor closed, shows the failure of map fn and applies nothing when map fn fails", async () => {
+      device([pwm0]);
+      healthy({
+        map_fn: () => { throw "device error: BUSY"; },
+        caps_fn: () => CAPS_FN,
+        map_usage: () => USAGE,
+        map_apply_instances: () => [],
+      });
+      const store = await connect();
+      await store.refreshFunctions();
+      const F = store.get().functions;
+      expect(F.instancesLoaded).toBe(false);
+      // The later success of caps fn and map usage does not wipe the failure of map fn.
+      expect(F.error).toContain("BUSY");
+      store.fnDraftAdd("pwm");
+      expect(F.draft).toEqual([]);
+      calls.length = 0;
+      await store.applyInstances(false);
+      expect(calls.map((c) => c.cmd)).toEqual([]);
+      expect(store.get().mapResult.error).toBe(refusal);
+    });
+
+    it("reads as unknown on a new connection, and as known once map fn answers", async () => {
+      device([pwm0]);
+      const store = await connect();
+      expect(store.get().functions.instancesLoaded).toBe(false);
+      await store.refreshFunctions();
+      expect(store.get().functions.instancesLoaded).toBe(true);
+      await store.disconnect();
+      expect(store.get().functions.instancesLoaded).toBe(false);
+    });
+
+    it("refuses to apply after a later read of map fn failed, and takes the edits back once it succeeds", async () => {
+      device([pwm0]);
+      const store = await connect();
+      await store.refreshFunctions();
+      store.fnDraftAdd("pwm");
+      store.fnDraftSetPins(1, "out", "GP20");
+      healthy({ map_fn: () => { throw "device error: BUSY"; }, caps_fn: () => CAPS_FN, map_usage: () => USAGE, map_apply_instances: () => [] });
+      await store.refreshInstances();
+      expect(store.get().functions.instancesLoaded).toBe(false);
+      calls.length = 0;
+      await store.applyInstances(false);
+      expect(calls.map((c) => c.cmd)).toEqual([]);
+      device([pwm0]);
+      await store.refreshInstances();
+      expect(store.get().functions.instancesLoaded).toBe(true);
+      expect(store.get().functions.draft).toHaveLength(2);
+    });
+
+    it("checks the capacity only against instances it knows (applied is null before map fn is read)", async () => {
+      device([pwm0]);
+      const store = await connect();
+      await store.refreshFunctions();
+      // Fill pwm up to the room map usage reports, then lose the read of map fn.
+      for (let i = 0; i < 9; i++) {
+        store.fnDraftAdd("pwm");
+        store.fnDraftSetPins(store.get().functions.draft.length - 1, "out", `GP${12 + i}`);
+      }
+      expect(store.fnIssues().some((i) => i.field === "kind")).toBe(true);
+      healthy({ map_fn: () => { throw "device error: BUSY"; }, caps_fn: () => CAPS_FN, map_usage: () => USAGE });
+      await store.refreshInstances();
+      expect(store.fnIssues().some((i) => i.field === "kind")).toBe(false);
+    });
+  });
+
   it("drops the edits when the map is replaced from elsewhere, and discards them on request", async () => {
     device([pwm0], () => []);
     const store = await connect();

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   draftFromInstance,
   editableKinds,
+  flaggedByDevice,
   newDraft,
   ownedPins,
   parsePins,
@@ -251,5 +252,34 @@ describe("the pins of the map around the instances", () => {
     expect(got.edge & ((1 << 1) | (1 << 9))).toBe((1 << 1) | (1 << 9));
     // GP0 and GP2 are untouched.
     expect(got.edge & 0b101).toBe(0);
+  });
+});
+
+describe("the instances a device diagnostic names", () => {
+  const ids = ["spi0", "pwm0", "pwm1", "uart0"];
+
+  it("reads fn=<id> of a continuation line and owner=fn.<id> of a pin conflict", () => {
+    const text = [
+      "device error: NO_RESOURCE (not enough of a resource)",
+      "  fn=spi0 resource=dma need=2 have=0 reason=no_dma",
+      "  pin=7 owner=fn.pwm0",
+    ].join("\n");
+    expect([...flaggedByDevice(text, ids)].sort()).toEqual(["pwm0", "spi0"]);
+  });
+
+  it("reads the fn= of a refused commit on one line", () => {
+    expect([...flaggedByDevice("device error: BUSY fn=uart0", ids)]).toEqual(["uart0"]);
+  });
+
+  it("names only instances of the draft and whole ids, not a part of one", () => {
+    expect(flaggedByDevice("  fn=spi1 resource=dma", ids).size).toBe(0);
+    expect(flaggedByDevice("  fn=spi01 resource=dma", ids).size).toBe(0);
+    expect(flaggedByDevice("  pin=7 owner=fn.pwm10", ids).size).toBe(0);
+    expect(flaggedByDevice("  pin=7 owner=pwm0", ids).size).toBe(0);
+  });
+
+  it("flags nothing for no diagnostic, or for the editor's own list of issues", () => {
+    expect(flaggedByDevice(null, ids).size).toBe(0);
+    expect(flaggedByDevice("Fix the function instance settings before applying:\n  pwm0: GP7 is already used by pwm1.out.", ids).size).toBe(0);
   });
 });

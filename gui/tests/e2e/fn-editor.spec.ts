@@ -89,7 +89,7 @@ test("an instance is removed by leaving it out of the applied list", async ({ pa
   await expect(page.getByTestId("fn-row-pwm0")).toHaveCount(0);
 });
 
-test("a pin two instances claim is shown while typing and nothing is sent", async ({ page }) => {
+test("a pin two instances claim is shown while typing, Apply is off and nothing is sent", async ({ page }) => {
   await openEditor(page);
   await addInstance(page, "pwm");
   await addInstance(page, "pwm");
@@ -97,10 +97,14 @@ test("a pin two instances claim is shown while typing and nothing is sent", asyn
   await page.getByTestId("fn-edit-pin-1-out").fill("GP20");
   await expect(page.getByTestId("fn-edit-issues")).toContainText("pwm1: GP20 is already used by pwm0.out.");
   const before = (await mockSent(page)).length;
-  await page.getByTestId("fn-edit-apply").click();
-  await expect(page.getByTestId("map-error")).toContainText("Fix the function instance settings before applying");
-  await expect(page.getByTestId("map-error")).toContainText("pwm1: GP20 is already used by pwm0.out.");
+  await expect(page.getByTestId("fn-edit-apply")).toBeDisabled();
+  await page.getByTestId("fn-edit-apply").click({ force: true });
+  await expect(page.getByTestId("map-error")).toHaveCount(0);
   expect((await mockSent(page)).length).toBe(before);
+  // Mending the pin gives the button back.
+  await page.getByTestId("fn-edit-pin-1-out").fill("GP21");
+  await expect(page.getByTestId("fn-edit-issues")).toHaveCount(0);
+  await expect(page.getByTestId("fn-edit-apply")).toBeEnabled();
 });
 
 test("text that is not a pin, a pin the kind cannot use and a missing pin are told", async ({ page }) => {
@@ -147,6 +151,8 @@ test("a refused check shows the device's diagnostics, sends no commit and keeps 
   await page.getByTestId("fn-edit-apply").click();
   await expect(page.getByTestId("map-error")).toContainText("BAD_MAP");
   await expect(page.getByTestId("map-error")).toContainText("pin=20 owner=fn.pwm0");
+  // The diagnostic names pwm0: its row in the editor is marked.
+  await expect(page.getByTestId("fn-edit-0")).toHaveAttribute("data-device-flagged", "true");
   expect((await mockSent(page)).filter((c) => c === "map commit")).toHaveLength(0);
   await expect(page.getByTestId("fn-edit-dirty")).toBeVisible();
   await expect(page.getByTestId("fn-edit-pin-0-out")).toHaveValue("GP20");
@@ -154,6 +160,7 @@ test("a refused check shows the device's diagnostics, sends no commit and keeps 
   // The same edits apply once the fault is gone.
   await page.getByTestId("fn-edit-apply").click();
   await expect(page.getByTestId("map-change-pwm0")).toHaveText("fn=pwm0 state=added");
+  await expect(page.getByTestId("fn-edit-0")).toHaveAttribute("data-device-flagged", "false");
 });
 
 test("a refused commit lists the NO_RESOURCE lines", async ({ page }) => {
@@ -164,6 +171,10 @@ test("a refused commit lists the NO_RESOURCE lines", async ({ page }) => {
   await page.getByTestId("fn-edit-apply").click();
   await expect(page.getByTestId("map-error")).toContainText("NO_RESOURCE");
   await expect(page.getByTestId("map-error")).toContainText("fn=uart0 resource=engine need=1 have=0 reason=no_engine");
+  await expect(page.getByTestId("fn-edit-0")).toHaveAttribute("data-device-flagged", "true");
+  // Discard throws the edits and the marks away.
+  await page.getByTestId("fn-edit-reload").click();
+  await expect(page.getByTestId("map-result")).toHaveCount(0);
 });
 
 test("a running instance refuses a change unless force is checked", async ({ page }) => {
@@ -176,6 +187,7 @@ test("a running instance refuses a change unless force is checked", async ({ pag
   await page.getByTestId("fn-edit-apply").click();
   await expect(page.getByTestId("map-error")).toContainText("BUSY");
   await expect(page.getByTestId("map-error")).toContainText("fn=pwm0");
+  await expect(page.getByTestId("fn-edit-0")).toHaveAttribute("data-device-flagged", "true");
   await page.getByTestId("fn-edit-force").check();
   await page.getByTestId("fn-edit-apply").click();
   await expect(page.getByTestId("map-change-pwm0")).toHaveText("fn=pwm0 state=changed");

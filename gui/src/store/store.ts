@@ -268,6 +268,10 @@ export interface FunctionsUiState {
   /// What the last `set` answered (requested, actual, ...), as `key=value`.
   lastSet: string | null;
   error: string | null;
+  /// `map fn` has answered on this connection and the last read did not fail: the instances
+  /// above are the device's. Until then nothing is edited or applied (an apply replaces the
+  /// whole map, so an unread map would be wiped).
+  instancesLoaded: boolean;
   /// The instances being edited: what Apply sends.
   draft: FnDraft[];
   /// The draft was edited since it was read from the device (a read of the device keeps it).
@@ -342,6 +346,7 @@ function freshFunctions(): FunctionsUiState {
     states: {},
     lastSet: null,
     error: null,
+    instancesLoaded: false,
     draft: [],
     draftDirty: false,
     known: [],
@@ -1446,8 +1451,10 @@ function createStore() {
         if (!S.functions.draftDirty) {
           S.functions.draft = reconcileDrafts(S.functions.instances, S.functions.known);
         }
+        S.functions.instancesLoaded = true;
         S.functions.error = null;
       } catch (e) {
+        S.functions.instancesLoaded = false;
         S.functions.error = errorMessage(e);
         logError("map fn", e);
       }
@@ -1457,6 +1464,8 @@ function createStore() {
     async refreshFunctions() {
       if (S.connStatus !== "connected") return;
       await actions.refreshInstances();
+      // What the read of `map fn` said stays on the screen: the reads below do not clear it.
+      const instancesError = S.functions.error;
       try {
         const kinds = await invoke<WireFnCaps[]>("caps_fn");
         const usage = await invoke<WireKindUsage[]>("map_usage");
@@ -1467,7 +1476,7 @@ function createStore() {
           bufUsed: u.buf_used,
           bufTotal: u.buf_total,
         }));
-        S.functions.error = null;
+        S.functions.error = instancesError;
       } catch (e) {
         S.functions.error = errorMessage(e);
         logError("functions", e);
@@ -1566,10 +1575,11 @@ function createStore() {
     /// `map usage` and the instances the device runs.
     fnIssues(): FnIssue[] {
       const F = S.functions;
-      return validateDrafts(F.draft, F.kinds, F.usage, F.instances.map((i) => i.kind));
+      return validateDrafts(F.draft, F.kinds, F.usage, F.instancesLoaded ? F.instances.map((i) => i.kind) : null);
     },
-    /// A new instance of `kind` with a free id and no pins.
+    /// A new instance of `kind` with a free id and no pins (nothing before `map fn` is read).
     fnDraftAdd(kind: string) {
+      if (!S.functions.instancesLoaded) return;
       S.functions.draft = [...S.functions.draft, newDraft(kind, S.functions.draft)];
       S.functions.draftDirty = true;
       bump("map");
@@ -1609,6 +1619,14 @@ function createStore() {
     /// (a draft that lists an owned pin is refused). A refusal of the check or the commit
     /// comes back with the device's diagnostics, one per line, and leaves the map unapplied.
     async applyInstances(force = false) {
+      if (!S.functions.instancesLoaded) {
+        S.mapResult = {
+          changes: [],
+          error: "map fn has not been read: the instances on the device are unknown, so nothing is applied.",
+        };
+        bump("map");
+        return;
+      }
       const issues = actions.fnIssues();
       if (issues.length > 0) {
         S.mapResult = {

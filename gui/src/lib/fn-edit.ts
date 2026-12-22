@@ -85,6 +85,16 @@ export interface FnIssue {
   message: string;
 }
 
+/// The instances among `ids` that a diagnostic of the device names: the `fn=<id>` of a
+/// continuation line (`ERR NO_RESOURCE`, `ERR BUSY`) and the `owner=fn.<id>` of a pin conflict
+/// (`ERR BAD_MAP`). `null` is no diagnostic.
+export function flaggedByDevice(diagnostic: string | null, ids: readonly string[]): Set<string> {
+  const named = new Set<string>();
+  if (diagnostic === null) return named;
+  for (const match of diagnostic.matchAll(/(?:^|\s)(?:fn=|owner=fn\.)([a-z0-9_]+)(?=\s|$)/g)) named.add(match[1]);
+  return new Set(ids.filter((id) => named.has(id)));
+}
+
 /// The rows of `caps fn` the editor can edit: kinds it knows, announced by the device.
 export function editableKinds<T extends { kind: string }>(kinds: readonly T[]): T[] {
   return kinds.filter((row) => EDITABLE_KIND_NAMES.includes(row.kind));
