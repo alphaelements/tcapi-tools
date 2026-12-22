@@ -442,6 +442,15 @@ impl Transport {
         Ok(receiver)
     }
 
+    /// Release the device subscription now if no subscriber is left (the
+    /// eager form of the release that otherwise precedes the next command).
+    pub fn unsubscribe_events(&mut self) -> Result<()> {
+        self.ensure_synced()?;
+        self.release_unused_subscription();
+        // The `subscribe off` may have desynchronised the stream.
+        self.ensure_synced()
+    }
+
     /// Attach a listener: it receives every push event that arrives, and
     /// nothing is sent to the device. Without a subscriber that is what the
     /// device announces on its own (completions, the failsafe, UART data);
@@ -745,6 +754,10 @@ impl SharedTransport {
 
     pub(crate) fn subscribe_events(&self) -> Result<EventReceiver> {
         self.lock()?.subscribe_events()
+    }
+
+    pub(crate) fn unsubscribe_events(&self) -> Result<()> {
+        self.lock()?.unsubscribe_events()
     }
 
     pub(crate) fn listen_events(&self) -> Result<EventReceiver> {
