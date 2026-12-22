@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 #
 # Codec vectors for the event block of docs/30-usb-protocol.md section 14.2
 # (`xfer-spec`). Unlike the other files here, this is not a request/response

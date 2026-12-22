@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # Safety functions: watchdog and failsafe latch, exclusive output groups,
 # outputs reset, usbsafe, reset information, pad read-back.

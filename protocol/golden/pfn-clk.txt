@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # Clock output function instances of kind `clk` and `clk_count` (PFN-008, docs/30-usb-protocol.md
 # section 16.1): `clk set/start/stop/state`. Written together with the firmware (pfn-fw-clock) and

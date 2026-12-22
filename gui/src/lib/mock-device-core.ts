@@ -402,7 +402,57 @@ function fnRow(fn: FnInstance): string {
     // One token per pin, as the firmware prints a signal with several pins (`cs=GP5 cs=GP6`).
     return m[2].split(",").map((tok) => `${signal}=GP${Number(tok.slice(2))}`);
   });
-  return [`fn=${fn.id}`, `kind=${fn.kind}`, ...signals, `running=${fn.running ? 1 : 0}`].join(" ");
+  return [`fn=${fn.id}`, `kind=${fn.kind}`, ...signals, `running=${fn.running ? 1 : 0}`, ...settingTokens(fn)].join(" ");
+}
+
+/// The settings of the map each kind has (docs/30 11.4a, the table of `caps fn`): `autostart`,
+/// `period_ns` and `buf`. A kind the table lacks has none.
+const FN_SETTINGS: Record<string, { autostart: boolean; periodNs: boolean; buf: boolean }> = {
+  pwm: { autostart: true, periodNs: true, buf: false },
+  servo: { autostart: true, periodNs: true, buf: false },
+  clk: { autostart: true, periodNs: true, buf: false },
+  clk_count: { autostart: true, periodNs: true, buf: false },
+  spi: { autostart: true, periodNs: false, buf: true },
+  i2c: { autostart: true, periodNs: false, buf: true },
+  shift_out: { autostart: true, periodNs: false, buf: true },
+  shift_in_per: { autostart: true, periodNs: true, buf: true },
+  shift_in: { autostart: false, periodNs: false, buf: true },
+  uart: { autostart: false, periodNs: false, buf: true },
+};
+
+/// The `period_ns` the items of a section store, 0 when it names none.
+function periodNsOf(spec: string): number {
+  const item = spec.split(";").find((i) => /^period_ns=\d+$/.test(i));
+  return item === undefined ? 0 : Number(item.slice("period_ns=".length));
+}
+
+/// The settings `map fn` reads back after `running=`, in the order `autostart`, `period_ns`, `buf`:
+/// each when the kind has it or the stored value is not the default. The values are the stored
+/// ones (unset is 0, not a device default), so a row pasted back into `map stage` is the same
+/// instance.
+function settingTokens(fn: FnInstance): string[] {
+  const has = FN_SETTINGS[fn.kind] ?? { autostart: false, periodNs: false, buf: false };
+  const autostart = autostartOf(fn.spec);
+  const periodNs = periodNsOf(fn.spec);
+  const buf = bufKbOf(fn.spec);
+  const tokens: string[] = [];
+  if (has.autostart || autostart) tokens.push(`autostart=${autostart ? 1 : 0}`);
+  if (has.periodNs || periodNs !== 0) tokens.push(`period_ns=${periodNs}`);
+  if (has.buf || buf !== 0) tokens.push(`buf=${buf}`);
+  return tokens;
+}
+
+/// Whether two sections state the same instance: the stored settings compare by value (an absent
+/// key, `0` and `false` are the same), `pin` is the `out` of a one-signal kind, and the written
+/// form of a flag (`true` or `1`) does not matter.
+function sameSpec(a: string, b: string): boolean {
+  const canon = (spec: string): string => {
+    const items = spec.split(";").filter((item) => !/^(autostart|period_ns|buf)=/.test(item));
+    const own = items.map((item) => (item.startsWith("pin=") ? `out=${item.slice("pin=".length)}` : item));
+    const settings = [autostartOf(spec) ? "autostart=1" : "", periodNsOf(spec) ? `period_ns=${periodNsOf(spec)}` : "", bufKbOf(spec) ? `buf=${bufKbOf(spec)}` : ""];
+    return [...own, ...settings.filter((s) => s !== "")].join(";");
+  };
+  return canon(a) === canon(b);
 }
 
 /// The most function instances the device holds.
@@ -414,9 +464,10 @@ function bufKbOf(spec: string): number {
   return item === undefined ? 0 : Number(item.slice("buf=".length));
 }
 
-/// Whether the items of a section make the instance start with the map.
+/// Whether the items of a section make the instance start with the map (`autostart=true`, or `1`
+/// as `map fn` writes it).
 function autostartOf(spec: string): boolean {
-  return spec.split(";").includes("autostart=true");
+  return spec.split(";").some((item) => item === "autostart=true" || item === "autostart=1");
 }
 
 /// An instance as the shift register model needs it: the pin of each signal and the sampling
@@ -483,7 +534,7 @@ function parseDraft(text: string): { map: WirePinMap; fns: FnInstance[] } {
       const key = item.slice(0, eq);
       const value = item.slice(eq + 1);
       if (key === "kind") fn.kind = value;
-      else if (key === "autostart") fn.running = value === "true";
+      else if (key === "autostart") fn.running = value === "true" || value === "1";
       else if (/^GP\d+(,GP\d+)*$/i.test(value)) {
         for (const tok of value.split(",")) {
           const gp = Number(tok.slice(2));
@@ -1163,7 +1214,7 @@ export class MockDeviceCore {
     // The driver of an instance that is gone or changed is given back; one that is unchanged keeps
     // what it holds.
     const unchanged = new Set(
-      fns.filter((fn) => this.fns.some((old) => old.id === fn.id && old.spec === fn.spec)).map((fn) => fn.id),
+      fns.filter((fn) => this.fns.some((old) => old.id === fn.id && sameSpec(old.spec, fn.spec))).map((fn) => fn.id),
     );
     this.shift.retain(unchanged);
     this.bus.retain(unchanged);
@@ -1619,7 +1670,7 @@ export class MockDeviceCore {
     if (!force) {
       for (const current of this.fns) {
         const next = fns.find((fn) => fn.id === current.id);
-        if (current.running && (!next || next.spec !== current.spec)) {
+        if (current.running && (!next || !sameSpec(next.spec, current.spec))) {
           throw new DeviceError("BUSY", `fn=${current.id}`);
         }
       }
@@ -1630,7 +1681,7 @@ export class MockDeviceCore {
     const rows: string[] = [];
     const placed = fns.map((next) => {
       const current = this.fns.find((fn) => fn.id === next.id);
-      const state = !current ? "added" : current.spec === next.spec ? "unchanged" : "changed";
+      const state = !current ? "added" : sameSpec(current.spec, next.spec) ? "unchanged" : "changed";
       rows.push(`  fn=${next.id} state=${state}`);
       // An unchanged instance keeps running (or not); a new or changed one
       // starts as its map says.

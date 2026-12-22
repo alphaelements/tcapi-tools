@@ -198,8 +198,30 @@ class TestMapFn:
         assert servo.pin_of("out") == 8
         assert servo.pin_of("tx") is None
 
+    def test_the_stored_settings_are_read_and_an_absent_key_stays_none(self):
+        none = parse_fn_instance_row("  fn=u0 kind=uart tx=GP9 rx=GP10 running=0")
+        assert (none.autostart, none.period_ns, none.buf) == (None, None, None)
+        pwm = parse_fn_instance_row(
+            "  fn=pwm0 kind=pwm out=GP7 running=1 autostart=1 period_ns=1000"
+        )
+        assert (pwm.autostart, pwm.period_ns, pwm.buf) == (True, 1000, None)
+        spi = parse_fn_instance_row(
+            "  fn=spi0 kind=spi sck=GP2 mosi=GP3 running=0 autostart=0 buf=4"
+        )
+        assert (spi.autostart, spi.period_ns, spi.buf) == (False, None, 4)
+        uart = parse_fn_instance_row(
+            "  fn=u1 kind=uart tx=GP12 rx=GP13 running=0 buf=0"
+        )
+        assert (uart.autostart, uart.period_ns, uart.buf) == (None, None, 0)
+        every = parse_fn_instance_row(
+            "  fn=sh0 kind=shift_in_per clk=GP2 running=0 autostart=1 period_ns=4294967295 buf=16"
+        )
+        assert (every.autostart, every.period_ns, every.buf) == (True, 4294967295, 16)
+
     def test_a_repeated_signal_is_kept_once_per_pin(self):
-        row = parse_fn_instance_row("  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0")
+        row = parse_fn_instance_row(
+            "  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0"
+        )
         assert [s.pin for s in row.signals if s.signal == "cs"] == [5, 6]
         assert row.pin_of("cs") == 5
 
@@ -224,6 +246,13 @@ class TestMapFn:
             "fn=u0 tx=GP9 running=0",
             "fn=u0 kind=uart tx=GP9 bare running=0",
             "fn=u0 kind=uart tx=GP9 running=0 extra=GP1",
+            "fn=u0 kind=uart tx=GP9 running=0 autostart=2",
+            "fn=u0 kind=uart tx=GP9 running=0 autostart=",
+            "fn=u0 kind=uart tx=GP9 running=0 period_ns=-1",
+            "fn=u0 kind=uart tx=GP9 running=0 period_ns=1x",
+            "fn=u0 kind=uart tx=GP9 running=0 period_ns=4294967296",
+            "fn=u0 kind=uart tx=GP9 running=0 buf=1 buf=2",
+            "fn=u0 kind=uart tx=GP9 running=0 buf=1 tx=GP2",
             "fn= kind=uart tx=GP9 running=0",
         ],
     )

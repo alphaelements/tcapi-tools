@@ -280,6 +280,11 @@ fn a_map_draft_is_staged_checked_and_committed_and_a_bad_one_changes_nothing() {
     assert_eq!(listed[0].kind, FnKind::Pwm);
     assert_eq!(listed[0].pin_of("out"), Some(7));
     assert!(!listed[0].running);
+    assert_eq!(
+        (listed[0].autostart, listed[0].period_ns, listed[0].buf),
+        (Some(false), Some(0), None),
+        "a pwm row carries autostart and period_ns (unset), not buf"
+    );
 
     // Two instances on one pin: BAD_MAP with a line per conflicting pin, and
     // the committed map stays as it was.

@@ -22,6 +22,11 @@ export interface WireFnInstance {
   kind: WireFnKind;
   signals: { signal: string; pin: number }[];
   running: boolean;
+  /// The stored settings of the map. A key the row does not carry is absent (the backend leaves
+  /// it out), which is not the same as the stored 0 ("unset").
+  autostart?: boolean;
+  period_ns?: number;
+  buf?: number;
 }
 
 /// A row of the instance table.
@@ -33,6 +38,11 @@ export interface FnInstanceUi {
   /// The same, one entry per pin (a signal with several pins, the chip selects of an SPI bus, repeats).
   signalPins: { signal: string; pin: number }[];
   running: boolean;
+  /// The stored settings of the map (`autostart`, `period_ns`, `buf`), as the row has them: absent
+  /// when the row does not carry the key, and 0 is the stored "unset".
+  autostart?: boolean;
+  periodNs?: number;
+  buf?: number;
   /// The control that drives it; null for the kinds the GUI has no controls for.
   control: ControlKind | null;
 }
@@ -70,6 +80,9 @@ export function toInstanceUi(wire: WireFnInstance): FnInstanceUi {
     signals: signalsText(wire.signals),
     signalPins: wire.signals.map((s) => ({ signal: s.signal, pin: s.pin })),
     running: wire.running,
+    ...(wire.autostart === undefined ? {} : { autostart: wire.autostart }),
+    ...(wire.period_ns === undefined ? {} : { periodNs: wire.period_ns }),
+    ...(wire.buf === undefined ? {} : { buf: wire.buf }),
     control: controlKindOf(kind),
   };
 }

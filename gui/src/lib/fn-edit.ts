@@ -27,7 +27,7 @@ export const EDITABLE_KIND_NAMES: readonly string[] = [
   "uart",
 ];
 
-/// The kinds that drive their pins continuously: only these have `autostart`.
+/// The kinds that drive their pins continuously: the editor offers `autostart` for these.
 export const CONTINUOUS_KINDS: readonly string[] = ["pwm", "servo", "clk", "clk_count"];
 
 /// The kinds with one signal: a draft writes its pin as `pin` (`caps fn` names it `out`).
@@ -215,23 +215,19 @@ export function validateDrafts(
     }
     if (pinCount === 0) issue(fn, "pins", `${fn.id} needs at least one pin.`);
 
-    if (fn.autostart !== undefined && !CONTINUOUS_KINDS.includes(fn.kind)) {
-      issue(fn, "autostart", `${fn.kind} does not drive its pins continuously, so it has no autostart.`);
-    }
+    // A setting the editor has no field for can only hold what `map fn` read back (the device
+    // stores `autostart`, `period_ns` and `buf` for every kind): it goes back as it is, so it is
+    // not refused by the kind. What a field holds is checked for its range.
     const period = numberOf(fn.periodText);
     if (period !== undefined) {
-      if (limitOf(row, "period_ns_default") === undefined) {
-        issue(fn, "periodNs", `${fn.kind} has no period setting.`);
-      } else if (!wholeNumber(period) || period > 0xffff_ffff) {
+      if (!wholeNumber(period) || period > 0xffff_ffff) {
         issue(fn, "periodNs", "The period must be a whole number of nanoseconds, 1 or more.");
       }
     }
     const buf = numberOf(fn.bufText);
     if (buf !== undefined) {
       const total = usage.find((u) => u.kind === fn.kind)?.bufTotal;
-      if (limitOf(row, "burst_buf") === undefined) {
-        issue(fn, "bufKb", `${fn.kind} has no on-board buffer.`);
-      } else if (!wholeNumber(buf) || (total !== undefined && buf > total)) {
+      if (!wholeNumber(buf) || (total !== undefined && buf > total)) {
         issue(fn, "bufKb", `The buffer must be a whole number of KB, 1${total === undefined ? " or more" : ` to ${total}`}.`);
       }
     }
@@ -271,34 +267,25 @@ export function toWireEdit(draft: FnDraft, kinds: readonly KindCaps[]): WireFnEd
   };
 }
 
-/// The draft of an instance the device runs (`map fn`): the pins of each signal.
-/// What `map fn` does not report (`autostart`, `period_ns`, `buf`) is not set.
+/// The draft of an instance the device runs (`map fn`): the pins of each signal and the settings
+/// the row carries. A setting the row does not carry is left at the draft default (`autostart` off,
+/// `period_ns` and `buf` empty); a stored 0 of `period_ns` or `buf` is "unset" and shows as an
+/// empty field, so applying the draft as read leaves the map as the device holds it.
 export function draftFromInstance(row: FnInstanceUi): FnDraft {
   const pinText: Record<string, string> = {};
   const bySignal = new Map<string, number[]>();
   for (const { signal, pin } of row.signalPins) bySignal.set(signal, [...(bySignal.get(signal) ?? []), pin]);
   for (const [signal, pins] of bySignal) pinText[signal] = pinsText(pins);
-  return { id: row.id, kind: row.kind, pinText };
+  const draft: FnDraft = { id: row.id, kind: row.kind, pinText };
+  if (row.autostart !== undefined) draft.autostart = row.autostart;
+  if (row.periodNs !== undefined) draft.periodText = storedText(row.periodNs);
+  if (row.buf !== undefined) draft.bufText = storedText(row.buf);
+  return draft;
 }
 
-/// The pins of a draft as the device lists them, for comparing a remembered draft with a row.
-function pinsOf(draft: FnDraft): string {
-  return Object.entries(draft.pinText)
-    .map(([signal, text]) => `${signal}=${parsePins(text).pins.join(",")}`)
-    .filter((entry) => !entry.endsWith("="))
-    .sort()
-    .join(" ");
-}
-
-/// The drafts of the instances the device runs. An instance that is the one
-/// remembered in `known` (same id, kind and pins) keeps the settings the
-/// device does not report; any other is read from its row alone.
-export function reconcileDrafts(rows: readonly FnInstanceUi[], known: readonly FnDraft[]): FnDraft[] {
-  return rows.map((row) => {
-    const fresh = draftFromInstance(row);
-    const was = known.find((d) => d.id === fresh.id && d.kind === fresh.kind);
-    return was !== undefined && pinsOf(was) === pinsOf(fresh) ? was : fresh;
-  });
+/// The field text of a stored `period_ns` or `buf`: 0 is "unset" (an empty field).
+function storedText(value: number): string {
+  return value === 0 ? "" : String(value);
 }
 
 /// The pin map to send along with the instances: a pin an instance owns (or

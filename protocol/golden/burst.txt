@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # Bulk transfers through the on-board buffer: `bus burst` (VBUS-007, SPEC-P3-BURST-001..006,
 # docs/30-usb-protocol.md section 13.6a). Written together with the firmware (vbus-fw-burst) and

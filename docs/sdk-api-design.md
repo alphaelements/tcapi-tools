@@ -675,7 +675,12 @@ kept (the kind-specific ranges are `key=value` pairs in `FnCaps::limits`).
 following `next=` the same way. Each `FnInstance` has the instance `id`, its
 `kind` (an unknown kind is kept as `FnKind::Unknown`), its `signals` (a
 `FnSignalPin { signal, pin }` for each signal, in the order of the map) and
-`running`. The rows add up to the `fn_count` of `map_get`. `map_fn_page(None)`
+`running`, then the three stored settings `autostart`, `period_ns` and `buf`
+(Rust `Option<bool>` / `Option<u32>` / `Option<u32>`, TypeScript optional
+`autostart` / `periodNs` / `buf`, Python and C# `None` / `null`). A setting the
+row does not carry is unset, which differs from a stored 0 (0 is "unset" on the
+device, not its default); the host never fills an absent one in. The rows add up
+to the `fn_count` of `map_get`. `map_fn_page(None)`
 asks for the first page, which is an empty list for a map without instances;
 `map_fn_page(Some(n))` starts at instance `n` and is `BadParam` when `n` is at
 or past the last instance. The other SDKs have the same two calls: Python

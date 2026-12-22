@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # The simulator's error injection and its two test builds (`pfn-sim`, SPEC-P3-PFNSIM-004 .. -007).
 #

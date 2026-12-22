@@ -1,6 +1,6 @@
 # proto=2
 # generated_by=hand
-# fw_commit=a1df163b03a1
+# fw_commit=1e0b2404ef18
 
 # I2C controller of a function instance of kind `i2c` (VBUS-005,
 # docs/30-usb-protocol.md section 13.4a): `i2c caps`, `i2c cfg`, `i2c read`,

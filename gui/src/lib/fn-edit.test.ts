@@ -8,7 +8,6 @@ import {
   parsePins,
   pinMapForInstances,
   pinsText,
-  reconcileDrafts,
   toWireEdit,
   validateDrafts,
   type FnDraft,
@@ -137,12 +136,10 @@ describe("validation against caps fn and map usage", () => {
     ]);
   });
 
-  it("checks autostart, period and buffer against the kind", () => {
+  it("checks the range of the period and the buffer", () => {
     const issues = validateDrafts(
       [
-        draft({ id: "s0", kind: "spi", pinText: { sck: "GP2" }, autostart: true }),
         draft({ id: "p0", kind: "pwm", pinText: { out: "GP7" }, periodText: "0" }),
-        draft({ id: "p1", kind: "pwm", pinText: { out: "GP8" }, bufText: "4" }),
         draft({ id: "s1", kind: "spi", pinText: { sck: "GP10" }, bufText: "999" }),
       ],
       KINDS,
@@ -150,12 +147,20 @@ describe("validation against caps fn and map usage", () => {
       null,
     );
     expect(issues.map((i) => [i.id, i.field])).toEqual([
-      ["s0", "autostart"],
       ["p0", "periodNs"],
-      ["p1", "bufKb"],
       ["s1", "bufKb"],
     ]);
-    expect(issues[3].message).toBe("The buffer must be a whole number of KB, 1 to 192.");
+    expect(issues[1].message).toBe("The buffer must be a whole number of KB, 1 to 192.");
+  });
+
+  it("lets a setting the device stored for a kind without a field in the editor go back as read", () => {
+    // `map fn` reads back autostart, period and buffer for the kinds that have them (and any value
+    // that is not the default): they are the device's own, so the kind does not refuse them.
+    const stored = [
+      draft({ id: "s0", kind: "spi", pinText: { sck: "GP2" }, autostart: true, bufText: "4" }),
+      draft({ id: "p0", kind: "pwm", pinText: { out: "GP7" }, autostart: false, periodText: "1000", bufText: "4" }),
+    ];
+    expect(validateDrafts(stored, KINDS, USAGE, null)).toEqual([]);
   });
 
   it("checks how many of a kind fit next to the instances the device runs", () => {
@@ -216,21 +221,39 @@ describe("the instances the device runs", () => {
     expect(d).toEqual({ id: "s0", kind: "spi", pinText: { sck: "GP2", cs: "GP5, GP6" } });
   });
 
-  it("keep the settings the device does not report when the instance is the one that was applied", () => {
-    const known = [draft({ id: "sv", kind: "servo", pinText: { out: "GP9" }, autostart: true, periodText: "20000000" })];
-    const rows = [
-      row({ id: "sv", kind: "servo", signalPins: [{ signal: "out", pin: 9 }] }),
-      row({ id: "p0", kind: "pwm", signalPins: [{ signal: "out", pin: 7 }] }),
-    ];
-    const got = reconcileDrafts(rows, known);
-    expect(got[0]).toEqual(known[0]);
-    expect(got[1]).toEqual({ id: "p0", kind: "pwm", pinText: { out: "GP7" } });
+  it("start from the settings the device reads back: autostart, period and buffer as stored", () => {
+    const servo = draftFromInstance(
+      row({ id: "sv", kind: "servo", signalPins: [{ signal: "out", pin: 8 }], autostart: true, periodNs: 15_000_000 }),
+    );
+    expect(servo).toEqual({ id: "sv", kind: "servo", pinText: { out: "GP8" }, autostart: true, periodText: "15000000" });
+    const spi = draftFromInstance(
+      row({ id: "s0", kind: "spi", signalPins: [{ signal: "sck", pin: 2 }], autostart: false, buf: 4 }),
+    );
+    expect(spi).toEqual({ id: "s0", kind: "spi", pinText: { sck: "GP2" }, autostart: false, bufText: "4" });
   });
 
-  it("drop what was remembered when the pins moved on the device", () => {
-    const known = [draft({ id: "sv", kind: "servo", pinText: { out: "GP9" }, autostart: true })];
-    const got = reconcileDrafts([row({ id: "sv", kind: "servo", signalPins: [{ signal: "out", pin: 10 }] })], known);
-    expect(got).toEqual([{ id: "sv", kind: "servo", pinText: { out: "GP10" } }]);
+  it("leave a setting the row does not have at the draft default, and show a stored 0 as an empty field", () => {
+    const plain = draftFromInstance(row({ id: "p0", kind: "pwm", signalPins: [{ signal: "out", pin: 7 }] }));
+    expect(plain).toEqual({ id: "p0", kind: "pwm", pinText: { out: "GP7" } });
+    const zeros = draftFromInstance(
+      row({ id: "u0", kind: "uart", signalPins: [{ signal: "tx", pin: 9 }], periodNs: 0, buf: 0 }),
+    );
+    expect(zeros.periodText).toBe("");
+    expect(zeros.bufText).toBe("");
+    // A stored 0 is "unset": no issue is raised for it, and it goes back to the device as no key.
+    const servo = draftFromInstance(
+      row({ id: "sv", kind: "servo", signalPins: [{ signal: "out", pin: 8 }], autostart: true, periodNs: 0 }),
+    );
+    expect(validateDrafts([servo], KINDS, USAGE, [])).toEqual([]);
+    expect(toWireEdit(servo, KINDS)).toMatchObject({ autostart: true, period_ns: null, buf_kb: null });
+  });
+
+  it("are read from the rows alone, one draft per instance in the order of the map", () => {
+    const rows = [
+      row({ id: "sv", kind: "servo", signalPins: [{ signal: "out", pin: 9 }], autostart: true }),
+      row({ id: "p0", kind: "pwm", signalPins: [{ signal: "out", pin: 7 }] }),
+    ];
+    expect(rows.map(draftFromInstance).map((d) => d.id)).toEqual(["sv", "p0"]);
   });
 });
 

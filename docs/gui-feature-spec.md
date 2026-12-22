@@ -621,12 +621,13 @@ apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
 
 **Visual Design**:
 - The draft starts as the instances the device runs (`map fn`: id, kind,
-  the pins of each signal). `autostart`, `period_ns` and `buf` are not in
-  `map fn`; an instance applied from the editor keeps them in the draft as
-  long as its id, kind and pins are still the device's, any other starts
-  without them (the device's defaults). The editor says so under the Apply
-  button: an instance started with those keys by a map file or the CLI is
-  sent without them when any edit is applied.
+  the pins of each signal, and the stored `autostart`, `period_ns` and
+  `buf` the row carries). The fields start from those values; a key the row
+  does not carry stays at the draft default (autostart off, period and buffer
+  empty), and a stored 0 of the period or the buffer is "unset", an empty
+  field. Applying the draft as read leaves the map as the device holds it:
+  `map commit` reports every instance `unchanged`, so a running instance
+  needs no `force`, and the editor shows no note about defaults.
 - `Add` offers the kinds `caps fn` announces and the editor knows (spi, i2c,
   pwm, servo, clk, clk_count, shift_in, shift_in_per, shift_out, uart) with
   a free id (`spi0`, `spi1`, ...) and no pins. Each card has the id, one
@@ -639,8 +640,8 @@ apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
   token that is not a pin, a pin that is not a digital I/O pin or that the
   kind cannot use, **a pin two instances claim** (the message names the first
   owner, `GP20 is already used by pwm0.out.`), more chip selects than
-  `cs_max`, an instance with no pin, `autostart` / period / buffer on a kind
-  that has none, a buffer above `buf_total`, and a kind with no room left
+  `cs_max`, an instance with no pin, a period or buffer out of range, a buffer
+  above `buf_total`, and a kind with no room left
   (`map usage` `left` plus the instances of the kind the device runs). The
   issues are listed under the cards and `Apply instances` is disabled while
   there are any. Nothing is added, edited or applied until `map fn` and
