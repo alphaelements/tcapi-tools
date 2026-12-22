@@ -14,6 +14,7 @@ import { ticksToNs } from "../lib/pattern";
 import type { TimeKindName } from "../lib/tsexport";
 import { EdgeHistory } from "../lib/ring";
 import { invoke, listen, tauriAvailable } from "../lib/tauri";
+import { BusStore } from "./bus-store";
 import {
   PIN_MAP_DEFAULT,
   channelConfig,
@@ -700,10 +701,11 @@ function createStore() {
       bump("safety");
     });
 
-    // Events of function instances and lines the SDK does not know have no
-    // screen yet; the traffic log shows them.
+    // Lines the SDK does not know have no screen; the traffic log shows them.
     void listen<{ raw: string }>("tcapi://unknown-event", () => {});
-    void listen<unknown>("tcapi://function-event", () => {});
+    // Events of function instances: the Buses tab shows what a UART received and when a send
+    // is out; the others (shift, clock, servo, sequence, burst) only appear in the traffic log.
+    void listen<unknown>("tcapi://function-event", (payload) => BusStore.onFunctionEvent(payload));
   }
 
   /// Apply a `! FAILSAFE` push: show the latch at once, then read the real
@@ -775,6 +777,7 @@ function createStore() {
     S.streamLoss = { events: 0, notices: [] };
     S.sync = { status: null, error: null };
     S.functions = freshFunctions();
+    BusStore.reset();
     S.streamKind = null;
     S.pattern.playState = "idle";
     S.outputs = 0;

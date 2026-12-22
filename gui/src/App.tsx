@@ -11,6 +11,7 @@ import { DevicePanel } from "./components/panels-device";
 import { GpioMonitor } from "./components/panels-gpio";
 import { OutputControl, PinMapEditor } from "./components/panels-output-map";
 import { PatternEditor, TimestampViewer } from "./components/panels-pattern-ts";
+import { BusPanel } from "./components/panels-bus";
 import { FunctionsPanel } from "./components/panels-functions";
 import { SafetyBanners, SafetyPanel } from "./components/panels-safety";
 import { SyncPanel } from "./components/panels-sync";
@@ -136,6 +137,7 @@ function RightDock() {
   // belong to every connected device of the map v3 wire.
   if (S.connStatus === "connected" && S.capabilities?.sync) tabs.push(["sync", "Sync", SyncPanel]);
   if (S.connStatus === "connected") tabs.push(["functions", "Functions", FunctionsPanel]);
+  if (S.connStatus === "connected") tabs.push(["buses", "Buses", BusPanel]);
   // Firmware without the safety feature bits has no safety tab at all.
   if (S.connStatus === "connected" && TcapiStore.safetyFeatures().any) {
     tabs.push(["safety", "Safety", SafetyPanel]);

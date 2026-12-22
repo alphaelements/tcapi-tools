@@ -750,6 +750,32 @@ describe("editing function instances", () => {
   });
 });
 
+describe("events of the function instances", () => {
+  it("reach the Buses tab's log: the bytes a uart received and the end of its send", async () => {
+    const { BusStore } = await import("./bus-store");
+    BusStore.reset();
+    await connect();
+    const handler = listeners.get("tcapi://function-event");
+    expect(handler).toBeDefined();
+    handler?.({ UartRx: { function: "u0", data: [0x48, 0x69], lost: 0, framing: 0, framing_error: false } });
+    handler?.({ UartTxDone: { function: "u0" } });
+    handler?.({ ClkDone: { function: "c0" } });
+    expect(BusStore.get().log.map((e) => `${e.dir} ${e.instance} ${e.text}`)).toEqual([
+      "rx u0 48 69  Hi",
+      "info u0 uart send: the last stop bit is out",
+    ]);
+  });
+
+  it("are forgotten with the connection", async () => {
+    const { BusStore } = await import("./bus-store");
+    await connect();
+    BusStore.onFunctionEvent({ UartTxDone: { function: "u0" } });
+    expect(BusStore.get().log).toHaveLength(1);
+    await TcapiStore.disconnect();
+    expect(BusStore.get().log).toHaveLength(0);
+  });
+});
+
 describe("a device of the old wire (HOST-013)", () => {
   const OLD_WIRE =
     "old wire firmware: `caps` has no tick_hz= (the old wire reports ts_res_ns / tick_ns): " +
