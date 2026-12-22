@@ -836,11 +836,6 @@ public static class InstanceProtocol
                 continue;
             }
 
-            if (signals.Any(s => s.Signal == key))
-            {
-                throw Err("duplicate signal");
-            }
-
             signals.Add(new FnSignalPin(key, ParseGpPin(value) ?? throw Err("signal value is not a pin GP<n>")));
         }
 
