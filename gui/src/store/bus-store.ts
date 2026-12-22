@@ -22,6 +22,9 @@ import {
   uartSendFrom,
   xferText,
   type BusKind,
+  type I2cLimits,
+  type SpiLimits,
+  type UartLimits,
   type I2cCfgForm,
   type I2cXferForm,
   type SpiCfgForm,
@@ -32,8 +35,9 @@ import {
 } from "../lib/bus";
 import { invoke } from "../lib/tauri";
 
-/// Most entries the panel's log keeps.
-const MAX_LOG = 200;
+/// Most entries the panel's log keeps: the last 1000 lines of what the UARTs received, and
+/// whatever else was logged between them.
+const MAX_LOG = 1000;
 
 export type BusDir = "tx" | "rx" | "info" | "error";
 
@@ -45,29 +49,9 @@ export interface BusLogEntry {
 }
 
 /// The limits the panels show (the fields of the backend's `SpiCaps`, `I2cCaps`, `UartCaps`).
-export interface SpiCapsUi {
-  freq_hz_min: number;
-  freq_hz_max: number;
-  mode_max: number;
-  bits_min: number;
-  bits_max: number;
-  cs_max: number;
-  xfer_max: number;
-}
-export interface I2cCapsUi {
-  freq_hz_min: number;
-  freq_hz_max: number;
-  addr_min: number;
-  addr_max: number;
-  write_max: number;
-  read_max: number;
-}
-export interface UartCapsUi {
-  baud_min: number;
-  baud_max: number;
-  baud_default: number;
-  send_max: number;
-}
+export type SpiCapsUi = SpiLimits & { sample_max: number };
+export type I2cCapsUi = I2cLimits & { stretch_ms_default: number; unstick_clocks: number; pullup: boolean };
+export type UartCapsUi = UartLimits & { rx_event_max: number };
 
 export interface BusState {
   log: BusLogEntry[];
@@ -78,10 +62,20 @@ export interface BusState {
   uartRx: Record<string, boolean>;
   /// The addresses the last scan of each I2C instance found.
   scan: Record<string, number[]>;
+  /// What each UART lost and the framing errors it saw since its receive was turned on.
+  uartLoss: Record<string, UartLoss>;
+  /// The instance whose controls were asked for in the instance table; `seq` changes on every
+  /// request, so asking for the same one again is a request too.
+  focus: { id: string; seq: number } | null;
+}
+
+export interface UartLoss {
+  lost: number;
+  framing: number;
 }
 
 function fresh(): BusState {
-  return { log: [], spi: null, i2c: null, uart: null, uartRx: {}, scan: {} };
+  return { log: [], spi: null, i2c: null, uart: null, uartRx: {}, scan: {}, uartLoss: {}, focus: null };
 }
 
 function errorMessage(e: unknown): string {
@@ -153,6 +147,11 @@ function createBusStore() {
       S = fresh();
       bump();
     },
+    /// Ask the Buses tab to show the controls of an instance.
+    open(id: string) {
+      S.focus = { id, seq: (S.focus?.seq ?? 0) + 1 };
+      bump();
+    },
     clearLog() {
       S.log = [];
       bump();
@@ -197,7 +196,7 @@ function createBusStore() {
       await run(id, () => invoke<object>("i2c_cfg", { id, cfg: got.cfg }), fieldsText, "i2c cfg");
     },
     async i2cXfer(id: string, form: I2cXferForm) {
-      const got = i2cXferFrom(form);
+      const got = i2cXferFrom(form, S.i2c === null ? undefined : { min: S.i2c.addr_min, max: S.i2c.addr_max });
       if ("error" in got) return void push(id, "error", `i2c ${form.op}: ${got.error}`);
       if (got.tx.length > 0) push(id, "tx", `${got.addr.toString(16).padStart(2, "0")}: ${bytesHex(got.tx)}`);
       const done = await run(id, () => invoke<WireXferResult>("i2c_xfer", { id, ...got }), xferText, `i2c ${form.op}`);
@@ -237,6 +236,7 @@ function createBusStore() {
       const done = await run(id, () => invoke("uart_rx", { id, on }), () => (on ? "on" : "off"), "uart rx");
       if (done !== null) {
         S.uartRx[id] = on;
+        if (on) delete S.uartLoss[id];
         bump();
       }
     },
@@ -249,9 +249,14 @@ function createBusStore() {
       const event = payload as { type?: unknown } & Partial<WireUartRx>;
       if (event.type === "uart_rx" && typeof event.function === "string" && Array.isArray(event.data)) {
         const rx = event as WireUartRx;
+        if (rx.lost > 0 || rx.framing > 0) {
+          const total = S.uartLoss[rx.function] ?? { lost: 0, framing: 0 };
+          S.uartLoss[rx.function] = { lost: total.lost + rx.lost, framing: total.framing + rx.framing };
+        }
         if (rx.data.length > 0) push(rx.function, "rx", `${bytesHex(rx.data)}  ${bytesAscii(rx.data)}`);
         if (rx.lost > 0) push(rx.function, "error", `uart rx: ${rx.lost} bytes lost`);
         if (rx.framing_error) push(rx.function, "error", `uart rx: ${rx.framing} frames with a framing error`);
+        bump();
       } else if (event.type === "uart_tx_done" && typeof event.function === "string") {
         push(event.function, "info", "uart send: the last stop bit is out");
       }

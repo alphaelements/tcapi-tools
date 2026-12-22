@@ -191,9 +191,20 @@ export interface I2cXferWire {
   unstick: boolean;
 }
 
-export function i2cXferFrom(form: I2cXferForm): Parsed<I2cXferWire> {
+/// The 7-bit addresses a target may have (the reserved ones at both ends are not), when
+/// `i2c caps` has not been read.
+export const I2C_ADDR_RANGE = { min: 0x08, max: 0x77 } as const;
+
+const hex2 = (n: number): string => `0x${n.toString(16).padStart(2, "0")}`;
+
+/// `range` is `addr_min` and `addr_max` of `i2c caps`: an address outside it is told here and
+/// never sent.
+export function i2cXferFrom(form: I2cXferForm, range: { min: number; max: number } = I2C_ADDR_RANGE): Parsed<I2cXferWire> {
   const addr = wholeNumber(form.addr);
   if (addr === null) return { error: "address must be a whole number" };
+  if (addr < range.min || addr > range.max) {
+    return { error: `address ${hex2(addr)} is outside ${hex2(range.min)} to ${hex2(range.max)}` };
+  }
   const writes = form.op !== "read";
   const reads = form.op !== "write";
   let tx: number[] = [];
@@ -264,3 +275,51 @@ export function xferText(result: WireXferResult): string {
   const line = parts.join(" ");
   return result.unstuck ? `${line} (the bus was freed first)` : line;
 }
+
+// --------------------------------------------------------------- limits
+
+/// The limits of the SPI controller (`spi caps`) the panel states.
+export interface SpiLimits {
+  freq_hz_min: number;
+  freq_hz_max: number;
+  mode_max: number;
+  bits_min: number;
+  bits_max: number;
+  cs_max: number;
+  cs_delay_max_ns: number;
+  xfer_max: number;
+}
+
+/// The limits of the I2C controller (`i2c caps`) the panel states.
+export interface I2cLimits {
+  freq_hz_min: number;
+  freq_hz_max: number;
+  addr_min: number;
+  addr_max: number;
+  write_max: number;
+  read_max: number;
+  stretch_ms_min: number;
+  stretch_ms_max: number;
+}
+
+/// The limits of the UART (`uart caps`) the panel states.
+export interface UartLimits {
+  baud_min: number;
+  baud_max: number;
+  baud_default: number;
+  format: string;
+  send_max: number;
+  rx_ring: number;
+}
+
+export const spiLimitsText = (c: SpiLimits): string =>
+  `clock ${c.freq_hz_min} to ${c.freq_hz_max} Hz, mode 0 to ${c.mode_max}, word ${c.bits_min} to ${c.bits_max} bits, ` +
+  `up to ${c.cs_max} chip selects, CS time up to ${c.cs_delay_max_ns} ns, frame up to ${c.xfer_max} bytes`;
+
+export const i2cLimitsText = (c: I2cLimits): string =>
+  `clock ${c.freq_hz_min} to ${c.freq_hz_max} Hz, address ${hex2(c.addr_min)} to ${hex2(c.addr_max)}, ` +
+  `write up to ${c.write_max} bytes, read up to ${c.read_max} bytes, stretch limit ${c.stretch_ms_min} to ${c.stretch_ms_max} ms`;
+
+export const uartLimitsText = (c: UartLimits): string =>
+  `baud ${c.baud_min} to ${c.baud_max} (default ${c.baud_default}), format ${c.format}, ` +
+  `send up to ${c.send_max} bytes, receive ring ${c.rx_ring} bytes`;

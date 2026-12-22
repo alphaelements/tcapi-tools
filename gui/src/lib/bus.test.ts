@@ -4,11 +4,14 @@ import {
   bytesAscii,
   bytesHex,
   i2cCfgFrom,
+  i2cLimitsText,
   i2cXferFrom,
   parseBytes,
   spiCfgFrom,
+  spiLimitsText,
   spiXferFrom,
   uartCfgFrom,
+  uartLimitsText,
   uartSendFrom,
   xferText,
 } from "./bus";
@@ -100,6 +103,20 @@ describe("i2c", () => {
     });
   });
 
+  it("refuses an address outside the 7-bit range of i2c caps before sending", () => {
+    const at = (addr: string, range?: { min: number; max: number }) =>
+      i2cXferFrom({ op: "read", addr, tx: "", rx: "1", unstick: false }, range);
+    expect(at("0x07")).toEqual({ error: "address 0x07 is outside 0x08 to 0x77" });
+    expect(at("0x08")).toMatchObject({ addr: 0x08 });
+    expect(at("0x77")).toMatchObject({ addr: 0x77 });
+    expect(at("0x78")).toEqual({ error: "address 0x78 is outside 0x08 to 0x77" });
+    expect(at("256")).toEqual({ error: "address 0x100 is outside 0x08 to 0x77" });
+    // The device's own limits from `i2c caps` win over the default.
+    expect(at("0x03", { min: 0x03, max: 0x7f })).toMatchObject({ addr: 3 });
+    expect(at("0x7f", { min: 0x03, max: 0x7f })).toMatchObject({ addr: 0x7f });
+    expect(at("0x80", { min: 0x03, max: 0x7f })).toEqual({ error: "address 0x80 is outside 0x03 to 0x7f" });
+  });
+
   it("asks for what each operation needs", () => {
     expect(i2cXferFrom({ op: "read", addr: "", tx: "", rx: "1", unstick: false })).toEqual({ error: "address must be a whole number" });
     expect(i2cXferFrom({ op: "read", addr: "0x50", tx: "", rx: "", unstick: false })).toEqual({ error: "give the number of bytes to read (rx)" });
@@ -129,5 +146,25 @@ describe("a transfer's answer as one line", () => {
     expect(xferText({ wrote: 1, len: 3, data: [0xaa, 0xbb, 0xcc], unstuck: false })).toBe("wrote=1 len=3 data=aa bb cc");
     expect(xferText({ wrote: null, len: 0, data: [], unstuck: false })).toBe("len=0");
     expect(xferText({ wrote: 1, len: 0, data: [], unstuck: true })).toBe("wrote=1 len=0 (the bus was freed first)");
+  });
+});
+
+describe("the limits of a controller as one line", () => {
+  it("states what spi caps answered", () => {
+    expect(spiLimitsText({ freq_hz_min: 1000, freq_hz_max: 18750000, mode_max: 3, bits_min: 1, bits_max: 32, cs_max: 4, cs_delay_max_ns: 1000000, xfer_max: 256 })).toBe(
+      "clock 1000 to 18750000 Hz, mode 0 to 3, word 1 to 32 bits, up to 4 chip selects, CS time up to 1000000 ns, frame up to 256 bytes",
+    );
+  });
+
+  it("states what i2c caps answered", () => {
+    expect(i2cLimitsText({ freq_hz_min: 10000, freq_hz_max: 1000000, addr_min: 8, addr_max: 119, write_max: 128, read_max: 128, stretch_ms_min: 1, stretch_ms_max: 100 })).toBe(
+      "clock 10000 to 1000000 Hz, address 0x08 to 0x77, write up to 128 bytes, read up to 128 bytes, stretch limit 1 to 100 ms",
+    );
+  });
+
+  it("states what uart caps answered", () => {
+    expect(uartLimitsText({ baud_min: 300, baud_max: 1000000, baud_default: 115200, format: "8n1", send_max: 256, rx_ring: 256 })).toBe(
+      "baud 300 to 1000000 (default 115200), format 8n1, send up to 256 bytes, receive ring 256 bytes",
+    );
   });
 });

@@ -54,6 +54,22 @@ describe("i2c", () => {
     expect(texts()[texts().length - 1]).toBe("error i0 i2c write: device error: NAK (no acknowledge at addr)");
   });
 
+  it("does not send an address outside the 7-bit range, with the default range or the one of i2c caps", async () => {
+    await BusStore.i2cXfer("i0", { op: "read", addr: "0x78", tx: "", rx: "1", unstick: false });
+    await BusStore.i2cXfer("i0", { op: "read", addr: "0x100", tx: "", rx: "1", unstick: false });
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(texts()).toEqual([
+      "error i0 i2c read: address 0x78 is outside 0x08 to 0x77",
+      "error i0 i2c read: address 0x100 is outside 0x08 to 0x77",
+    ]);
+    invokeMock.mockResolvedValue({ freq_hz_min: 1, freq_hz_max: 2, addr_min: 4, addr_max: 0x7a, write_max: 1, read_max: 1 });
+    await BusStore.loadCaps();
+    invokeMock.mockClear();
+    invokeMock.mockResolvedValue({ wrote: null, len: 1, data: [1], unstuck: false });
+    await BusStore.i2cXfer("i0", { op: "read", addr: "0x79", tx: "", rx: "1", unstick: false });
+    expect(invokeMock).toHaveBeenCalledWith("i2c_xfer", expect.objectContaining({ addr: 0x79 }));
+  });
+
   it("keeps the addresses a scan found", async () => {
     invokeMock.mockResolvedValue({ addrs: [0x08, 0x68] });
     await BusStore.i2cScan("i0", false);
@@ -104,11 +120,45 @@ describe("uart", () => {
     expect(texts()).toEqual(["info u0 uart send: the last stop bit is out"]);
   });
 
-  it("keeps the newest 200 entries", () => {
-    for (let i = 0; i < 205; i++) BusStore.onFunctionEvent({ type: "uart_tx_done", function: `u${i}` });
+  it("keeps the newest 1000 received lines, however many other entries come in", () => {
+    for (let i = 0; i < 1005; i++) {
+      BusStore.onFunctionEvent({ type: "uart_rx", function: `u${i}`, data: [i & 0xff], lost: 0, framing: 0, framing_error: false });
+    }
     const log = BusStore.get().log;
-    expect(log).toHaveLength(200);
+    expect(log).toHaveLength(1000);
     expect(log[0].instance).toBe("u5");
+  });
+
+  it("totals what each UART lost and the framing errors it saw, apart from the others", () => {
+    const rx = (fn: string, lost: number, framing: number) =>
+      BusStore.onFunctionEvent({ type: "uart_rx", function: fn, data: [1], lost, framing, framing_error: framing > 0 });
+    rx("u0", 3, 0);
+    rx("u0", 4, 2);
+    rx("u1", 0, 1);
+    expect(BusStore.get().uartLoss).toEqual({ u0: { lost: 7, framing: 2 }, u1: { lost: 0, framing: 1 } });
+    BusStore.reset();
+    expect(BusStore.get().uartLoss).toEqual({});
+  });
+
+  it("starts a receive count over when the receive is turned on again", async () => {
+    BusStore.onFunctionEvent({ type: "uart_rx", function: "u0", data: [1], lost: 5, framing: 1, framing_error: true });
+    invokeMock.mockResolvedValue(null);
+    await BusStore.uartReceive("u0", true);
+    expect(BusStore.get().uartLoss.u0).toBeUndefined();
+  });
+});
+
+describe("the instance chosen in the instance table", () => {
+  it("is asked for again each time, so choosing the same row twice shows its card twice", () => {
+    expect(BusStore.get().focus).toBeNull();
+    BusStore.open("u0");
+    const first = BusStore.get().focus;
+    expect(first?.id).toBe("u0");
+    BusStore.open("u0");
+    expect(BusStore.get().focus?.id).toBe("u0");
+    expect(BusStore.get().focus?.seq).not.toBe(first?.seq);
+    BusStore.reset();
+    expect(BusStore.get().focus).toBeNull();
   });
 });
 
