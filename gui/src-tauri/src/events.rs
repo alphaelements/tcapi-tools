@@ -287,6 +287,39 @@ mod tests {
         assert_eq!(payload["state"], "aborted");
     }
 
+    /// The Buses tab reads exactly this JSON (`bus-store.ts` `onFunctionEvent`): the
+    /// fields at the top level, tagged by `type`.
+    #[test]
+    fn uart_events_route_in_the_form_the_buses_tab_reads() {
+        let (name, payload) = route(&PushEvent::UartRx(tcapi_sdk::UartRx {
+            function: "u0".to_string(),
+            data: vec![1, 2],
+            lost: 3,
+            framing: 4,
+            framing_error: true,
+        }));
+        assert_eq!(name, "tcapi://function-event");
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "type": "uart_rx",
+                "function": "u0",
+                "data": [1, 2],
+                "lost": 3,
+                "framing": 4,
+                "framing_error": true,
+            })
+        );
+        let (name, payload) = route(&PushEvent::UartTxDone {
+            function: "u0".to_string(),
+        });
+        assert_eq!(name, "tcapi://function-event");
+        assert_eq!(
+            payload,
+            serde_json::json!({ "type": "uart_tx_done", "function": "u0" })
+        );
+    }
+
     // --- heartbeat monitor ---
 
     use std::cell::RefCell;

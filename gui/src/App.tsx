@@ -11,11 +11,13 @@ import { DevicePanel } from "./components/panels-device";
 import { GpioMonitor } from "./components/panels-gpio";
 import { OutputControl, PinMapEditor } from "./components/panels-output-map";
 import { PatternEditor, TimestampViewer } from "./components/panels-pattern-ts";
+import { BusPanel } from "./components/panels-bus";
 import { FunctionsPanel } from "./components/panels-functions";
 import { SafetyBanners, SafetyPanel } from "./components/panels-safety";
 import { SyncPanel } from "./components/panels-sync";
 import { SettingsPanel, useTweaks } from "./components/settings";
 import { WaveformViewer } from "./components/waveform";
+import { useBusStore } from "./store/bus-store";
 import { fmt, NUM_PINS, TcapiStore, useStore } from "./store/store";
 
 const DENSITY: Record<string, { pad: string; gap: string; row: string; fs: string }> = {
@@ -126,6 +128,11 @@ function RightDock() {
   useStore(["conn", "pattern", "safety"]);
   const [tab, setTab] = useState("output");
   const S = TcapiStore.get();
+  // A click on a bus row of the Functions tab's instance table asks for its card.
+  const busFocus = useBusStore().focus;
+  useEffect(() => {
+    if (busFocus !== null) setTab("buses");
+  }, [busFocus?.seq]);
   const tabs: [string, string, () => React.JSX.Element][] = [
     ["output", "Output", OutputControl],
     ["map", "Pin Map", PinMapEditor],
@@ -136,6 +143,7 @@ function RightDock() {
   // belong to every connected device of the map v3 wire.
   if (S.connStatus === "connected" && S.capabilities?.sync) tabs.push(["sync", "Sync", SyncPanel]);
   if (S.connStatus === "connected") tabs.push(["functions", "Functions", FunctionsPanel]);
+  if (S.connStatus === "connected") tabs.push(["buses", "Buses", BusPanel]);
   // Firmware without the safety feature bits has no safety tab at all.
   if (S.connStatus === "connected" && TcapiStore.safetyFeatures().any) {
     tabs.push(["safety", "Safety", SafetyPanel]);

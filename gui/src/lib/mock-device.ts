@@ -32,6 +32,8 @@ import {
   type UsbState,
 } from "./mock-device-core";
 import { FEATURES_ALL } from "./features";
+import type { WireFnEdit } from "./fn-edit";
+import { editDraftItems } from "./mock-draft";
 import { PIN_MAP_DEFAULT, mapStageLines, stageLines, type WirePinMap } from "./pinmap";
 import { decodeTsLine } from "./ts-block";
 import { VALID_DIO_MASK } from "./pins";
@@ -149,6 +151,7 @@ const ERROR_TEXT: Record<string, string> = {
   NOT_RUNNING: "pattern not running",
   FAILSAFE: "failsafe latch is set",
   OWNED_BY_FN: "the pin is owned by a function instance",
+  OUT_OF_RANGE: "value outside the supported range",
 };
 
 /// The message the backend gives a device error (the SDK's `SdkError`
@@ -163,6 +166,8 @@ function deviceErrorText(lines: string[]): string {
   if (code === "EXCLUSIVE") {
     const kv = fields("EXCLUSIVE " + data.join(" "));
     head = `device error: EXCLUSIVE (exclusive group ${kv.group} would be violated, mask ${kv.mask})`;
+  } else if (code === "NAK") {
+    head = `device error: NAK (no acknowledge at ${fields("NAK " + data.join(" ")).at})`;
   } else if (code === "OWNED_BY_FN") {
     head = `device error: OWNED_BY_FN (the pin is owned by ${fields("OWNED " + data.join(" ")).owner})`;
   } else {
@@ -202,6 +207,12 @@ export interface MockHandle {
   /// What the parallel inputs of the shift register instance `id` hold, as `0x<hex>`: the mock
   /// has no part on its wires.
   driveShiftInput: (id: string, value: string) => void;
+  /// Hang an I2C register device on the bus (none by default: every address NAKs), with `regs`
+  /// stored from register 0. The mock has no part on its wires.
+  i2cTarget: (addr: number, regs?: number[]) => void;
+  /// A peer sends `data` (and `bad` frames with a low stop bit) to the RX pin of the UART instance
+  /// `id`; kept only while the instance's receive is on.
+  uartPeer: (id: string, data: number[], bad?: number) => void;
   /// Stop virtual time following the wall clock (`true`) so a test moves it
   /// itself with `advanceMs`; `false` lets it follow the wall clock again from
   /// where it stands. The servo and the stream timers run on virtual time, so
@@ -322,6 +333,23 @@ function patternAddLines(steps: WireStep[]): string[] {
   return lines;
 }
 
+/// ` <key>=<hex>` of the bytes of a request (the backend sends them as numbers), nothing for none.
+function hexArg(key: string, bytes: unknown): string {
+  const list = (bytes as number[] | undefined) ?? [];
+  return list.length === 0 ? "" : ` ${key}=${list.map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/// The SDK's `XferResult` of the answer of a transfer.
+function xferResult(f: Record<string, string>) {
+  const data = f.data === undefined ? [] : (f.data.match(/../g) ?? []).map((b) => parseInt(b, 16));
+  return {
+    wrote: f.wrote === undefined ? null : Number(f.wrote),
+    len: num(f, "len"),
+    data,
+    unstuck: f.unstuck === "1",
+  };
+}
+
 export function installMockDevice(): void {
   let connected = false;
   /// Port of the currently (or most recently) connected unit, to tell a
@@ -360,6 +388,19 @@ export function installMockDevice(): void {
     },
     mapFileError: null,
     mapFileDraft: null,
+    i2cTarget: (addr: number, regs: number[] = []) => {
+      requireConnected();
+      core.addI2cTarget(addr, regs);
+    },
+    uartPeer: (id: string, data: number[], bad = 0) => {
+      requireConnected();
+      tick();
+      core.uartReceive(id, data, bad);
+      // The push follows the next poll of the device.
+      core.advance(1_000);
+      flushEvents();
+      syncHandle();
+    },
     driveShiftInput: (id: string, value: string) => {
       requireConnected();
       tick();
@@ -458,6 +499,8 @@ export function installMockDevice(): void {
   function deliverPush(line: string) {
     log("event", line);
     if (!forwarding) return;
+    const uartRx = /^! UART_RX fn=(\w+) len=(\d+)(?: data=([0-9a-f]+))? lost=(\d+) framing=(\d+)( err=FRAMING)?$/.exec(line);
+    const uartDone = /^! UART_TX_DONE fn=(\w+)$/.exec(line);
     const done = /^! PATTERN_DONE loops=(\d+)$/.exec(line);
     const failsafe = /^! FAILSAFE cause=(wdog|usb)$/.exec(line);
     if (line.startsWith("! TS ")) {
@@ -475,6 +518,19 @@ export function installMockDevice(): void {
         const reason = e instanceof Error ? e.message : String(e);
         void emit("tcapi://stream-loss", { kind: "corrupt", stream: null, reason });
       }
+    } else if (uartRx) {
+      // The SDK's own tagged JSON of the event (`PushEvent::UartRx`, `type` = "uart_rx").
+      const bytes = (uartRx[3] ?? "").match(/../g) ?? [];
+      void emit("tcapi://function-event", {
+        type: "uart_rx",
+        function: uartRx[1],
+        data: bytes.map((b) => parseInt(b, 16)),
+        lost: Number(uartRx[4]),
+        framing: Number(uartRx[5]),
+        framing_error: uartRx[6] !== undefined,
+      });
+    } else if (uartDone) {
+      void emit("tcapi://function-event", { type: "uart_tx_done", function: uartDone[1] });
     } else if (done) {
       void emit("tcapi://pattern-done", { loops: Number(done[1]) });
     } else if (failsafe) {
@@ -733,6 +789,12 @@ export function installMockDevice(): void {
         return parseMapView(run("map get")[0]);
       case "map_replace":
         return applyPinMap(args.map as WirePinMap, Boolean(args.force));
+      case "map_apply_instances":
+        // The editor's pins and instances as the SDK's document draft: stage / check / commit.
+        return applyDraft(
+          stageLines(editDraftItems(args.map as WirePinMap, args.functions as WireFnEdit[])),
+          Boolean(args.force),
+        );
       case "map_save":
         run("map save");
         return null;
@@ -842,6 +904,76 @@ export function installMockDevice(): void {
         const f = runFields(`shift get ${args.id}`);
         return { running, bits: num(f, "bits"), value: f.value, shadow: f.source === "shadow" };
       }
+
+      // --- buses of the function instances ---
+      case "spi_caps": {
+        const f = runFields("spi caps");
+        return {
+          freq_hz_min: num(f, "freq_hz_min"), freq_hz_max: num(f, "freq_hz_max"), mode_max: num(f, "mode_max"),
+          bits_min: num(f, "bits_min"), bits_max: num(f, "bits_max"), cs_max: num(f, "cs_max"),
+          cs_delay_max_ns: num(f, "cs_delay_max_ns"), xfer_max: num(f, "xfer_max"), sample_max: num(f, "sample_max"),
+        };
+      }
+      case "spi_cfg": {
+        const c = args.cfg as Record<string, unknown>;
+        const f = runFields(
+          `spi cfg ${args.id}` +
+            keyArgs({ mode: c.mode, hz: c.hz, bits: c.bits, order: c.order, cs_pol: c.cs_pol, cs_setup_ns: c.cs_setup_ns, cs_hold_ns: c.cs_hold_ns, sample: c.sample }),
+        );
+        return { hz: num(f, "hz"), half_period_ns: num(f, "half_period_ns"), cs_setup_ns: num(f, "cs_setup_ns"), cs_hold_ns: num(f, "cs_hold_ns") };
+      }
+      case "spi_xfer":
+        return xferResult(
+          runFields(`spi xfer ${args.id}${keyArgs({ cs: args.cs })}${hexArg("tx", args.tx)}${keyArgs({ rx: args.rx })}`),
+        );
+      case "i2c_caps": {
+        const f = runFields("i2c caps");
+        return {
+          freq_hz_min: num(f, "freq_hz_min"), freq_hz_max: num(f, "freq_hz_max"), addr_min: num(f, "addr_min"),
+          addr_max: num(f, "addr_max"), write_max: num(f, "write_max"), read_max: num(f, "read_max"),
+          stretch_ms_min: num(f, "stretch_ms_min"), stretch_ms_max: num(f, "stretch_ms_max"),
+          stretch_ms_default: num(f, "stretch_ms_default"), unstick_clocks: num(f, "unstick_clocks"),
+          pullup: f.pullup === "1",
+        };
+      }
+      case "i2c_cfg": {
+        const c = args.cfg as Record<string, unknown>;
+        const pullup = c.pullup === null || c.pullup === undefined ? undefined : c.pullup ? "on" : "off";
+        const f = runFields(`i2c cfg ${args.id}` + keyArgs({ hz: c.hz, pullup, stretch_ms: c.stretch_ms }));
+        return {
+          hz: num(f, "hz"), scl_low_ns: num(f, "scl_low_ns"), scl_high_ns: num(f, "scl_high_ns"),
+          setup_ns: num(f, "setup_ns"), hold_ns: num(f, "hold_ns"), pullup: f.pullup === "on", stretch_ms: num(f, "stretch_ms"),
+        };
+      }
+      case "i2c_xfer": {
+        const addr = `0x${Number(args.addr).toString(16).padStart(2, "0")}`;
+        const unstick = args.unstick ? " unstick=1" : "";
+        const tx = args.op === "read" ? "" : hexArg("tx", args.tx);
+        const rx = args.op === "write" ? "" : keyArgs({ rx: args.rx });
+        return xferResult(runFields(`i2c ${args.op} ${args.id} addr=${addr}${tx}${rx}${unstick}`));
+      }
+      case "i2c_scan": {
+        const lines = run(`i2c scan ${args.id}${args.unstick ? " unstick=1" : ""}`);
+        const list = fields(lines[0]).addrs;
+        return { addrs: list === undefined ? [] : list.split(",").map((a) => parseInt(a, 16)) };
+      }
+      case "uart_caps": {
+        const f = runFields("uart caps");
+        return {
+          baud_min: num(f, "baud_min"), baud_max: num(f, "baud_max"), baud_default: num(f, "baud_default"),
+          format: f.format, send_max: num(f, "send_max"), rx_event_max: num(f, "rx_event_max"), rx_ring: num(f, "rx_ring"),
+        };
+      }
+      case "uart_cfg": {
+        const c = args.cfg as Record<string, unknown>;
+        const f = runFields(`uart cfg ${args.id}` + keyArgs({ baud: c.baud, format: c.format }));
+        return { baud: num(f, "baud"), error_ppm: Number(f.error_ppm), format: f.format, tx: f.tx === "1", rx: f.rx === "1" };
+      }
+      case "uart_send":
+        return num(runFields(`uart send ${args.id}${hexArg("tx", args.tx)}`), "queued");
+      case "uart_rx":
+        run(`uart rx ${args.id} ${args.on ? "on" : "off"}`);
+        return null;
 
       // --- pattern ---
       case "pattern_load":

@@ -132,7 +132,7 @@ test("a version 2 map file is refused as it is, and nothing is applied", async (
   expect((await mockSent(page)).some((c) => c.startsWith("map stage"))).toBe(false);
 });
 
-/** A map with a shift output, a one-shot input and a uart (no controls in this version). */
+/** A map with a shift output, a one-shot input and a uart (its controls are in the Buses tab). */
 const SHIFT_DRAFT = [
   "version=3",
   "[fn.leds0]",
@@ -204,15 +204,20 @@ test("a row selects the instance in the controls of its kind", async ({ page }) 
   await expect(page.getByTestId("fn-row-running-pwm0")).toHaveText("yes");
 });
 
-test("a row of a kind without controls is listed and does not select", async ({ page }) => {
+test("a row of a bus opens its card in the Buses tab, again after each click", async ({ page }) => {
   await connect(page);
   await applyShiftFile(page);
   const uart = page.getByTestId("fn-row-uart0");
   await expect(uart).toContainText("tx=GP18 rx=GP19");
-  await expect(uart).toHaveAttribute("title", "uart has no controls in this version");
+  await expect(uart).toHaveAttribute("title", "Open the controls of uart0 in the Buses tab");
   await page.getByTestId("fn-row-leds0").click();
   await uart.click();
-  await expect(page.getByTestId("fn-id")).toHaveValue("leds0");
+  await expect(page.getByTestId("bus-uart0")).toBeVisible();
+  await expect(page.getByTestId("bus-uart0")).toHaveAttribute("data-focused", "true");
+  // Back in the Functions tab, clicking the row brings the Buses tab back.
+  await dockTab(page, "Functions");
+  await uart.click();
+  await expect(page.getByTestId("bus-uart0")).toBeVisible();
 });
 
 test("set, start, state and stop of a shift output chosen from the table", async ({ page }) => {

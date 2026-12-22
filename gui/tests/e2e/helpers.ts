@@ -178,3 +178,23 @@ export async function dockTab(page: Page, name: string): Promise<void> {
 export function logLine(page: Page, text: string | RegExp) {
   return page.locator("div").filter({ hasText: text }).last();
 }
+
+/** Hang an I2C register device on the bus of the mock device (none by default: every address NAKs). */
+export async function i2cTarget(page: Page, addr: number, regs: number[] = []): Promise<void> {
+  await page.evaluate(
+    ([a, r]) =>
+      (window as unknown as { __TCAPI_MOCK__: { i2cTarget: (a: number, r: number[]) => void } })
+        .__TCAPI_MOCK__.i2cTarget(a as number, r as number[]),
+    [addr, regs] as const,
+  );
+}
+
+/** A peer sends `data` (and `bad` frames with a low stop bit) to the RX pin of a UART instance. */
+export async function uartPeer(page: Page, id: string, data: number[], bad = 0): Promise<void> {
+  await page.evaluate(
+    ([i, d, b]) =>
+      (window as unknown as { __TCAPI_MOCK__: { uartPeer: (i: string, d: number[], b: number) => void } })
+        .__TCAPI_MOCK__.uartPeer(i as string, d as number[], b as number),
+    [id, data, bad] as const,
+  );
+}

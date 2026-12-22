@@ -462,7 +462,9 @@ pub struct FnInstancePage {
 
 /// Parse one `map fn` row: `fn=<id> kind=<kind> <signal>=GP<n>... running=<0|1>`.
 /// The row has this shape or it is a protocol violation: `fn=` and `kind=`
-/// first, `running=` last, and a pin for every signal in between.
+/// first, `running=` last, and a pin for every signal in between. A signal with
+/// several pins (the `cs` of a spi with several chip selects) repeats its key,
+/// once per pin, in the order of the map.
 pub fn parse_fn_instance_row(line: &str) -> Result<FnInstance> {
     let line = line.trim();
     let err = |msg: &str| SdkError::Parse(format!("{msg} in map fn row: {line}"));
@@ -491,9 +493,6 @@ pub fn parse_fn_instance_row(line: &str) -> Result<FnInstance> {
                 _ => return Err(err("running= is not 0 or 1")),
             });
             continue;
-        }
-        if signals.iter().any(|s| s.signal == key) {
-            return Err(err("duplicate signal"));
         }
         let pin = config::pin_number(value)
             .and_then(|n| u8::try_from(n).ok())
@@ -1818,6 +1817,22 @@ mod tests {
     }
 
     #[test]
+    fn map_fn_row_keeps_a_repeated_signal_once_per_pin() {
+        // The firmware prints one `cs=GP<n>` token per chip select of a spi instance.
+        let row =
+            parse_fn_instance_row("  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0")
+                .unwrap();
+        let cs: Vec<u8> = row
+            .signals
+            .iter()
+            .filter(|s| s.signal == "cs")
+            .map(|s| s.pin)
+            .collect();
+        assert_eq!(cs, [5, 6]);
+        assert_eq!(row.pin_of("cs"), Some(5));
+    }
+
+    #[test]
     fn map_fn_row_refuses_malformed_rows() {
         for bad in [
             "",
@@ -1827,7 +1842,6 @@ mod tests {
             "fn=u0 kind=uart tx=9 running=0",
             "fn=u0 kind=uart tx=GP09 running=0",
             "fn=u0 kind=uart tx=GP32 running=0",
-            "fn=u0 kind=uart tx=GP9 tx=GP10 running=0",
             "fn=u0 kind=uart tx=GP9 running=0 running=1",
             "kind=uart fn=u0 tx=GP9 running=0",
             "fn=u0 tx=GP9 running=0",

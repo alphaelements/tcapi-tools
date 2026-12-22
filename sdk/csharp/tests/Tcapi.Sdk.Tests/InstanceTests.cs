@@ -95,6 +95,16 @@ public class MapFnTests
     }
 
     [Fact]
+    public void ARepeatedSignalIsKeptOncePerPin()
+    {
+        var row = InstanceProtocol.ParseFnInstanceRow("  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0");
+        Assert.Equal(
+            [new FnSignalPin("cs", 5), new FnSignalPin("cs", 6)],
+            row.Signals.Where(s => s.Signal == "cs").ToList());
+        Assert.Equal((byte?)5, row.PinOf("cs"));
+    }
+
+    [Fact]
     public void AKindThisSdkDoesNotKnowIsKept()
     {
         var row = InstanceProtocol.ParseFnInstanceRow("fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0");
@@ -111,7 +121,6 @@ public class MapFnTests
     [InlineData("fn=u0 kind=uart tx=9 running=0")]
     [InlineData("fn=u0 kind=uart tx=GP09 running=0")]
     [InlineData("fn=u0 kind=uart tx=GP32 running=0")]
-    [InlineData("fn=u0 kind=uart tx=GP9 tx=GP10 running=0")]
     [InlineData("fn=u0 kind=uart tx=GP9 running=0 running=1")]
     [InlineData("kind=uart fn=u0 tx=GP9 running=0")]
     [InlineData("fn=u0 tx=GP9 running=0")]

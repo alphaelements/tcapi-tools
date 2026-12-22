@@ -198,6 +198,11 @@ class TestMapFn:
         assert servo.pin_of("out") == 8
         assert servo.pin_of("tx") is None
 
+    def test_a_repeated_signal_is_kept_once_per_pin(self):
+        row = parse_fn_instance_row("  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0")
+        assert [s.pin for s in row.signals if s.signal == "cs"] == [5, 6]
+        assert row.pin_of("cs") == 5
+
     def test_a_kind_this_sdk_does_not_know_is_kept(self):
         row = parse_fn_instance_row("fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0")
         assert row.kind == FnKind("x_unknown")
@@ -214,7 +219,6 @@ class TestMapFn:
             "fn=u0 kind=uart tx=9 running=0",
             "fn=u0 kind=uart tx=GP09 running=0",
             "fn=u0 kind=uart tx=GP32 running=0",
-            "fn=u0 kind=uart tx=GP9 tx=GP10 running=0",
             "fn=u0 kind=uart tx=GP9 running=0 running=1",
             "kind=uart fn=u0 tx=GP9 running=0",
             "fn=u0 tx=GP9 running=0",

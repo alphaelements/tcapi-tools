@@ -340,7 +340,6 @@ export function parseFnInstanceRow(line: string): FnInstance {
       running = value === "1";
       continue;
     }
-    if (signals.some((s) => s.signal === key)) throw err("duplicate signal");
     const match = GP_PIN.exec(value);
     const pin = match === null ? Number.NaN : Number(match[1]);
     if (!(pin < 32) || (VALID_DIO_MASK & (1 << pin)) === 0) {

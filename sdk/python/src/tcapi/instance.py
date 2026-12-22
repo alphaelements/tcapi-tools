@@ -392,8 +392,6 @@ def parse_fn_instance_row(line: str) -> FnInstance:
                 raise err("running= is not 0 or 1")
             running = value == "1"
             continue
-        if any(s.signal == key for s in signals):
-            raise err("duplicate signal")
         match = _GP_PIN.fullmatch(value)
         pin = int(match.group(1)) if match else 32
         if pin >= 32 or not VALID_DIO_MASK & (1 << pin):

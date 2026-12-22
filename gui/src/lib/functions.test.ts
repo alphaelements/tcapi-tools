@@ -42,7 +42,7 @@ describe("which instances the controls drive", () => {
     expect(controlKindOf("shift_out")).toBe("shift");
   });
 
-  it("has no control for the bus kinds and the kinds it does not know (P5 adds the editing and the buses)", () => {
+  it("has no set, start or stop control for the bus kinds (the Buses tab has theirs) and the kinds it does not know", () => {
     for (const kind of ["spi", "i2c", "uart", "shift_out_per", "x_future"]) {
       expect(controlKindOf(kind), kind).toBeNull();
     }
@@ -68,6 +68,10 @@ describe("a row of the instance table", () => {
       id: "keyp",
       kind: "shift_in_per",
       signals: "clk=GP14 data=GP15",
+      signalPins: [
+        { signal: "clk", pin: 14 },
+        { signal: "data", pin: 15 },
+      ],
       running: true,
       control: "shift",
     });
@@ -78,6 +82,7 @@ describe("a row of the instance table", () => {
       id: "f0",
       kind: "x_future",
       signals: "",
+      signalPins: [],
       running: false,
       control: null,
     });

@@ -76,9 +76,10 @@ The application is configured in `gui/src-tauri/tauri.conf.json`:
   stands in for a master elsewhere on the bus; the model is one device, not
   a bus). Cases that need what the model deliberately lacks are excluded
   with a stated reason: the engines of function instances (pwm, servo, clk
-  arithmetic, spi, i2c, uart, bus, seq, burst: the model carries
-  pwm/servo/clk instances in a map with ideal answers only, and lists the
-  bus kinds in `map fn` without driving them), the firmware's allocator,
+  arithmetic, bus, seq, burst: the model carries pwm/servo/clk instances
+  in a map with ideal answers only), the firmware's allocator (`map usage`
+  counts an instance off its own kind and off the device's eight, nothing
+  more),
   clock offsets and pulse widths of the servo, the PIO-latched
   `sync start_at`, loss injection, flash faults and binary framing. The
   shift registers (`shift cfg/get/set/update/start/stop/read`, `! SHIFT_CHANGE`,
@@ -86,7 +87,14 @@ The application is configured in `gui/src-tauri/tauri.conf.json`:
   modelled in `mock-shift.ts`, with the firmware's plan arithmetic ported;
   only the cases that keep samples while `subscribe on` runs (the shift
   blocks of the event stream) are excluded, and the mock says so
-  (`UnsupportedCommand`) when asked for one. Floors
+  (`UnsupportedCommand`) when asked for one. The buses (`spi caps/cfg/xfer`,
+  `i2c caps/cfg/read/write/write_read/scan`, `uart caps/cfg/send/rx`, the
+  events `! UART_RX` and `! UART_TX_DONE`; `mock-bus.ts`) are modelled with
+  the firmware's divider arithmetic and its refusals; the wires carry what a
+  bench needs (an SPI target that loops MOSI back, I2C register devices and
+  UART peers the test hangs on them, none by default), so the golden cases
+  that need a `~ spi_target`, `~ i2c_target`, `~ i2c_fault`, `~ uart_rx` or
+  `~ uart_peer` stay excluded. Floors
   on the replayed count keep the filter from silently dropping the corpus.
   The mock must therefore be updated whenever the golden transcripts are
   revised.
@@ -221,7 +229,8 @@ The features needed for the first usable release.
 | Time kinds | TimestampViewer | Show the time in ticks and which time base (local, global, holdover) each event is on |
 | Multi-device view | DevicePanel | Manage multiple connected devices |
 | Sync controls | SyncPanel | Master/slave setup, sync start/stop, every item of `sync status` |
-| Pin functions | FunctionsPanel | `map fn` as a table (ID, KIND, SIGNALS, RUNNING, the columns of `tcapi map fn`) with Reload and a row that selects the instance in the controls below, `caps fn` / `map usage`, applying a map file with function instances, set/start/stop/state of pwm, servo, clk and shift register instances. Adding or editing instances and driving spi, i2c and uart are not in this version |
+| Pin functions | FunctionsPanel | `map fn` as a table (ID, KIND, SIGNALS, RUNNING, the columns of `tcapi map fn`) with Reload and a row that selects the instance in the controls below (a spi, i2c or uart row opens its card in the Buses tab), `caps fn` / `map usage`, applying a map file with function instances, set/start/stop/state of pwm, servo, clk and shift register instances, and an instance editor (add, edit and remove instances; applied with the pin map through `map stage` / `map check` / `map commit`) |
+| Bus operation | BusPanel | One card per spi, i2c and uart instance: configure (`spi cfg`, `i2c cfg`, `uart cfg`; a blank field keeps the device's default), an SPI frame, an I2C read / write / write-read and scan, a UART send and receive; a log of what went out, what came back and the device's refusals |
 | Waveform zoom/pan | WaveformViewer | Time axis zoom, scroll, cursor readout |
 | Waveform measurement | WaveformViewer | Delta-T cursors, frequency measurement |
 | Pattern visual editor | PatternEditor | Drag-to-edit waveform pattern builder |
@@ -604,6 +613,93 @@ receives no safety command.
 `excl_set`, `excl_clear`, `excl_get`, `usbsafe`, `safety_load_toml`,
 `apply_safety`.
 
+### Instance editor (Functions tab)
+
+**Purpose**: add, edit and remove the function instances of the map and
+apply them the way the SDK applies a `map.toml`: `map stage`, `map check`,
+`map commit`. The design follows the VS Code extension's function editor.
+
+**Visual Design**:
+- The draft starts as the instances the device runs (`map fn`: id, kind,
+  the pins of each signal). `autostart`, `period_ns` and `buf` are not in
+  `map fn`; an instance applied from the editor keeps them in the draft as
+  long as its id, kind and pins are still the device's, any other starts
+  without them (the device's defaults). The editor says so under the Apply
+  button: an instance started with those keys by a map file or the CLI is
+  sent without them when any edit is applied.
+- `Add` offers the kinds `caps fn` announces and the editor knows (spi, i2c,
+  pwm, servo, clk, clk_count, shift_in, shift_in_per, shift_out, uart) with
+  a free id (`spi0`, `spi1`, ...) and no pins. Each card has the id, one
+  pin field per signal of the kind (`GP7`, `7`; a list for the chip selects
+  of an SPI bus: `GP5, GP6`), `autostart` for the continuous kinds,
+  `period (ns)` where `caps fn` has `period_ns_default`, `buffer (KB)`
+  where it has `burst_buf`, and a remove button.
+- Every field is checked while it is typed (`gui/src/lib/fn-edit.ts`)
+  against `caps fn` and `map usage`: the id (`[a-z0-9_]`, 1-12, unique), a
+  token that is not a pin, a pin that is not a digital I/O pin or that the
+  kind cannot use, **a pin two instances claim** (the message names the first
+  owner, `GP20 is already used by pwm0.out.`), more chip selects than
+  `cs_max`, an instance with no pin, `autostart` / period / buffer on a kind
+  that has none, a buffer above `buf_total`, and a kind with no room left
+  (`map usage` `left` plus the instances of the kind the device runs). The
+  issues are listed under the cards and `Apply instances` is disabled while
+  there are any. Nothing is added, edited or applied until `map fn` and
+  `caps fn` have been read (an apply replaces the whole map, so an unread map
+  would be wiped); a failed read of `map fn` stays on the screen and keeps
+  the editor closed.
+- `Apply instances` sends the pin map of the Output tab and the instances
+  as one map. A pin an instance owns (or has just stopped owning) goes back
+  to the device default in that map, because a draft that lists an owned pin
+  is `ERR BAD_MAP`. `force` goes to `map commit` only.
+- The result is shown under the editor with the Apply map.toml result: one
+  `fn=<id> state=<added|changed|unchanged|removed>` line per instance, or the
+  refusal with the device's diagnostics, one per line in the order sent
+  (`pin=20 owner=fn.pwm0`, `fn=uart0 resource=engine ...`). A refusal leaves
+  the edits and the map unchanged, and an instance the diagnostics name
+  (`fn=<id>`, `owner=fn.<id>`) is marked in the editor (red border,
+  `data-device-flagged`). `Discard` throws the edits away and the marks with
+  them and reads the device again; a map replaced from elsewhere (Apply map.toml, the Pin
+  Map tab, Reset Default) drops them too.
+
+**Commands**: `map_apply_instances`, `map_fn`, `caps_fn`, `map_usage`.
+
+### Buses tab
+
+**Purpose**: operate the SPI, I2C and UART instances of the map.
+
+**Visual Design**:
+- One card per `spi`, `i2c` or `uart` instance in `map fn`, with its signals.
+  A tab with no such instance says to add one in the Functions tab. Each card
+  states the limits of its controller on one line (`spi caps`, `i2c caps`,
+  `uart caps`), and a click on the instance's row in the Functions tab brings
+  its card into view.
+- SPI: mode, clock, word bits, bit order, CS polarity, sample, CS setup and
+  hold → `Configure` (`spi cfg`; the answer is the clock the divider really
+  gave and the CS times the program keeps); chip select, bytes to send (hex)
+  and bytes to read → `Transfer` (`spi xfer`).
+- I2C: clock, pull-ups, stretch limit → `Configure`; transaction (read, write
+  or write then read after a repeated START), address, bytes to write, bytes
+  to read, `unstick` → `Run`; `Scan` lists the addresses that acknowledged.
+  A NAK is shown with where it happened (`addr`, `addr_r`, `data<i>`). An
+  address outside `addr_min` to `addr_max` of `i2c caps` (0x08 to 0x77 until
+  it is read) is told and not sent.
+- UART: baud, format (`8n1` only) → `Configure` (answers the baud rate the
+  divider really gave and its error in ppm); text or hex bytes → `Send`
+  (the log tells when the last stop bit is out); `receive` turns the push of
+  received bytes on (`uart rx`) and turns the event stream on, which carries
+  `! UART_RX`; bytes are shown as hex and text, lost bytes and framing errors
+  are noted, and the card totals both since the receive was turned on. The
+  log keeps the newest 1000 entries. A new `Configure` turns the receive off,
+  as the device does.
+- Blank fields are not sent, so the device keeps its default; a field that is
+  not a whole number is refused before anything is sent, and a value out of
+  range is the device's to refuse (`BAD_PARAM`, `OUT_OF_RANGE`, `NOT_RUNNING`
+  before the first configuration, `FAILSAFE`) and is shown as it says it.
+- The limits (`spi caps`, `i2c caps`, `uart caps`) are the line on each card and the hints of the fields.
+
+**Commands**: `spi_caps`, `spi_cfg`, `spi_xfer`, `i2c_caps`, `i2c_cfg`,
+`i2c_xfer`, `i2c_scan`, `uart_caps`, `uart_cfg`, `uart_send`, `uart_rx`.
+
 ## 7. Data Flow
 
 ### Command Flow (Frontend to Device)
@@ -764,6 +860,16 @@ fn map_replace(map: PinMap, force: bool) -> Result<Vec<MapChange>, String>
 /// anything is sent.
 #[tauri::command]
 fn map_apply_file(path: String, force: bool) -> Result<Vec<MapChange>, String>
+
+/// Apply the pin map and the instances the editor states as one map
+/// (`Connection::apply_map` of a `MapDocument`): `map stage`, `map check`,
+/// `map commit [force]`. An instance is `{ id, kind, signals: [{ signal,
+/// pins }], autostart, period_ns, buf_kb }`; a signal is named as the draft
+/// names it (`sck`, `cs`, `pin` for the kinds with one signal). A kind the
+/// SDK has no name for is refused before anything is sent. A refused check
+/// is never committed and its diagnostics come back in the error text.
+#[tauri::command]
+fn map_apply_instances(map: PinMap, functions: Vec<FnEdit>, force: bool) -> Result<Vec<MapChange>, String>
 
 #[tauri::command]
 fn map_usage() -> Result<Vec<KindUsage>, String>
@@ -926,6 +1032,45 @@ A refusal that carries continuation lines (`ERR BAD_MAP count=N`,
 `ERR NO_RESOURCE count=N`) comes back as the SDK's message followed by every
 line, one per line, in the order the device sent them.
 
+### Buses
+
+```rust
+#[tauri::command]
+fn spi_caps() -> Result<SpiCaps, String>
+/// `spi cfg <id> ...`: replaces the whole configuration (a key that is
+/// `null` takes the device's default) and starts the instance.
+#[tauri::command]
+fn spi_cfg(id: String, cfg: SpiCfg) -> Result<SpiConfig, String>
+/// `spi xfer <id> [cs=<n>] [tx=<hex>] [rx=<n>]`; the bytes travel as numbers.
+#[tauri::command]
+fn spi_xfer(id: String, cs: Option<u8>, tx: Vec<u8>, rx: Option<u32>) -> Result<XferResult, String>
+
+#[tauri::command]
+fn i2c_caps() -> Result<I2cCaps, String>
+#[tauri::command]
+fn i2c_cfg(id: String, cfg: I2cCfg) -> Result<I2cConfig, String>
+/// `op` is `read`, `write` or `write_read`: `read` and `write_read` need `rx`
+/// (told before anything is sent), `write` and `write_read` carry `tx`.
+#[tauri::command]
+fn i2c_xfer(id: String, op: I2cOp, addr: u16, tx: Vec<u8>, rx: Option<u32>, unstick: bool) -> Result<XferResult, String>
+#[tauri::command]
+fn i2c_scan(id: String, unstick: bool) -> Result<I2cScan, String>
+
+#[tauri::command]
+fn uart_caps() -> Result<UartCaps, String>
+#[tauri::command]
+fn uart_cfg(id: String, cfg: UartCfg) -> Result<UartConfig, String>
+/// Answers the number of bytes queued; `! UART_TX_DONE` follows.
+#[tauri::command]
+fn uart_send(id: String, tx: Vec<u8>) -> Result<u32, String>
+/// The push of received bytes (`! UART_RX`) on or off.
+#[tauri::command]
+fn uart_rx(id: String, on: bool) -> Result<(), String>
+```
+
+The pushes (`! UART_RX`, `! UART_TX_DONE`) reach the frontend as
+`tcapi://function-event` while the event stream is on (`subscribe`).
+
 ### Utility
 
 ```rust
@@ -945,7 +1090,7 @@ fn write_text_file(path: String, contents: String) -> Result<(), String>
 | `tcapi://log` | `{ direction: "sent"\|"received"\|"event"\|"error", line }` | SDK traffic hook (every wire line) + scan probe failures |
 | `tcapi://input-events` | `{ seq, lost, stall, end, timeKind, events: [{ ticks, inputs }] }` | `! TS` event block (`subscribe on`) |
 | `tcapi://stream-loss` | the SDK's `StreamLoss` (`kind`: `seq_gap`, `corrupt`, `overflow`) | events the host found missing |
-| `tcapi://function-event` | the SDK's tagged push event | events of function instances (no screen yet) |
+| `tcapi://function-event` | the SDK's tagged push event (`{ "type": "uart_rx", "function", "data", "lost", "framing", "framing_error" }`, `{ "type": "uart_tx_done", "function" }`, `{ "type": "clk_done", ... }`, ...) | events of function instances; the Buses tab shows the UART ones, the others only appear in the traffic log |
 | `tcapi://failsafe`, `tcapi://heartbeat-failed` | see the safety panel | `! FAILSAFE`, the host heartbeat |
 | `tcapi://pattern-done` | `{ loops }` | `! PATTERN_DONE` push |
 | `tcapi://pattern-timeout` | `{ loops }` | `! PATTERN_TIMEOUT` push |

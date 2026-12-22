@@ -14,6 +14,7 @@ import { ticksToNs } from "../lib/pattern";
 import type { TimeKindName } from "../lib/tsexport";
 import { EdgeHistory } from "../lib/ring";
 import { invoke, listen, tauriAvailable } from "../lib/tauri";
+import { BusStore } from "./bus-store";
 import {
   PIN_MAP_DEFAULT,
   channelConfig,
@@ -38,6 +39,17 @@ import {
 } from "../lib/pattern";
 import { DIO_CHANNELS, checkDioMask, chBit, chMask } from "../lib/pins";
 import { safetyFeatures } from "../lib/features";
+import {
+  draftFromInstance,
+  newDraft,
+  ownedPins,
+  pinMapForInstances,
+  reconcileDrafts,
+  toWireEdit,
+  validateDrafts,
+  type FnDraft,
+  type FnIssue,
+} from "../lib/fn-edit";
 import {
   normalizeHex,
   shiftStateText,
@@ -256,6 +268,17 @@ export interface FunctionsUiState {
   /// What the last `set` answered (requested, actual, ...), as `key=value`.
   lastSet: string | null;
   error: string | null;
+  /// `map fn` has answered on this connection and the last read did not fail: the instances
+  /// above are the device's. Until then nothing is edited or applied (an apply replaces the
+  /// whole map, so an unread map would be wiped).
+  instancesLoaded: boolean;
+  /// The instances being edited: what Apply sends.
+  draft: FnDraft[];
+  /// The draft was edited since it was read from the device (a read of the device keeps it).
+  draftDirty: boolean;
+  /// The instances last applied from the editor: `map fn` does not report `autostart`,
+  /// `period_ns` and `buf`, so these give them back to an instance that is still the same.
+  known: FnDraft[];
 }
 
 /// Events the stream lost, as the user is told.
@@ -316,7 +339,18 @@ function freshSafety(): SafetyUiState {
 }
 
 function freshFunctions(): FunctionsUiState {
-  return { kinds: [], usage: [], instances: [], states: {}, lastSet: null, error: null };
+  return {
+    kinds: [],
+    usage: [],
+    instances: [],
+    states: {},
+    lastSet: null,
+    error: null,
+    instancesLoaded: false,
+    draft: [],
+    draftDirty: false,
+    known: [],
+  };
 }
 
 interface StoreState {
@@ -672,10 +706,11 @@ function createStore() {
       bump("safety");
     });
 
-    // Events of function instances and lines the SDK does not know have no
-    // screen yet; the traffic log shows them.
+    // Lines the SDK does not know have no screen; the traffic log shows them.
     void listen<{ raw: string }>("tcapi://unknown-event", () => {});
-    void listen<unknown>("tcapi://function-event", () => {});
+    // Events of function instances: the Buses tab shows what a UART received and when a send
+    // is out; the others (shift, clock, servo, sequence, burst) only appear in the traffic log.
+    void listen<unknown>("tcapi://function-event", (payload) => BusStore.onFunctionEvent(payload));
   }
 
   /// Apply a `! FAILSAFE` push: show the latch at once, then read the real
@@ -747,6 +782,7 @@ function createStore() {
     S.streamLoss = { events: 0, notices: [] };
     S.sync = { status: null, error: null };
     S.functions = freshFunctions();
+    BusStore.reset();
     S.streamKind = null;
     S.pattern.playState = "idle";
     S.outputs = 0;
@@ -804,6 +840,9 @@ function createStore() {
     S.pattern.loops = 0;
     S.ts.armed = false;
     S.ts.bufferEst = 0;
+    // The instances were replaced too: edits in progress describe a map that is gone.
+    S.functions.draftDirty = false;
+    S.functions.known = [];
   }
 
   /// Edit the working map; it is only sent on Apply.
@@ -1409,8 +1448,13 @@ function createStore() {
       try {
         const rows = await invoke<WireFnInstance[]>("map_fn");
         S.functions.instances = rows.map(toInstanceUi);
+        if (!S.functions.draftDirty) {
+          S.functions.draft = reconcileDrafts(S.functions.instances, S.functions.known);
+        }
+        S.functions.instancesLoaded = true;
         S.functions.error = null;
       } catch (e) {
+        S.functions.instancesLoaded = false;
         S.functions.error = errorMessage(e);
         logError("map fn", e);
       }
@@ -1420,6 +1464,8 @@ function createStore() {
     async refreshFunctions() {
       if (S.connStatus !== "connected") return;
       await actions.refreshInstances();
+      // What the read of `map fn` said stays on the screen: the reads below do not clear it.
+      const instancesError = S.functions.error;
       try {
         const kinds = await invoke<WireFnCaps[]>("caps_fn");
         const usage = await invoke<WireKindUsage[]>("map_usage");
@@ -1430,7 +1476,7 @@ function createStore() {
           bufUsed: u.buf_used,
           bufTotal: u.buf_total,
         }));
-        S.functions.error = null;
+        S.functions.error = instancesError;
       } catch (e) {
         S.functions.error = errorMessage(e);
         logError("functions", e);
@@ -1522,6 +1568,96 @@ function createStore() {
         logError(`${kind} state`, e);
       }
       bump("map");
+    },
+
+    // editing the function instances of the map
+    /// What is wrong with the instances being edited (fn-edit.ts), against `caps fn` and
+    /// `map usage` and the instances the device runs.
+    fnIssues(): FnIssue[] {
+      const F = S.functions;
+      return validateDrafts(F.draft, F.kinds, F.usage, F.instancesLoaded ? F.instances.map((i) => i.kind) : null);
+    },
+    /// A new instance of `kind` with a free id and no pins (nothing before `map fn` is read).
+    fnDraftAdd(kind: string) {
+      if (!S.functions.instancesLoaded) return;
+      S.functions.draft = [...S.functions.draft, newDraft(kind, S.functions.draft)];
+      S.functions.draftDirty = true;
+      bump("map");
+    },
+    /// Change one instance of the draft; a key set to `undefined` is removed.
+    fnDraftEdit(index: number, patch: Partial<FnDraft>) {
+      S.functions.draft = S.functions.draft.map((d, i) => {
+        if (i !== index) return d;
+        const next: FnDraft = { ...d, ...patch };
+        for (const key of Object.keys(patch) as (keyof FnDraft)[]) {
+          if (patch[key] === undefined) delete next[key];
+        }
+        return next;
+      });
+      S.functions.draftDirty = true;
+      bump("map");
+    },
+    /// The text of the pins of one signal of an instance.
+    fnDraftSetPins(index: number, signal: string, text: string) {
+      const d = S.functions.draft[index];
+      if (d === undefined) return;
+      actions.fnDraftEdit(index, { pinText: { ...d.pinText, [signal]: text } });
+    },
+    fnDraftRemove(index: number) {
+      S.functions.draft = S.functions.draft.filter((_, i) => i !== index);
+      S.functions.draftDirty = true;
+      bump("map");
+    },
+    /// Throw the edits away and read the instances from the device again.
+    async fnDraftReload() {
+      S.functions.draftDirty = false;
+      S.mapResult = { changes: [], error: null };
+      await actions.refreshInstances();
+    },
+    /// Apply the pin map and the instances being edited together: `map stage`, `map check`,
+    /// `map commit`. The pins an instance owns go back to the device default in the pin map
+    /// (a draft that lists an owned pin is refused). A refusal of the check or the commit
+    /// comes back with the device's diagnostics, one per line, and leaves the map unapplied.
+    async applyInstances(force = false) {
+      if (!S.functions.instancesLoaded) {
+        S.mapResult = {
+          changes: [],
+          error: "map fn has not been read: the instances on the device are unknown, so nothing is applied.",
+        };
+        bump("map");
+        return;
+      }
+      const issues = actions.fnIssues();
+      if (issues.length > 0) {
+        S.mapResult = {
+          changes: [],
+          error: ["Fix the function instance settings before applying:", ...issues.map((i) => `  ${i.id}: ${i.message}`)].join("\n"),
+        };
+        bump("map");
+        return;
+      }
+      const F = S.functions;
+      const draft = F.draft.map((d) => ({ ...d, pinText: { ...d.pinText } }));
+      try {
+        const owned = (ownedPins(draft) | ownedPins(F.instances.map(draftFromInstance))) >>> 0;
+        const changes = await invoke<WireMapChange[]>("map_apply_instances", {
+          map: pinMapForInstances(S.map, owned),
+          functions: draft.map((d) => toWireEdit(d, F.kinds)),
+          force,
+        });
+        S.mapApplied = true;
+        S.mapResult = { changes: changes.map((c) => ({ ...c })), error: null };
+        mapReplacedOnDevice();
+        S.functions.known = draft;
+        bump("map", "pins", "pattern", "ts");
+        await actions.refreshMapView();
+        await actions.readState();
+        await actions.refreshFunctions();
+      } catch (e) {
+        S.mapResult = { changes: [], error: errorMessage(e) };
+        bump("map");
+        logError("map apply instances", e);
+      }
     },
 
     /// Dismiss the stream-loss notices.

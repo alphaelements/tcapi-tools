@@ -186,6 +186,12 @@ describe("map fn", () => {
     expect(fnInstancePin(servo, "tx")).toBeUndefined();
   });
 
+  it("a repeated signal is kept once per pin (a spi with several chip selects)", () => {
+    const row = parseFnInstanceRow("  fn=s0 kind=spi sck=GP2 mosi=GP3 cs=GP5 cs=GP6 running=0");
+    expect(row.signals.filter((s) => s.signal === "cs").map((s) => s.pin)).toEqual([5, 6]);
+    expect(fnInstancePin(row, "cs")).toBe(5);
+  });
+
   it("a kind this SDK does not know is kept", () => {
     const row = parseFnInstanceRow("fn=x0 kind=x_unknown out=GP1 sense=GP2 running=0");
     expect(row.kind).toEqual({ unknown: "x_unknown" });
@@ -201,7 +207,6 @@ describe("map fn", () => {
       "fn=u0 kind=uart tx=9 running=0",
       "fn=u0 kind=uart tx=GP09 running=0",
       "fn=u0 kind=uart tx=GP32 running=0",
-      "fn=u0 kind=uart tx=GP9 tx=GP10 running=0",
       "fn=u0 kind=uart tx=GP9 running=0 running=1",
       "kind=uart fn=u0 tx=GP9 running=0",
       "fn=u0 tx=GP9 running=0",
