@@ -44,9 +44,11 @@ const UNSUPPORTED_REASON: Record<string, string> = {
 
 /// Requests of the function-instance commands and of a map with function
 /// instances: the model has no allocator and no engines of these kinds. The
-/// shift registers and the instance list (`map fn`) are modelled.
+/// shift registers, the instance list (`map fn`) and the SPI, I2C and UART
+/// buses (against the default wires: a looped-back SPI target, no I2C target,
+/// no UART peer) are modelled.
 const UNSUPPORTED_REQUESTS: readonly (readonly [RegExp, string])[] = [
-  [/^(spi|i2c|bus|uart|seq|burst|xfer diag) /i, "function instance commands"],
+  [/^(bus|seq|burst|xfer diag) /i, "on-board sequences, bursts and the unified bus transfer"],
   [/^(pwm|servo|clk) /i, "pwm/servo/clk arithmetic of the firmware (pfn-pwm, pfn-servo, pfn-clk)"],
   [/\[target\./, "wirings (targets)"],
   [/period_ns=/, "the map's period_ns (pwm slice period)"],
@@ -306,11 +308,11 @@ describe("replay coverage", () => {
   );
 
   // Floors, not exact counts: a new golden case must not break the test, but
-  // a filter that starts dropping cases must. The files of function
-  // instance engines (pwm, servo, clk arithmetic, spi, i2c, bus, uart,
-  // seq, burst) are not replayed: the model has no engines, only instances in
-  // a map. The shift registers are modelled (pfn-shift) and `map fn` lists
-  // every kind of a map (map-v3).
+  // a filter that starts dropping cases must. The arithmetic of pwm, servo
+  // and clk and the on-board sequences and bursts (bus, seq, burst) are not
+  // replayed: the model has no engines for them. The shift registers
+  // (pfn-shift) and the buses (spi, i2c, uart) are modelled, and `map fn`
+  // lists every kind of a map (map-v3).
   const FLOORS: Record<string, number> = {
     "version-info.txt": 16,
     "map.txt": 28,
@@ -330,6 +332,11 @@ describe("replay coverage", () => {
     "boundary.txt": 14,
     // 58 of 59: the one case that needs send_hex is excluded.
     "safety.txt": 58,
+    // The cases that need no peer, target or fault on the wires of the bus (those use ~ spi_target,
+    // ~ i2c_target, ~ uart_rx and the like) and no allocator refusal.
+    "spi.txt": 16,
+    "i2c.txt": 4,
+    "uart.txt": 4,
   };
   for (const [name, floor] of Object.entries(FLOORS)) {
     it(`replays at least ${floor} cases of ${name}`, () => {

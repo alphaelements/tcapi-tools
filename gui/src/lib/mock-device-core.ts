@@ -41,6 +41,7 @@ import {
   FEAT_WDOG,
   FEATURES_ALL,
 } from "./features";
+import { BusFault, BusWorld } from "./mock-bus";
 import { PIN_MAP_DEFAULT, type WirePinMap } from "./pinmap";
 import { VALID_DIO_MASK } from "./pins";
 import {
@@ -401,6 +402,15 @@ function fnRow(fn: FnInstance): string {
   return [`fn=${fn.id}`, `kind=${fn.kind}`, ...signals, `running=${fn.running ? 1 : 0}`].join(" ");
 }
 
+/// The most function instances the device holds.
+const MAX_FN_INSTANCES = 8;
+
+/// The buffer in KB the items of a section ask for (`buf=4`), 0 when it names none.
+function bufKbOf(spec: string): number {
+  const item = spec.split(";").find((i) => /^buf=\d+$/.test(i));
+  return item === undefined ? 0 : Number(item.slice("buf=".length));
+}
+
 /// Whether the items of a section make the instance start with the map.
 function autostartOf(spec: string): boolean {
   return spec.split(";").includes("autostart=true");
@@ -638,6 +648,8 @@ export class MockDeviceCore {
   private mapFault: MapFault | null = null;
   /// The map draft staged with `map stage`, null before the first.
   private draft: Draft | null = null;
+  /// The SPI, I2C and UART instances (mock-bus.ts).
+  private readonly bus = new BusWorld();
 
   private syncRole: SyncRole = "none";
   /// Generation of the servo: counts the starts of an estimate.
@@ -752,6 +764,32 @@ export class MockDeviceCore {
     return this.shift.check(expect);
   }
 
+  /// Hangs a register device on the I2C bus (the harness of a bench: none by default, so every
+  /// address NAKs), with `regs` stored from register 0.
+  addI2cTarget(addr: number, regs: readonly number[] = []): void {
+    this.bus.addI2cTarget(addr, regs);
+  }
+
+  removeI2cTarget(addr: number): void {
+    this.bus.removeI2cTarget(addr);
+  }
+
+  /// The register `reg` of the I2C target at `addr`, to check what a write stored.
+  i2cRegister(addr: number, reg: number): number | undefined {
+    return this.bus.i2cRegister(addr, reg);
+  }
+
+  /// A peer sends `data` (and `bad` frames with a low stop bit) to the RX pin of the UART
+  /// instance `id`; it is kept only while `uart rx <id> on`.
+  uartReceive(id: string, data: readonly number[], bad = 0): void {
+    this.bus.uartReceive(id, data, bad);
+  }
+
+  /// The bytes the UART instance `id` has sent.
+  uartSent(id: string): number[] {
+    return this.bus.uartSent(id);
+  }
+
   /// Sets what the parallel inputs of the shift register instance `id` hold, as `0x<hex>`
   /// (the instance has no real part on its wires in the app).
   driveShiftInput(id: string, value: string): void {
@@ -781,6 +819,7 @@ export class MockDeviceCore {
     this.lastOkNs = this.nowNs;
     // The drivers are gone; the parts on the wires stay.
     this.shift.powerCycle();
+    this.bus.powerCycle();
     // A saved map restores the instances, not what they were doing: only `autostart=true` starts.
     this.applyMap(
       this.flashMap ?? PIN_MAP_DEFAULT,
@@ -851,6 +890,8 @@ export class MockDeviceCore {
     // The shift registers: captures stop, the output enables go to their disabled levels.
     this.shift.safeState();
     this.syncShiftRunning();
+    // The buses fall silent: each has to be configured again.
+    this.bus.safeState();
   }
 
   /// A single sync pulse on GP28 that nobody counts on: a slave hears it only
@@ -894,6 +935,7 @@ export class MockDeviceCore {
     this.nowNs = targetNs;
     this.pollStream();
     this.pollShift();
+    for (const line of this.bus.poll(this.nowNs)) this.push(line);
   }
 
   /// Virtual time at which the watchdog trips, `Infinity` when it cannot
@@ -1121,6 +1163,7 @@ export class MockDeviceCore {
       fns.filter((fn) => this.fns.some((old) => old.id === fn.id && old.spec === fn.spec)).map((fn) => fn.id),
     );
     this.shift.retain(unchanged);
+    this.bus.retain(unchanged);
     this.fns = fns;
     this.syncShiftRunning();
     this.latch = (map.out_default & map.direction) >>> 0;
@@ -1275,6 +1318,10 @@ export class MockDeviceCore {
         return this.instanceCommand(cmd, args);
       case "shift":
         return this.shiftCommand(args);
+      case "spi":
+      case "i2c":
+      case "uart":
+        return this.busCommand(cmd, args);
       default:
         throw new DeviceError("UNKNOWN_CMD");
     }
@@ -1446,12 +1493,7 @@ export class MockDeviceCore {
         return this.mapFn(rest);
       case "usage":
         noArgs(rest);
-        // What is left of each kind needs the firmware's allocator; only the
-        // empty map's answer is known.
-        if (this.fns.length > 0) {
-          throw new UnsupportedCommand("map usage next to function instances is not modelled");
-        }
-        return [`OK count=${MAP_USAGE_EMPTY.length}`, ...MAP_USAGE_EMPTY];
+        return this.mapUsage();
       case "save":
         noArgs(rest);
         this.flashMap = { ...this.map };
@@ -1540,6 +1582,23 @@ export class MockDeviceCore {
     }
   }
 
+  /// `map usage`: what is left of each kind next to the instances of the map. The firmware's
+  /// allocator (program space, state machines, DMA) is not modelled: an instance takes one off
+  /// its own kind, the device holds at most `MAX_FN_INSTANCES` in all (golden pfn-sim.txt), and
+  /// the buffer used is what the instances ask for with `buf=` (KB).
+  private mapUsage(): string[] {
+    const bufUsed = this.fns.reduce((sum, fn) => sum + bufKbOf(fn.spec), 0);
+    const room = Math.max(0, MAX_FN_INSTANCES - this.fns.length);
+    const rows = MAP_USAGE_EMPTY.map((row) => {
+      const kind = /kind=(\w+)/.exec(row)?.[1] ?? "";
+      const total = /buf_total=(\d+)/.exec(row)?.[1] ?? "0";
+      const own = this.fns.filter((fn) => fn.kind === kind).length;
+      const empty = Number(/left=(\d+)/.exec(row)?.[1] ?? 0);
+      return `  kind=${kind} left=${Math.min(Math.max(0, empty - own), room)} buf_used=${bufUsed} buf_total=${total}`;
+    });
+    return [`OK count=${rows.length}`, ...rows];
+  }
+
   /// `map commit [force]`: apply the staged draft and report what happened to
   /// each function instance, in the draft's order, then the ones it removed.
   private mapCommit(args: string[]): string[] {
@@ -1583,6 +1642,20 @@ export class MockDeviceCore {
   }
 
   // ------------------------------------------------- function instances
+
+  /// `spi|i2c|uart caps|cfg|...` (mock-bus.ts).
+  private busCommand(verb: string, args: string[]): string[] {
+    try {
+      return this.bus.command(verb as "spi" | "i2c" | "uart", args, {
+        instance: (id) => this.fns.find((f) => f.id === id),
+        failsafe: this.failsafe,
+        nowNs: this.nowNs,
+      });
+    } catch (e) {
+      if (e instanceof BusFault) throw new DeviceError(e.code, e.data);
+      throw e;
+    }
+  }
 
   /// `shift cfg|get|set|update|start|stop|read <id> ...` (mock-shift.ts).
   private shiftCommand(args: string[]): string[] {

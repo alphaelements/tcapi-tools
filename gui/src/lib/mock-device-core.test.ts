@@ -592,3 +592,313 @@ describe("shift register instances (beyond the golden transcripts)", () => {
     expect(() => dev.setupShiftPart({ clk: 1, value: "0x1" })).toThrow(/no part/);
   });
 });
+
+const SPI_DRAFT = "version=3;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5,GP6";
+const I2C_DRAFT = "version=3;[fn.i0];kind=i2c;sda=GP11;scl=GP4";
+const UART_DRAFT = "version=3;[fn.u0];kind=uart;tx=GP9;rx=GP10";
+
+function withInstance(draft: string): MockDeviceCore {
+  const dev = new MockDeviceCore();
+  stage(dev, draft);
+  expect(dev.execute("map commit")[0]).toBe("OK count=1");
+  return dev;
+}
+
+describe("the spi instance", () => {
+  it("answers the clock the divider gives and the times the program keeps, like the golden", () => {
+    const dev = withInstance(SPI_DRAFT);
+    expect(dev.execute("spi cfg s0 mode=0 hz=1000000")).toEqual([
+      "OK hz=986842 half_period_ns=507 cs_setup_ns=1520 cs_hold_ns=507",
+    ]);
+    expect(dev.execute("spi cfg s0 mode=1 hz=1000000")).toEqual([
+      "OK hz=986842 half_period_ns=507 cs_setup_ns=1014 cs_hold_ns=760",
+    ]);
+    expect(dev.execute("spi cfg s0 hz=9375001")).toEqual(["OK hz=9375000 half_period_ns=54 cs_setup_ns=160 cs_hold_ns=54"]);
+    expect(dev.execute("spi cfg s0 hz=0x7a120")[0]).toBe("OK hz=500000 half_period_ns=1000 cs_setup_ns=3000 cs_hold_ns=1000");
+    expect(dev.execute("spi cfg s0 cs_setup_ns=5000 cs_hold_ns=2000")[0]).toMatch(/cs_setup_ns=5000 cs_hold_ns=2000$/);
+  });
+
+  it("refuses what the golden refuses", () => {
+    const dev = withInstance(SPI_DRAFT);
+    for (const bad of ["hz=999", "hz=18750001", "mode=4", "mode=-1", "bits=0", "bits=33", "order=middle", "cs_pol=up", "sample=2", "bogus=1", "hz", "hz=1.5"]) {
+      expect(dev.execute(`spi cfg s0 ${bad}`)).toEqual(["ERR BAD_PARAM"]);
+    }
+    expect(dev.execute("spi cfg s0 mode=0 mode=1")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi cfg s0 cs_setup_ns=1000001")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi cfg ghost hz=1000000")).toEqual(["ERR BAD_PARAM fn=ghost"]);
+    expect(dev.execute("spi cfg")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi")).toEqual(["ERR UNKNOWN_CMD"]);
+    expect(dev.execute("spi caps now")).toEqual(["ERR BAD_PARAM"]);
+  });
+
+  it("needs a configuration, then loops MOSI back to MISO and pads with zeros", () => {
+    const dev = withInstance(SPI_DRAFT);
+    expect(dev.execute("spi xfer s0 tx=01 rx=1")).toEqual(["ERR NOT_RUNNING"]);
+    dev.execute("spi cfg s0");
+    expect(dev.execute("spi xfer s0 tx=a5 rx=1")).toEqual(["OK len=1 data=a5"]);
+    expect(dev.execute("spi xfer s0 tx=01 rx=3")).toEqual(["OK len=3 data=010000"]);
+    expect(dev.execute("spi xfer s0 tx=9f")).toEqual(["OK len=0"]);
+    expect(dev.execute("spi xfer s0 cs=1 rx=1")).toEqual(["OK len=1 data=00"]);
+  });
+
+  it("packs a word of n bits in whole bytes and refuses a word that does not fit", () => {
+    const dev = withInstance(SPI_DRAFT);
+    dev.execute("spi cfg s0 bits=12");
+    expect(dev.execute("spi xfer s0 tx=0abc055a rx=4")).toEqual(["OK len=4 data=0abc055a"]);
+    expect(dev.execute("spi xfer s0 tx=1abc")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi xfer s0 tx=0a")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi xfer s0 rx=3")).toEqual(["ERR BAD_PARAM"]);
+  });
+
+  it("checks the transfer: length, chip select and the keys", () => {
+    const dev = withInstance(SPI_DRAFT);
+    dev.execute("spi cfg s0");
+    expect(dev.execute("spi xfer s0 tx=00 rx=257")).toEqual(["ERR TOO_LONG"]);
+    expect(dev.execute("spi xfer s0 rx=65535")).toEqual(["ERR TOO_LONG"]);
+    expect(dev.execute("spi xfer s0 rx=65536")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi xfer s0 cs=2 rx=1")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi xfer s0")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi xfer s0 tx=")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi xfer s0 tx=9")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("spi xfer s0 rx=1 rx=2")).toEqual(["ERR BAD_PARAM"]);
+  });
+
+  it("falls silent at outputs reset and is refused in the failsafe", () => {
+    const dev = withInstance(SPI_DRAFT);
+    dev.execute("spi cfg s0");
+    dev.execute("outputs reset");
+    expect(dev.execute("spi xfer s0 tx=01 rx=1")).toEqual(["ERR NOT_RUNNING"]);
+    dev.execute("spi cfg s0");
+    dev.execute("wdog 100");
+    dev.advance(200_000_000);
+    expect(dev.execute("spi xfer s0 tx=01 rx=1")).toEqual(["ERR FAILSAFE"]);
+    expect(dev.execute("spi cfg s0")).toEqual(["ERR FAILSAFE"]);
+    expect(dev.execute("spi caps")[0]).toMatch(/^OK freq_hz_min=1000/);
+  });
+
+  it("is not a bus when the instance is something else", () => {
+    const dev = withInstance("version=3;[fn.p0];kind=pwm;pin=GP7");
+    expect(dev.execute("spi cfg p0 hz=1000000")).toEqual(["ERR BAD_PARAM fn=p0"]);
+  });
+
+  it("gives its configuration back when the map changes the instance", () => {
+    const dev = withInstance(SPI_DRAFT);
+    dev.execute("spi cfg s0");
+    stage(dev, "version=3;[fn.s0];kind=spi;sck=GP2;mosi=GP3;miso=GP4;cs=GP5");
+    dev.execute("map commit");
+    expect(dev.execute("spi xfer s0 tx=01 rx=1")).toEqual(["ERR NOT_RUNNING"]);
+  });
+});
+
+describe("the i2c instance", () => {
+  it("answers the clock the divider gives, like the golden", () => {
+    const dev = withInstance(I2C_DRAFT);
+    expect(dev.execute("i2c cfg i0")).toEqual([
+      "OK hz=100000 scl_low_ns=5000 scl_high_ns=5000 setup_ns=2500 hold_ns=2500 pullup=on stretch_ms=25",
+    ]);
+    expect(dev.execute("i2c cfg i0 hz=400000")[0]).toBe(
+      "OK hz=400000 scl_low_ns=1250 scl_high_ns=1250 setup_ns=625 hold_ns=625 pullup=on stretch_ms=25",
+    );
+    expect(dev.execute("i2c cfg i0 hz=123456")[0]).toBe(
+      "OK hz=123444 scl_low_ns=4051 scl_high_ns=4051 setup_ns=2026 hold_ns=2026 pullup=on stretch_ms=25",
+    );
+    expect(dev.execute("i2c cfg i0 pullup=off stretch_ms=50")[0]).toMatch(/pullup=off stretch_ms=50$/);
+    for (const bad of ["hz=9999", "hz=1000001", "hz=fast", "mode=1", "stretch_ms=0", "stretch_ms=101", "pullup=maybe"]) {
+      expect(dev.execute(`i2c cfg i0 ${bad}`)).toEqual(["ERR BAD_PARAM"]);
+    }
+  });
+
+  it("writes registers and reads them back through a repeated start", () => {
+    const dev = withInstance(I2C_DRAFT);
+    dev.addI2cTarget(0x50);
+    expect(dev.execute("i2c write i0 addr=0x50 tx=01")).toEqual(["ERR NOT_RUNNING"]);
+    dev.execute("i2c cfg i0");
+    expect(dev.execute("i2c write i0 addr=0x50 tx=10aabbcc")).toEqual(["OK wrote=4 len=0"]);
+    expect(dev.execute("i2c write_read i0 addr=0x50 tx=10 rx=3")).toEqual(["OK wrote=1 len=3 data=aabbcc"]);
+    expect(dev.execute("i2c write_read i0 addr=0x50 tx=11 rx=1")).toEqual(["OK wrote=1 len=1 data=bb"]);
+    // A read continues at the register pointer.
+    expect(dev.execute("i2c read i0 addr=0x50 rx=2")).toEqual(["OK wrote=0 len=2 data=cc00"]);
+    expect(dev.i2cRegister(0x50, 0x10)).toBe(0xaa);
+  });
+
+  it("names where a NAK happened and what the lines look like when nobody answers", () => {
+    const dev = withInstance(I2C_DRAFT);
+    dev.addI2cTarget(0x50);
+    dev.execute("i2c cfg i0");
+    expect(dev.execute("i2c write i0 addr=0x51 tx=01")).toEqual(["ERR NAK at=addr"]);
+    expect(dev.execute("i2c read i0 addr=0x51 rx=1")).toEqual(["ERR NAK at=addr_r"]);
+  });
+
+  it("scans the addresses that answer, ascending", () => {
+    const dev = withInstance(I2C_DRAFT);
+    dev.execute("i2c cfg i0");
+    expect(dev.execute("i2c scan i0")).toEqual(["OK count=0"]);
+    for (const addr of [0x77, 0x08, 0x68]) dev.addI2cTarget(addr);
+    expect(dev.execute("i2c scan i0")).toEqual(["OK count=3 addrs=08,68,77"]);
+    dev.removeI2cTarget(0x68);
+    expect(dev.execute("i2c scan i0 unstick=1")).toEqual(["OK count=2 addrs=08,77"]);
+    expect(dev.execute("i2c scan i0 unstick=2")).toEqual(["ERR BAD_PARAM"]);
+    expect(dev.execute("i2c scan i0 addr=0x50")).toEqual(["ERR BAD_PARAM"]);
+  });
+
+  it("checks each command's directions, the address range and the lengths", () => {
+    const dev = withInstance(I2C_DRAFT);
+    dev.addI2cTarget(0x50);
+    dev.execute("i2c cfg i0");
+    for (const bad of [
+      "read i0 addr=0x50 tx=01 rx=1",
+      "read i0 addr=0x50",
+      "write i0 addr=0x50 tx=01 rx=1",
+      "write i0 addr=0x50",
+      "write_read i0 addr=0x50 tx=01",
+      "write_read i0 addr=0x50 rx=1",
+      "read i0 rx=1",
+      "write i0 addr=0x50 tx=01 bogus=1",
+      "write i0 addr=0x50 tx=0",
+      "write i0 addr=0x07 tx=01",
+      "write i0 addr=0x78 tx=01",
+      "write i0 addr=0x100 tx=01",
+    ]) {
+      expect(dev.execute(`i2c ${bad}`)).toEqual(["ERR BAD_PARAM"]);
+    }
+    expect(dev.execute("i2c read i0 addr=0x50 rx=129")).toEqual(["ERR TOO_LONG"]);
+    expect(dev.execute("i2c cfg ghost")).toEqual(["ERR BAD_PARAM fn=ghost"]);
+  });
+
+  it("is refused in the failsafe and falls silent at outputs reset", () => {
+    const dev = withInstance(I2C_DRAFT);
+    dev.addI2cTarget(0x50);
+    dev.execute("i2c cfg i0");
+    dev.execute("outputs reset");
+    expect(dev.execute("i2c scan i0")).toEqual(["ERR NOT_RUNNING"]);
+    dev.execute("i2c cfg i0");
+    dev.execute("wdog 100");
+    dev.advance(200_000_000);
+    expect(dev.execute("i2c write i0 addr=0x50 tx=01")).toEqual(["ERR FAILSAFE"]);
+    expect(dev.execute("i2c cfg i0")).toEqual(["ERR FAILSAFE"]);
+  });
+});
+
+describe("the uart instance", () => {
+  it("answers the baud rate the divider really gives and its error, like the golden", () => {
+    const dev = withInstance(UART_DRAFT);
+    expect(dev.execute("uart cfg u0 baud=115200")).toEqual(["OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1"]);
+    expect(dev.execute("uart cfg u0 baud=9600")).toEqual(["OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=1"]);
+    expect(dev.execute("uart cfg u0")).toEqual(["OK baud=115199 error_ppm=-8 format=8n1 tx=1 rx=1"]);
+    expect(dev.execute("uart cfg u0 baud=57600")).toEqual(["OK baud=57600 error_ppm=4 format=8n1 tx=1 rx=1"]);
+    expect(dev.execute("uart cfg u0 baud=0x2580 format=8N1")).toEqual(["OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=1"]);
+  });
+
+  it("tells a rate out of range from a malformed request and takes 8n1 only", () => {
+    const dev = withInstance(UART_DRAFT);
+    for (const bad of ["baud=299", "baud=0", "baud=1000001", "baud=4294967296", "format=7e1", "format=8n2", "format=8o1"]) {
+      expect(dev.execute(`uart cfg u0 ${bad}`)).toEqual(["ERR OUT_OF_RANGE"]);
+    }
+    for (const bad of ["baud=fast", "baud=-1", "baud=", "format=xyz", "parity=none", "baud=9600 baud=9600"]) {
+      expect(dev.execute(`uart cfg u0 ${bad}`)).toEqual(["ERR BAD_PARAM"]);
+    }
+    expect(dev.execute("uart cfg u9")).toEqual(["ERR BAD_PARAM fn=u9"]);
+  });
+
+  it("queues a send and tells when the last stop bit is out; cfg is busy meanwhile", () => {
+    const dev = withInstance(UART_DRAFT);
+    expect(dev.execute("uart send u0 tx=41")).toEqual(["ERR NOT_RUNNING"]);
+    dev.execute("uart cfg u0 baud=300");
+    expect(dev.execute("uart send u0 tx=4142")).toEqual(["OK queued=2"]);
+    expect(dev.execute("uart cfg u0 baud=9600")).toEqual(["ERR BUSY"]);
+    dev.advance(60_000_000);
+    expect(dev.takeEvents()).toEqual([]);
+    dev.advance(10_000_000);
+    expect(dev.takeEvents()).toEqual(["! UART_TX_DONE fn=u0"]);
+    expect(dev.uartSent("u0")).toEqual([0x41, 0x42]);
+    expect(dev.execute("uart cfg u0 baud=9600")[0]).toMatch(/^OK baud=9600/);
+    for (const bad of ["tx=", "tx=abc", "tx=zz", "", "rx=1"]) {
+      expect(dev.execute(`uart send u0 ${bad}`)).toEqual(["ERR BAD_PARAM"]);
+    }
+  });
+
+  it("pushes what the peer sends while the receive is on, 32 bytes a line", () => {
+    const dev = withInstance(UART_DRAFT);
+    dev.execute("uart cfg u0 baud=1000000");
+    dev.uartReceive("u0", [0x41]);
+    dev.advance(1_000_000);
+    expect(dev.takeEvents()).toEqual([]);
+    expect(dev.execute("uart rx u0 on")).toEqual(["OK rx=on"]);
+    dev.uartReceive("u0", [0x48, 0x69]);
+    dev.advance(1_000_000);
+    expect(dev.takeEvents()).toEqual(["! UART_RX fn=u0 len=2 data=4869 lost=0 framing=0"]);
+    dev.uartReceive("u0", Array.from({ length: 70 }, (_, i) => i));
+    dev.advance(1_000_000);
+    const lines = dev.takeEvents();
+    expect(lines.map((l) => /len=(\d+)/.exec(l)?.[1])).toEqual(["32", "32", "6"]);
+    expect(dev.execute("uart rx u0 off")).toEqual(["OK rx=off"]);
+    dev.uartReceive("u0", [0x43]);
+    dev.advance(1_000_000);
+    expect(dev.takeEvents()).toEqual([]);
+  });
+
+  it("counts a ring overflow and a framing error", () => {
+    const dev = withInstance(UART_DRAFT);
+    dev.execute("uart cfg u0 baud=1000000");
+    dev.execute("uart rx u0 on");
+    dev.uartReceive("u0", Array.from({ length: 300 }, (_, i) => i & 0xff));
+    dev.advance(1_000_000);
+    const lines = dev.takeEvents();
+    expect(lines[0]).toBe(
+      "! UART_RX fn=u0 len=32 data=2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b lost=44 framing=0",
+    );
+    expect(lines).toHaveLength(8);
+    dev.uartReceive("u0", [0x41], 2);
+    dev.advance(1_000_000);
+    expect(dev.takeEvents()).toEqual(["! UART_RX fn=u0 len=1 data=41 lost=0 framing=2 err=FRAMING"]);
+    dev.uartReceive("u0", [], 1);
+    dev.advance(1_000_000);
+    expect(dev.takeEvents()).toEqual(["! UART_RX fn=u0 len=0 lost=0 framing=1 err=FRAMING"]);
+  });
+
+  it("refuses a direction the instance does not have", () => {
+    const dev = withInstance("version=3;[fn.u0];kind=uart;tx=GP9");
+    dev.execute("uart cfg u0 baud=9600");
+    expect(dev.execute("uart cfg u0 baud=9600")).toEqual(["OK baud=9600 error_ppm=0 format=8n1 tx=1 rx=0"]);
+    expect(dev.execute("uart rx u0 on")).toEqual(["ERR BAD_PARAM"]);
+    const rxOnly = withInstance("version=3;[fn.u0];kind=uart;rx=GP10");
+    rxOnly.execute("uart cfg u0 baud=9600");
+    expect(rxOnly.execute("uart send u0 tx=41")).toEqual(["ERR BAD_PARAM"]);
+  });
+
+  it("stops at outputs reset and in the failsafe", () => {
+    const dev = withInstance(UART_DRAFT);
+    dev.execute("uart cfg u0 baud=300");
+    dev.execute("uart rx u0 on");
+    dev.execute("uart send u0 tx=414243");
+    dev.execute("outputs reset");
+    dev.advance(200_000_000);
+    expect(dev.takeEvents()).toEqual([]);
+    expect(dev.execute("uart send u0 tx=41")).toEqual(["ERR NOT_RUNNING"]);
+    expect(dev.execute("uart rx u0 on")).toEqual(["ERR NOT_RUNNING"]);
+    dev.execute("uart cfg u0");
+    dev.execute("wdog 100");
+    dev.advance(200_000_000);
+    dev.takeEvents();
+    expect(dev.execute("uart send u0 tx=41")).toEqual(["ERR FAILSAFE"]);
+    expect(dev.execute("uart cfg u0")).toEqual(["ERR FAILSAFE"]);
+  });
+});
+
+describe("map usage next to function instances", () => {
+  const rowsOf = (lines: string[]) => Object.fromEntries(lines.slice(1).map((l) => [/kind=(\w+)/.exec(l)?.[1], /left=(\d+)/.exec(l)?.[1]]));
+
+  it("takes an instance off its kind and off the device's room for eight", () => {
+    const dev = withInstance(SPI_DRAFT);
+    const left = rowsOf(dev.execute("map usage"));
+    expect(left.spi).toBe("2");
+    expect(left.i2c).toBe("1");
+    expect(left.pwm).toBe("7");
+    expect(left.uart).toBe("1");
+  });
+
+  it("counts the buffer an instance asks for", () => {
+    const dev = withInstance("version=3;[fn.s0];kind=spi;sck=GP2;buf=4");
+    expect(dev.execute("map usage")[1]).toBe("  kind=spi left=2 buf_used=4 buf_total=192");
+  });
+});
