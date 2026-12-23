@@ -355,6 +355,17 @@ impl Connection {
         self.transport.subscribe_events()
     }
 
+    /// Switch the device subscription off now when no receiver of
+    /// [`Connection::subscribe_events`] is left, instead of before the next
+    /// command. Call it after dropping the last receiver when the device must
+    /// stop sending `! TS` blocks at once. While a receiver is still held, and
+    /// when the device is not subscribed, nothing is sent. A failure of the
+    /// `subscribe off` itself is logged, as with the lazy release; the
+    /// error returned is only that of a closed or unrecoverable stream.
+    pub fn unsubscribe_events(&mut self) -> Result<()> {
+        self.transport.unsubscribe_events()
+    }
+
     /// Receive the push events that arrive, without subscribing: nothing is
     /// sent to the device. The device announces completions
     /// ([`PushEvent::PatternDone`], [`PushEvent::ClkDone`], ...), the failsafe,
@@ -727,6 +738,26 @@ mod tests {
         let transport = Transport::from_io(Box::new(reader), Box::new(writer));
         let mut conn = Connection::establish(transport, String::new()).unwrap();
         assert_matches!(conn.ping(2), Err(SdkError::Parse(_)));
+    }
+
+    #[test]
+    fn unsubscribe_events_sends_subscribe_off_at_once_when_no_receiver_is_left() {
+        let (conn, dev) = connect("OK fw=0.1.3 proto=2", |cmd| {
+            matches!(cmd, "subscribe on" | "subscribe off").then(|| vec!["OK".to_string()])
+        });
+        let mut conn = conn.unwrap();
+        let a = conn.subscribe_events().unwrap();
+        let b = conn.subscribe_events().unwrap();
+        drop(a);
+        conn.unsubscribe_events().unwrap();
+        // One receiver is still held: the device stays subscribed.
+        assert_eq!(dev.commands(), ["version", "subscribe on"]);
+        drop(b);
+        conn.unsubscribe_events().unwrap();
+        assert_eq!(dev.commands(), ["version", "subscribe on", "subscribe off"]);
+        // Nothing to release any more: nothing is sent.
+        conn.unsubscribe_events().unwrap();
+        assert_eq!(dev.commands(), ["version", "subscribe on", "subscribe off"]);
     }
 
     #[test]

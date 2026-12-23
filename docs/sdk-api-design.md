@@ -1262,6 +1262,10 @@ impl Connection {
     /// dropped silently. No async runtime dependency.
     pub fn subscribe_events(&mut self) -> Result<EventReceiver>
 
+    /// Send `subscribe off` now if no receiver is left, instead of before the
+    /// next operation. Nothing is sent while a receiver is held.
+    pub fn unsubscribe_events(&mut self) -> Result<()>
+
     /// Attach a listener: the same queue, but nothing is sent to the device
     /// and the listener does not keep the device subscription on. It also
     /// receives the `! TS` blocks while somebody else is subscribed.

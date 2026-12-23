@@ -34,6 +34,7 @@ fn main() -> Result<(), tcapi_sdk::SdkError> {
 |---|---|---|
 | `Connection::listen_events` | no | what the device announces on its own: completions, the failsafe, UART and burst data, shift register changes |
 | `Connection::subscribe_events` | yes | the above plus input changes and shift register samples |
+| `Connection::unsubscribe_events` | `subscribe off`, at once | nothing: releases the device subscription now when the last receiver has been dropped (otherwise it is released before the next command) |
 
 While a subscription is active the device refuses `ts arm`, `ts get`,
 `ts disarm` and `shift read` (of an input started without `notify_on_change`)
